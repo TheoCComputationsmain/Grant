@@ -1964,8 +1964,8 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         "check_approval_status",
         "create_escrow_bundle",
         "request_affect_state",
-        "mint_robotics_envelope",
-        "request_robotics_override",
+        "mint_subagent_delegation",
+        "verify_subagent_delegation",
         "compile_policy",
         "preview_rewind",
         "undo_rewind",
@@ -1987,8 +1987,8 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
             "request_human_approval",
             "create_escrow_bundle",
             "request_affect_state",
-            "mint_robotics_envelope",
-            "request_robotics_override",
+            "mint_subagent_delegation",
+            "verify_subagent_delegation",
             "preview_rewind",
         }:
             assert annotations["readOnlyHint"] is False

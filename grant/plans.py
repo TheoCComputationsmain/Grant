@@ -41,6 +41,7 @@ class Tier:
     escrow_bundles: bool = False
     affect_engine: bool = False
     robotics_bus: bool = False
+    autonomous_agents: bool = False
 
 
 TIERS: dict[str, Tier] = {
@@ -115,6 +116,7 @@ TIERS: dict[str, Tier] = {
         compliance_exports=True,
         escrow_bundles=True,
         affect_engine=True,
+        autonomous_agents=True,
     ),
     "enterprise": Tier(
         id="enterprise",
@@ -147,6 +149,7 @@ TIERS: dict[str, Tier] = {
         escrow_bundles=True,
         affect_engine=True,
         robotics_bus=True,
+        autonomous_agents=True,
     ),
 }
 
@@ -190,6 +193,7 @@ def feature_locks(name: str) -> dict[str, bool]:
         "escrow_bundles": selected.escrow_bundles,
         "affect_engine": selected.affect_engine,
         "robotics_bus": selected.robotics_bus,
+        "autonomous_agents": selected.autonomous_agents,
     }
 
 

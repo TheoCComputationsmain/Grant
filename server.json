@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.TheoCComputationsmain/grant-consent",
   "title": "Grant · Human-in-the-loop approvals",
-  "description": "Human approvals, atomic escrow, affect guardrails, robotics safety bus, and Ctrl+Z rewind.",
+  "description": "Human approvals, atomic escrow, affect guardrails, scoped sub-agent delegation, and Ctrl+Z rewind.",
   "websiteUrl": "https://grant-approve.vercel.app",
   "icons": [
     {
@@ -15,7 +15,7 @@
     "url": "https://github.com/TheoCComputationsmain/Grant",
     "source": "github"
   },
-  "version": "2.5.0",
+  "version": "2.5.1",
   "remotes": [
     {
       "type": "streamable-http",

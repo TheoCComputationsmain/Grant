@@ -91,7 +91,7 @@ def test_home_and_try_surface_all_five_service_popups(api):
         "Human-in-the-Loop Approvals",
         "Atomic Multi-Agent Escrow",
         "Affect &amp; Anti-Manipulation Guardrails",
-        "Robotics Physical-OS Safety Bus",
+        "Scoped Sub-Agent Delegation Chains",
         "Grant Rewind &amp; Autonomous Self-Correction",
         "/api/mcp",
         "/openapi.json",
@@ -103,7 +103,7 @@ def test_home_and_try_surface_all_five_service_popups(api):
     try_page = api.get("/try")
     assert try_page.status_code == 200
     assert try_page.headers["cache-control"].startswith("public")
-    for service in ("approval", "escrow", "affect", "robotics", "rewind"):
+    for service in ("approval", "escrow", "affect", "delegation", "rewind"):
         assert f'data-try-tab="{service}"' in try_page.text
         assert f'action="/v1/try/{service}"' in try_page.text
 
@@ -114,7 +114,7 @@ def test_home_and_try_surface_all_five_service_popups(api):
         ("approval", "Approve once"),
         ("escrow", "Commit All Atomically"),
         ("affect", "Authorize Tone"),
-        ("robotics", "Grant Scoped Override"),
+        ("delegation", "Delegation Escalation"),
         ("rewind", "1-Tap Ctrl+Z Rewind"),
     ],
 )
@@ -417,9 +417,9 @@ def test_v25_metadata_and_mcp_tools_are_published(api):
 
     root = Path(__file__).resolve().parents[1]
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "2.5.0"
+    assert server["version"] == "2.5.1"
     assert len(server["description"]) <= 100
-    assert 'version = "2.5.0"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "2.5.1"' in (root / "pyproject.toml").read_text(encoding="utf-8")
 
     listing = api.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     tools = {tool["name"] for tool in listing.json()["result"]["tools"]}

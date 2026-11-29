@@ -50,7 +50,7 @@ Set these in Vercel Production:
 | `GRANT_POPUP_ALLOWED_ORIGINS` | For OAuth-style popups | Comma-separated origins allowed for `postMessage` |
 | `GRANT_TELEMETRY_SALT` | No | Salt for privacy-preserving hashed login/pop-up telemetry; defaults to the signing secret |
 | `DATABASE_URL` (or `NEON_DATABASE_URL` / `GRANT_NEON_DATABASE_URL`) | **Yes in production** | Neon Postgres DSN. `grant/db.py` auto-applies `migrations/001_neon_schema.sql` and `migrations/003_rewind_resilience.sql` on boot, with pooled retries for transient Neon wake-ups. Without it, production refuses to boot. |
-| `GRANT_LOCAL_HMAC_SECRET` | No | Local/edge key for rewind capability tokens; falls back to `GRANT_API_KEY`, then an ephemeral per-process secret. Never returned by `/v1/robotics/verify-offline-spec`. |
+| `GRANT_LOCAL_HMAC_SECRET` | No | Local/edge key for rewind/delegation capability tokens; falls back to `GRANT_API_KEY`, then an ephemeral per-process secret. Never returned by public verification endpoints. |
 
 Generate a signing secret locally and store it as a Vercel Secret:
 
@@ -95,7 +95,7 @@ These public endpoints need no wrapper SDK. They send permissive CORS headers, s
 | `POST /api/mcp` | MCP JSON-RPC over HTTP: `initialize`, `tools/list`, `tools/call`. A browser `GET /api/mcp` returns the setup card |
 | `POST /v1/gate/webhook` | Approval entry point for incoming webhooks; matching auto-approve rules are evaluated first, otherwise a human checkpoint is created. Decisions are delivered as signed callbacks (HMAC) with at most 2 retries (`GRANT_CALLBACK_MAX_RETRIES`) |
 | `GET /receipt/{req_id}` | Public signed receipt page for a decided request; no account needed |
-| `GET /try`, `POST /v1/try/{service}` | Five no-account demo checkpoints (approval, escrow, affect, robotics, rewind) |
+| `GET /try`, `POST /v1/try/{service}` | Five no-account demo checkpoints (approval, escrow, affect, delegation, rewind) |
 | `POST /v1/policy/compile` | Deterministic <5 ms cap and repair recommendation; no network or raw arguments |
 | `POST /v1/rewind/preview`, `/undo`, `/auto-repair` | Redacted Ctrl+Z undo and machine-readable self-correction blueprint |
 
@@ -107,7 +107,7 @@ Identity also accepts email OTP in addition to magic links: `POST /v1/auth/otp` 
 
 ## Checkpoint, signup, PWA, and account app
 
-- `GET /approve/{req_id}` is the unified checkpoint page. Approvals show **Approve once · Continue / Always allow / Reject · Cancel**; escrow shows the pipeline with **Commit All Atomically / Roll Back Bundle**; affect shows the tone meter with **Authorize Tone / Cap Intensity**; robotics shows telemetry with **Grant Scoped Override / Hold Actuator**; rewind shows the redacted diff with **1-Tap Ctrl+Z Rewind / Emit Auto-Repair Blueprint**. The decision writes a signed receipt and fires the signed callback if one was registered.
+- `GET /approve/{req_id}` is the unified checkpoint page. Approvals show **Approve once · Continue / Always allow / Reject · Cancel**; escrow shows the pipeline with **Commit All Atomically / Roll Back Bundle**; affect shows the tone meter with **Authorize Tone / Cap Intensity**; delegation shows a Delegation Escalation with **Grant Scoped Exception / Hold Sub-Agent**; rewind shows the redacted diff with **1-Tap Ctrl+Z Rewind / Emit Auto-Repair Blueprint**. The decision writes a signed receipt and fires the signed callback if one was registered.
 - `GET /signup` is the sign-up flow. **Add Shortcut** (PWA install) is mandatory before continuing to the workspace.
 - PWA assets are served at `/manifest.webmanifest`, `/sw.js`, `/icons/icon-192.svg`, and `/icons/icon-512.svg`. The manifest declares `start_url: /account`, `display: standalone`, and colors `#FAF8F5` and `#6d2038`.
 - `GET /account` is the standalone app: profile and plan, usage meter, Cashfree links, claim payment, rule kill switches, spend/scope cap editor, audit trail, login/device history, API-key minting, and the OpenAPI/MCP URLs.

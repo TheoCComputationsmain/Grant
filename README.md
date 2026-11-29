@@ -8,7 +8,7 @@ When an agent acts on someone’s behalf — sends a message, refunds an order, 
 
 The human gets one link. The agent gets a signed permission. Grant keeps the audit trail.
 
-Grant v2.5 unifies five services behind that one checkpoint: approvals, atomic escrow, affect guardrails, robotics physical-OS safety, and **Ctrl+Z rewind with autonomous self-correction**. Try all five without an account at [`https://grant-approve.vercel.app/try`](https://grant-approve.vercel.app/try).
+Grant v2.5.1 unifies five services behind that one checkpoint: approvals, atomic escrow, affect guardrails, scoped sub-agent delegation chains, and **Ctrl+Z rewind with autonomous self-correction**. Try all five without an account at [`https://grant-approve.vercel.app/try`](https://grant-approve.vercel.app/try).
 
 This is a new product with its own brand, repository, database, and deployment. It is not a feature of AgentGrid or TraceLock.
 
@@ -52,7 +52,7 @@ The optional Python SDK and `grantctl` are available from this repository only; 
 cd Grant
 pip install -e .
 
-python -c "import grant; print(grant.__version__)"  # 2.5.0
+python -c "import grant; print(grant.__version__)"  # 2.5.1
 grantctl doctor --url https://grant-approve.vercel.app
 ```
 
@@ -129,7 +129,7 @@ Grant covers four interception choke points: (1) the MCP/API tool gateway, (2) t
 | `GET` | `/openapi.json`, `/api/openapi.json` | OpenAPI 3.1 contract (public CORS) |
 | `POST` / `GET` | `/api/mcp` | MCP JSON-RPC (`initialize`, `tools/list`, `tools/call`); browser GET setup card |
 | `GET` | `/try` | Five no-account demo tabs that open every service-specific pop-up |
-| `POST` | `/v1/try/{service}` | Demo-only staging for `approval`, `escrow`, `affect`, `robotics`, `rewind` |
+| `POST` | `/v1/try/{service}` | Demo-only staging for `approval`, `escrow`, `affect`, `delegation`, `rewind` (and `robotics` compat) |
 | `POST` | `/v1/gate/webhook` | Webhook approval gate with rules-first decisions and signed callbacks |
 | `POST` | `/v1/approvals` | Unified approval checkpoint with `Idempotency-Key` replay |
 | `GET` | `/receipt/{req_id}` | Public signed receipt page |
@@ -141,9 +141,11 @@ Grant covers four interception choke points: (1) the MCP/API tool gateway, (2) t
 | `POST` | `/v1/escrow/bundles/{id}/join` | Add a conditional step before human approval |
 | `GET` | `/v1/escrow/bundles/{id}` | Read bundle status and committed signed receipts |
 | `POST` | `/v1/affect/state` | Request a signed or human-gated behavioral state |
-| `POST` | `/v1/robotics/envelope` | Mint an offline-verifiable physical capability envelope |
-| `POST` | `/v1/robotics/override` | Safe-hold an actuator and request a scoped override |
-| `POST` | `/v1/robotics/verify-offline-spec` | Publish public offline verification parameters (cached) |
+| `POST` | `/v1/delegation/mint` | Mint a monotonically attenuated, time-boxed child-agent delegation token |
+| `POST` | `/v1/delegation/verify` | Verify a child action; escalate to a human checkpoint on bound violations |
+| `POST` | `/v1/robotics/envelope` | Mint an offline-verifiable physical capability envelope (compatibility) |
+| `POST` | `/v1/robotics/override` | Safe-hold an actuator and request a scoped override (compatibility) |
+| `POST` | `/v1/robotics/verify-offline-spec` | Publish public offline verification parameters (cached, compatibility) |
 | `POST` | `/v1/policy/compile` | Deterministic, zero-network cap and auto-repair recommendation |
 | `POST` | `/v1/rewind/preview` | Redacted before/after diff + reversibility timer (`Idempotency-Key`) |
 | `GET` | `/v1/rewind/{receipt_id}` | Rewind receipt status and undo window |
@@ -174,7 +176,7 @@ The response includes `approval_url` and a ready-to-send `message`.
 
 ### Grant v2.5 services
 
-All five services keep zero custody: identifiers, hashes, and redacted summaries only — no raw PII, passwords, or payment secrets. Plan gates are enforced server-side via the effective workspace plan (escrow: Pro, affect: Plus, robotics: Enterprise). The `/try` page and `/v1/try/{service}` demo routes stage all five flows with `skip_gate=True` without changing those public plan rules.
+All five services keep zero custody: identifiers, hashes, and redacted summaries only — no raw PII, passwords, or payment secrets. Plan gates are enforced server-side via the effective workspace plan (escrow: Pro, affect: Plus, delegation: Autonomous Agents). The `/try` page and `/v1/try/{service}` demo routes stage the five showcase flows with `skip_gate=True` without changing those public plan rules.
 
 ```bash
 # Pillar 1 — atomic multi-agent intent escrow
@@ -200,16 +202,14 @@ curl -X POST https://grant-approve.vercel.app/v1/affect/state \
   -H "Content-Type: application/json" \
   -d '{"agent":"support-agent","tone":"de-escalating","intensity":0.4,"context_summary":"Angry thread","workspace":"support"}'
 
-# Pillar 3 — compact HMAC-SHA256 capability envelope, verifiable on the edge
-curl -X POST https://grant-approve.vercel.app/v1/robotics/envelope \
+# Pillar 3 — scoped sub-agent delegation, monotonically attenuated and time-boxed
+curl -X POST https://grant-approve.vercel.app/v1/delegation/mint \
   -H "Content-Type: application/json" \
-  -d '{"robot_id":"arm-7","operator_workspace":"factory","max_velocity_mps":0.8,"max_force_newtons":40,"geofence_id":"cell-a","allowed_actuators":["gripper"],"ttl_minutes":60}'
+  -d '{"parent_agent":"planner","child_agent":"researcher","allowed_actions":["search_docs","summarize"],"max_spend_usd":2.0,"max_depth":1,"ttl_minutes":30,"workspace":"ops"}'
 
-curl -X POST https://grant-approve.vercel.app/v1/robotics/override \
+curl -X POST https://grant-approve.vercel.app/v1/delegation/verify \
   -H "Content-Type: application/json" \
-  -d '{"envelope_id":"env_abc","reason":"unmapped_zone","requested_velocity_mps":0.2,"operator_workspace":"factory"}'
-
-curl -X POST https://grant-approve.vercel.app/v1/robotics/verify-offline-spec
+  -d '{"delegation_token":"<token>","child_agent":"researcher","action":"purchase_api","spend_usd":5.0,"depth":2,"workspace":"ops"}'
 
 # Service 4 — deterministic self-study, under 5 ms and no network calls
 curl -X POST https://grant-approve.vercel.app/v1/policy/compile \
@@ -223,9 +223,9 @@ curl -X POST https://grant-approve.vercel.app/v1/rewind/preview \
   -d '{"service_type":"approval","source_id":"req_abc","action":"refund_order","summary":"Rewind one scoped refund","scope":{"order_id":"ord_42"},"before":{"status":"pending"},"after":{"status":"refunded"},"reversibility_minutes":60}'
 ```
 
-The unified `/approve/{bundle_or_req_id}` pop-up adapts by `service_type`. Approvals show **Approve once / Always allow / Reject**; escrow renders a numbered pipeline with **Commit All Atomically / Roll Back Bundle**; affect shows a tone/intensity meter with **Authorize Tone / Cap Intensity**; robotics includes velocity, force, geofence, and actuator controls with **Grant Scoped Override / Hold Actuator**; rewind shows the before→after digest, reversibility timer, **1-Tap Ctrl+Z Rewind**, and **Emit Auto-Repair Blueprint**.
+The unified `/approve/{bundle_or_req_id}` pop-up adapts by `service_type`. Approvals show **Approve once / Always allow / Reject**; escrow renders a numbered pipeline with **Commit All Atomically / Roll Back Bundle**; affect shows a tone/intensity meter with **Authorize Tone / Cap Intensity**; delegation shows parent/child bounds with **Grant Scoped Exception / Hold Sub-Agent** on a Delegation Escalation; rewind shows the before→after digest, reversibility timer, **1-Tap Ctrl+Z Rewind**, and **Emit Auto-Repair Blueprint**.
 
-MCP exposes `create_escrow_bundle`, `request_affect_state`, `mint_robotics_envelope`, `request_robotics_override`, `compile_policy`, `preview_rewind`, `undo_rewind`, and `emit_auto_repair` at `/api/mcp` with explicit annotations and no raw arguments.
+MCP exposes `create_escrow_bundle`, `request_affect_state`, `mint_subagent_delegation`, `verify_subagent_delegation`, `compile_policy`, `preview_rewind`, `undo_rewind`, and `emit_auto_repair` at `/api/mcp` with explicit annotations and no raw arguments.
 
 ---
 

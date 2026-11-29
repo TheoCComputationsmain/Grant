@@ -23,7 +23,7 @@ The optional SDK is available from the repository only; Grant is not published t
 ```bash
 cd Grant
 pip install -e .
-python -c "import grant; print(grant.__version__)"  # 2.5.0
+python -c "import grant; print(grant.__version__)"  # 2.5.1
 ```
 
 ## 2. Check the service
@@ -39,7 +39,7 @@ Expected shape:
   "status": "ready",
   "database": "connected",
   "signing": "environment",
-  "api_version": "2.5.0"
+  "api_version": "2.5.1"
 }
 ```
 
@@ -124,7 +124,7 @@ Point the client at the returned `http_url` or `mcp_url`. No agent code change i
 
 ## 8. Try all five pop-ups
 
-Open `https://grant-approve.vercel.app/try` and choose a tab: approval, escrow, affect, robotics, or rewind. Each tab posts to `/v1/try/{service}` and opens a service-specific checkpoint without an account or API key.
+Open `https://grant-approve.vercel.app/try` and choose a tab: approval, escrow, affect, delegation, or rewind. Each tab posts to `/v1/try/{service}` and opens a service-specific checkpoint without an account or API key.
 
 ## 9. Rewind and self-correct
 

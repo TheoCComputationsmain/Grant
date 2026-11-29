@@ -264,6 +264,32 @@ _V2_SQLITE_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_rewind_workspace ON rewind_receipts(workspace, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_rewind_expiry ON rewind_receipts(expires_at)",
     "CREATE INDEX IF NOT EXISTS idx_policy_fingerprint ON policy_decisions(schema_fingerprint, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS delegation_tokens (
+        id TEXT PRIMARY KEY,
+        record_type TEXT NOT NULL,
+        workspace TEXT NOT NULL,
+        token TEXT NOT NULL,
+        parent_id TEXT NOT NULL,
+        parent_agent TEXT NOT NULL,
+        child_agent TEXT NOT NULL,
+        allowed_actions_json TEXT NOT NULL,
+        max_spend_usd REAL NOT NULL,
+        max_depth INTEGER NOT NULL,
+        current_depth INTEGER NOT NULL DEFAULT 0,
+        scope_hash TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        decision TEXT,
+        reason TEXT NOT NULL,
+        approval_url TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        decided_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_delegation_workspace ON delegation_tokens(workspace, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_delegation_parent ON delegation_tokens(parent_id, record_type)",
 )
 
 
@@ -715,7 +741,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Grant",
-    version="2.5.0",
+    version="2.5.1",
     description="Consent infrastructure for AI agents. One link. One decision. Full audit.",
     lifespan=lifespan,
     docs_url=None,
@@ -1159,6 +1185,30 @@ class RoboticsOverrideIn(BaseModel):
     requested_force_newtons: float | None = Field(default=None, ge=0.0, le=100_000.0)
     requested_actuator: str = Field(default="", max_length=120)
     operator_workspace: str = Field(default="public", max_length=60)
+
+
+class DelegationMintIn(BaseModel):
+    """Mint a monotonically attenuated, time-boxed capability token for a child sub-agent."""
+
+    parent_agent: str = Field(min_length=1, max_length=120)
+    child_agent: str = Field(min_length=1, max_length=120)
+    allowed_actions: list[str] = Field(default_factory=list, max_length=32)
+    max_spend_usd: float = Field(ge=0.0, le=1_000_000.0)
+    max_depth: int = Field(ge=0, le=32)
+    ttl_minutes: int = Field(default=30, ge=1, le=10_080)
+    workspace: str = Field(default="public", max_length=60)
+    parent_token: str = Field(default="", max_length=4096)
+
+
+class DelegationVerifyIn(BaseModel):
+    """Verify a delegation token for a proposed child action and escalate on bound violations."""
+
+    delegation_token: str = Field(min_length=1, max_length=4096)
+    child_agent: str = Field(min_length=1, max_length=120)
+    action: str = Field(min_length=1, max_length=120)
+    spend_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
+    depth: int = Field(default=0, ge=0, le=64)
+    workspace: str = Field(default="public", max_length=60)
 
 
 class RewindPreviewIn(BaseModel):
@@ -2107,6 +2157,307 @@ def decide_robotics_override(override_id: str, decision: str) -> dict[str, Any] 
     return record
 
 
+def _delegation_actions(raw: Any) -> list[str]:
+    values = raw if isinstance(raw, list) else []
+    cleaned: list[str] = []
+    for item in values:
+        action = safe_identifier(item, 120)
+        if action and action != "unknown" and action not in cleaned:
+            cleaned.append(action)
+        if len(cleaned) >= 32:
+            break
+    return cleaned
+
+
+def get_delegation_row(record_id: str) -> Any:
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT * FROM delegation_tokens WHERE id = ?", (str(record_id)[:120],)
+        ).fetchone()
+
+
+def get_delegation_record(record_id: str) -> dict[str, Any] | None:
+    row = get_delegation_row(record_id)
+    if row is None:
+        return None
+    if str(row["status"]) in {"active", "pending"} and past_expiry(row["expires_at"]):
+        new_status = "expired" if row["record_type"] == "delegation" else "held"
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE delegation_tokens SET status = ?, decision = COALESCE(NULLIF(decision, ''), 'expired'), "
+                "decided_at = COALESCE(NULLIF(decided_at, ''), ?) WHERE id = ? AND status IN ('active', 'pending')",
+                (new_status, iso(), row["id"]),
+            )
+        row = get_delegation_row(record_id)
+    try:
+        actions = json.loads(str(row["allowed_actions_json"] or "[]"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        actions = []
+    record: dict[str, Any] = {
+        "record_id": str(row["id"]),
+        "id": str(row["id"]),
+        "record_type": str(row["record_type"]),
+        "workspace": str(row["workspace"]),
+        "parent_id": str(row["parent_id"]),
+        "parent_agent": str(row["parent_agent"]),
+        "child_agent": str(row["child_agent"]),
+        "allowed_actions": actions if isinstance(actions, list) else [],
+        "max_spend_usd": float(row["max_spend_usd"]),
+        "max_depth": int(row["max_depth"]),
+        "current_depth": int(row["current_depth"]),
+        "scope_hash": str(row["scope_hash"]),
+        "request_hash": str(row["request_hash"]),
+        "status": str(row["status"]),
+        "decision": str(row["decision"] or ""),
+        "reason": str(row["reason"] or ""),
+        "approval_url": str(row["approval_url"] or ""),
+        "created_at": str(row["created_at"]),
+        "expires_at": str(row["expires_at"]),
+        "decided_at": str(row["decided_at"] or ""),
+    }
+    if row["record_type"] == "delegation":
+        record["delegation_id"] = str(row["id"])
+        record["delegation_token"] = str(row["token"])
+    else:
+        record["escalation_id"] = str(row["id"])
+        record["delegation_id"] = str(row["parent_id"])
+    return record
+
+
+def _delegation_parent_claims(parent_token: str) -> dict[str, Any] | None:
+    token = str(parent_token or "").strip()
+    if not token:
+        return None
+    valid, claims = verify_capability_token(token, expected_kid=_CAPABILITY_KEY_ID)
+    if not valid or str(claims.get("typ", "")) != "grant.delegation.v1":
+        raise HTTPException(status_code=400, detail="Invalid parent delegation token.")
+    if past_expiry(claims.get("expires_at")):
+        raise HTTPException(status_code=410, detail="Parent delegation token has expired.")
+    if str(claims.get("status", "active")) != "active":
+        raise HTTPException(status_code=409, detail="Parent delegation token is not active.")
+    return claims
+
+
+def mint_delegation_token(
+    payload: DelegationMintIn, org: str | None, *, skip_gate: bool = False
+) -> dict[str, Any]:
+    owner = safe_org_id(org or payload.workspace)
+    if not skip_gate:
+        require_feature(owner, "autonomous_agents")
+    actions = _delegation_actions(payload.allowed_actions)
+    if not actions:
+        raise HTTPException(status_code=400, detail="At least one allowed action is required.")
+    parent_claims = _delegation_parent_claims(payload.parent_token)
+    parent_id = ""
+    current_depth = 0
+    max_spend = float(payload.max_spend_usd)
+    max_depth = int(payload.max_depth)
+    expires = iso_plus(payload.ttl_minutes)
+    if parent_claims:
+        parent_id = str(parent_claims.get("id", ""))[:120]
+        parent_actions = set(_delegation_actions(parent_claims.get("allowed_actions")))
+        if not set(actions).issubset(parent_actions):
+            raise HTTPException(status_code=400, detail="Child allowed_actions must be a subset of parent actions.")
+        parent_spend = float(parent_claims.get("max_spend_usd", 0.0))
+        if max_spend > parent_spend:
+            raise HTTPException(status_code=400, detail="Child max_spend_usd must be <= parent max_spend_usd.")
+        parent_max_depth = int(parent_claims.get("max_depth", 0))
+        parent_depth = int(parent_claims.get("current_depth", 0))
+        current_depth = parent_depth + 1
+        if current_depth > parent_max_depth:
+            raise HTTPException(status_code=400, detail="Delegation depth exceeds parent max_depth.")
+        if max_depth > max(parent_max_depth - current_depth, 0):
+            raise HTTPException(status_code=400, detail="Child max_depth must be monotonically attenuated.")
+        parent_expiry = str(parent_claims.get("expires_at", ""))
+        if parent_expiry and (not expires or parent_expiry < expires):
+            expires = parent_expiry
+        owner = safe_org_id(parent_claims.get("workspace", owner))
+    delegation_id = "dlg_" + new_code(12)
+    created = iso()
+    scope_material = {
+        "parent_agent": safe_identifier(payload.parent_agent, 120),
+        "child_agent": safe_identifier(payload.child_agent, 120),
+        "allowed_actions": actions,
+        "max_spend_usd": max_spend,
+        "max_depth": max_depth,
+        "current_depth": current_depth,
+        "workspace": owner,
+        "parent_id": parent_id,
+    }
+    scope_hash = fingerprint(scope_material)
+    claims = {
+        "kid": _CAPABILITY_KEY_ID,
+        "alg": "HS256",
+        "typ": "grant.delegation.v1",
+        "id": delegation_id,
+        "parent_id": parent_id,
+        "parent_agent": safe_identifier(payload.parent_agent, 120),
+        "child_agent": safe_identifier(payload.child_agent, 120),
+        "allowed_actions": actions,
+        "max_spend_usd": max_spend,
+        "max_depth": max_depth,
+        "current_depth": current_depth,
+        "workspace": owner,
+        "scope_hash": scope_hash,
+        "status": "active",
+        "issued_at": created,
+        "expires_at": expires,
+    }
+    token = encode_capability_token(claims)
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO delegation_tokens (id, record_type, workspace, token, parent_id, parent_agent, "
+            "child_agent, allowed_actions_json, max_spend_usd, max_depth, current_depth, scope_hash, "
+            "request_hash, status, decision, reason, approval_url, created_at, expires_at, decided_at) "
+            "VALUES (?, 'delegation', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', '', '', ?, ?, '')",
+            (
+                delegation_id,
+                owner,
+                token,
+                parent_id,
+                safe_identifier(payload.parent_agent, 120),
+                safe_identifier(payload.child_agent, 120),
+                json.dumps(actions, sort_keys=True),
+                max_spend,
+                max_depth,
+                current_depth,
+                scope_hash,
+                fingerprint({"delegation_id": delegation_id, "scope_hash": scope_hash}),
+                created,
+                expires,
+            ),
+        )
+    record = get_delegation_record(delegation_id) or {}
+    record["verification_endpoint"] = "/v1/delegation/verify"
+    return record
+
+
+def _delegation_escalation(
+    delegation: dict[str, Any], *, reason: str, action: str, spend_usd: float, depth: int, workspace: str
+) -> dict[str, Any]:
+    escalation_id = "dle_" + new_code(12)
+    created, expires = iso(), iso_plus(30)
+    request_hash = fingerprint(
+        {
+            "delegation_id": delegation.get("id", ""),
+            "reason": reason,
+            "action": safe_identifier(action, 120),
+            "spend_usd": float(spend_usd),
+            "depth": int(depth),
+        }
+    )
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO delegation_tokens (id, record_type, workspace, token, parent_id, parent_agent, "
+            "child_agent, allowed_actions_json, max_spend_usd, max_depth, current_depth, scope_hash, "
+            "request_hash, status, decision, reason, approval_url, created_at, expires_at, decided_at) "
+            "VALUES (?, 'escalation', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?, '')",
+            (
+                escalation_id,
+                safe_org_id(workspace or delegation.get("workspace", "public")),
+                "",
+                str(delegation.get("id", ""))[:120],
+                str(delegation.get("parent_agent", ""))[:120],
+                str(delegation.get("child_agent", ""))[:120],
+                json.dumps(delegation.get("allowed_actions", []), sort_keys=True),
+                float(delegation.get("max_spend_usd", 0.0)),
+                int(delegation.get("max_depth", 0)),
+                int(depth),
+                str(delegation.get("scope_hash", ""))[:128],
+                request_hash,
+                reason[:200],
+                f"/approve/{escalation_id}",
+                created,
+                expires,
+            ),
+        )
+    record = get_delegation_record(escalation_id) or {}
+    record["approval_url"] = f"/approve/{escalation_id}"
+    record["requested_action"] = safe_identifier(action, 120)
+    record["requested_spend_usd"] = float(spend_usd)
+    record["requested_depth"] = int(depth)
+    return record
+
+
+def verify_delegation_token(
+    payload: DelegationVerifyIn, org: str | None, *, skip_gate: bool = False
+) -> tuple[int, dict[str, Any]]:
+    owner = safe_org_id(org or payload.workspace)
+    if not skip_gate:
+        require_feature(owner, "autonomous_agents")
+    valid, claims = verify_capability_token(payload.delegation_token, expected_kid=_CAPABILITY_KEY_ID)
+    if not valid or str(claims.get("typ", "")) != "grant.delegation.v1":
+        raise HTTPException(status_code=400, detail="Invalid delegation token.")
+    delegation_id = str(claims.get("id", ""))[:120]
+    record = get_delegation_record(delegation_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Delegation token not found.")
+    if owner != str(record.get("workspace", owner)):
+        # Don't leak existence across workspaces.
+        raise HTTPException(status_code=404, detail="Delegation token not found.")
+    reasons: list[str] = []
+    if past_expiry(claims.get("expires_at")) or str(record.get("status")) == "expired":
+        reasons.append("token_expired")
+    if safe_identifier(payload.child_agent, 120) != str(claims.get("child_agent", "")):
+        reasons.append("child_agent_mismatch")
+    allowed = set(_delegation_actions(claims.get("allowed_actions")))
+    action = safe_identifier(payload.action, 120)
+    if action not in allowed:
+        reasons.append("action_not_allowed")
+    if float(payload.spend_usd) > float(claims.get("max_spend_usd", 0.0)):
+        reasons.append("spend_exceeds_bound")
+    if int(payload.depth) > int(claims.get("max_depth", 0)):
+        reasons.append("depth_exceeds_bound")
+    if reasons:
+        escalation = _delegation_escalation(
+            record,
+            reason=",".join(reasons),
+            action=action,
+            spend_usd=float(payload.spend_usd),
+            depth=int(payload.depth),
+            workspace=owner,
+        )
+        return 403, {
+            "verified": False,
+            "decision": "escalate",
+            "delegation_id": delegation_id,
+            "reasons": reasons,
+            "escalation_id": escalation["id"],
+            "approval_url": escalation["approval_url"],
+            "status": "pending_human_review",
+            "message": "Sub-agent exceeded delegation bounds. A human checkpoint is required.",
+        }
+    return 200, {
+        "verified": True,
+        "decision": "allow",
+        "delegation_id": delegation_id,
+        "child_agent": str(claims.get("child_agent", "")),
+        "parent_agent": str(claims.get("parent_agent", "")),
+        "allowed_actions": sorted(allowed),
+        "max_spend_usd": float(claims.get("max_spend_usd", 0.0)),
+        "max_depth": int(claims.get("max_depth", 0)),
+        "expires_at": str(claims.get("expires_at", "")),
+        "scope_hash": str(claims.get("scope_hash", "")),
+    }
+
+
+def decide_delegation_escalation(escalation_id: str, decision: str) -> dict[str, Any] | None:
+    row = get_delegation_row(escalation_id)
+    if row is None or row["record_type"] != "escalation":
+        return None
+    if row["status"] != "pending":
+        return get_delegation_record(escalation_id)
+    approved = decision in {"approve", "approve_once", "allow"}
+    decided = iso()
+    with transaction() as conn:
+        conn.execute(
+            "UPDATE delegation_tokens SET status = ?, decision = ?, decided_at = ? "
+            "WHERE id = ? AND record_type = 'escalation' AND status = 'pending'",
+            ("approved" if approved else "held", "approve" if approved else "reject", decided, escalation_id),
+        )
+    return get_delegation_record(escalation_id)
+
+
 def robotics_offline_spec() -> dict[str, Any]:
     return {
         "algorithm": "HMAC-SHA256",
@@ -2374,6 +2725,9 @@ def v2_checkpoint_record(record_id: str) -> tuple[str, Any] | None:
     if candidate.startswith("ovr_"):
         row = get_robotics_row(candidate)
         return ("override", row) if row else None
+    if candidate.startswith("dle_"):
+        row = get_delegation_row(candidate)
+        return ("delegation", row) if row else None
     if candidate.startswith("rwd_"):
         row = get_rewind_row(candidate)
         return ("rewind", row) if row else None
@@ -3179,6 +3533,7 @@ FEATURE_MIN_TIER = {
     "affect_engine": "plus",
     "escrow_bundles": "pro",
     "robotics_bus": "enterprise",
+    "autonomous_agents": "pro",
 }
 CHANNEL_FEATURES = {
     "slack": "instant_delivery",
@@ -4233,7 +4588,7 @@ def home_page() -> str:
     <article class="service-card"><div class="num">01 / HUMAN IN THE LOOP</div><h3>Human-in-the-Loop Approvals</h3><p>Zero-custody 2FA checkpoints for emails, payments, and database mutations.</p><div class="endpoint mono">/v1/approvals</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=approval">Test This Pop-Up</a></div></article>
     <article class="service-card"><div class="num">02 / ATOMIC ESCROW</div><h3>Atomic Multi-Agent Escrow</h3><p>All-or-nothing multi-agent transaction commits: BEGIN → APPROVE → COMMIT / ROLLBACK.</p><div class="endpoint mono">/v1/escrow/bundles</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=escrow">Test This Pop-Up</a></div></article>
     <article class="service-card"><div class="num">03 / AFFECT GUARDRAILS</div><h3>Affect &amp; Anti-Manipulation Guardrails</h3><p>Dynamic behavioral steering plus automatic escalation for high-pressure urgency or coercion.</p><div class="endpoint mono">/v1/affect/state</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=affect">Test This Pop-Up</a></div></article>
-    <article class="service-card"><div class="num">04 / PHYSICAL OS</div><h3>Robotics Physical-OS Safety Bus</h3><p>Offline-verifiable kinematic and geofence capability tokens with mobile safe-hold overrides.</p><div class="endpoint mono">/v1/robotics/envelope</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=robotics">Test This Pop-Up</a></div></article>
+    <article class="service-card"><div class="num">04 / DELEGATION</div><h3>Scoped Sub-Agent Delegation Chains</h3><p>Monotonically attenuated, time-boxed capability tokens for child sub-agents, with escalation when bounds are exceeded.</p><div class="endpoint mono">/v1/delegation/mint</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=delegation">Test This Pop-Up</a></div></article>
     <article class="service-card"><div class="num">05 / CTRL+Z</div><h3>Grant Rewind &amp; Autonomous Self-Correction</h3><p>Blast-radius preview, one-tap compensating undo receipts, and machine-readable repair plans.</p><div class="endpoint mono">/v1/rewind/*</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=rewind">Test This Pop-Up</a></div></article>
   </div>
 </section>
@@ -4298,7 +4653,7 @@ def try_page() -> str:
     <button class="try-tab" type="button" role="tab" data-try-tab="approval" aria-selected="true">01 Approvals</button>
     <button class="try-tab" type="button" role="tab" data-try-tab="escrow" aria-selected="false">02 Atomic Escrow</button>
     <button class="try-tab" type="button" role="tab" data-try-tab="affect" aria-selected="false">03 Affect Guardrails</button>
-    <button class="try-tab" type="button" role="tab" data-try-tab="robotics" aria-selected="false">04 Robotics Bus</button>
+    <button class="try-tab" type="button" role="tab" data-try-tab="delegation" aria-selected="false">04 Delegation</button>
     <button class="try-tab" type="button" role="tab" data-try-tab="rewind" aria-selected="false">05 Rewind + Repair</button>
   </div>
   <div class="try-panel active" id="try-approval" data-try-panel="approval" role="tabpanel">
@@ -4318,11 +4673,11 @@ def try_page() -> str:
     <div class="meter-wrap"><div class="meter-head"><span>Intensity 0.82</span><span class="threshold-badge">Threshold 0.65 · escalation</span></div><div class="meter-track"><div class="meter-fill" style="width:82%"></div></div></div>
     <form method="post" action="/v1/try/affect"><button class="btn" type="submit">Trigger affect pop-up</button></form>
   </div>
-  <div class="try-panel" id="try-robotics" data-try-panel="robotics" role="tabpanel">
-    <span class="eyebrow">/v1/robotics/envelope</span><h2>Robotics Physical-OS Safety Bus</h2>
-    <p class="sub">Telemetry-first safety card with kinematic limits, geofence, actuator list, and safe-hold.</p>
-    <div class="telemetry-grid"><div class="telemetry-cell"><span>Max velocity</span><strong>0.8 m/s</strong></div><div class="telemetry-cell"><span>Max force</span><strong>40 N</strong></div><div class="telemetry-cell"><span>Geofence</span><strong>cell-7</strong></div></div>
-    <form method="post" action="/v1/try/robotics"><button class="btn" type="submit">Trigger robotics pop-up</button></form>
+  <div class="try-panel" id="try-delegation" data-try-panel="delegation" role="tabpanel">
+    <span class="eyebrow">/v1/delegation/mint</span><h2>Scoped Sub-Agent Delegation Chains</h2>
+    <p class="sub">Mint monotonically attenuated, time-boxed capability tokens for child sub-agents. When a sub-agent exceeds bounds, Grant escalates to a dedicated human checkpoint.</p>
+    <div class="telemetry-grid"><div class="telemetry-cell"><span>Max spend</span><strong>$2.00</strong></div><div class="telemetry-cell"><span>Max depth</span><strong>1</strong></div><div class="telemetry-cell"><span>TTL</span><strong>30 min</strong></div></div>
+    <form method="post" action="/v1/try/delegation"><button class="btn" type="submit">Trigger delegation pop-up</button></form>
   </div>
   <div class="try-panel" id="try-rewind" data-try-panel="rewind" role="tabpanel">
     <span class="eyebrow">/v1/rewind/*</span><h2>Rewind (Ctrl+Z) + Auto-Repair</h2>
@@ -5123,11 +5478,12 @@ curl -X POST __GRANT_BASE__/v1/escrow/bundles -H 'content-type: application/json
 curl -X POST __GRANT_BASE__/v1/affect/state -H 'content-type: application/json' \\
   -d '{"agent":"support-agent","tone":"de-escalating","intensity":0.4,"context_summary":"Angry customer thread","workspace":"support"}'
 
-# Robotics — offline-verifiable capability envelope and safe-hold override
-curl -X POST __GRANT_BASE__/v1/robotics/envelope -H 'content-type: application/json' \\
-  -d '{"robot_id":"arm-7","operator_workspace":"factory","max_velocity_mps":0.8,"max_force_newtons":40,"geofence_id":"cell-a","allowed_actuators":["gripper"],"ttl_minutes":60}'
-curl -X POST __GRANT_BASE__/v1/robotics/verify-offline-spec</code></pre>
-<p class="sub">Escrow needs Pro, affect needs Plus, robotics needs Enterprise. Every response is fingerprint-only: no raw PII, passwords, or payment secrets.</p>
+# Delegation — monotonically attenuated, time-boxed sub-agent capability tokens
+curl -X POST __GRANT_BASE__/v1/delegation/mint -H 'content-type: application/json' \\
+  -d '{"parent_agent":"planner","child_agent":"researcher","allowed_actions":["search_docs","summarize"],"max_spend_usd":2.0,"max_depth":1,"ttl_minutes":30,"workspace":"ops"}'
+curl -X POST __GRANT_BASE__/v1/delegation/verify -H 'content-type: application/json' \\
+  -d '{"delegation_token":"<token>","child_agent":"researcher","action":"search_docs","spend_usd":0.10,"depth":0,"workspace":"ops"}'</code></pre>
+<p class="sub">Escrow needs Pro, affect needs Plus, delegation needs the Autonomous Agents capability. Every response is fingerprint-only: no raw PII, passwords, or payment secrets.</p>
 </section>
 <section class="section glass"><h2>Pop-up triggers</h2>
 <p class="sub">The approval card stays pure and fast. Choose the trigger that matches where your agent runs.</p>
@@ -5154,8 +5510,10 @@ POST /v1/gateways              register an MCP/HTTP gateway
 POST /v1/escrow/bundles        stage an atomic multi-step escrow bundle
 GET  /v1/escrow/bundles/{id}   read status and committed signed receipts
 POST /v1/affect/state          request a signed or human-gated affect state
-POST /v1/robotics/envelope     mint an offline-verifiable capability token
-POST /v1/robotics/override     pause in safe-hold and request scoped approval
+POST /v1/delegation/mint       mint a monotonically attenuated child-agent token
+POST /v1/delegation/verify     verify a child action; escalate on bound violations
+POST /v1/robotics/envelope     mint an offline-verifiable capability token (compat)
+POST /v1/robotics/override     pause in safe-hold and request scoped approval (compat)
 POST /g/mcp/{token}            approval-gated MCP JSON-RPC proxy
 ANY  /g/http/{token}/{path}    approval-gated HTTP proxy
 GET  /pricing                  four public plan tiers
@@ -5829,6 +6187,57 @@ def robotics_checkpoint_page(record: dict[str, Any]) -> str:
             "Hold Actuator",
         ),
         note='<div class="safe-hold">Safe-hold is active · no physical action is allowed until you decide</div>',
+    )
+
+
+def delegation_checkpoint_page(record: dict[str, Any]) -> str:
+    status = str(record.get("status", "pending"))
+    actions = record.get("allowed_actions", [])
+    actions_text = ", ".join(clean(a, 60) for a in actions[:8]) if isinstance(actions, list) else ""
+    details = v2_details(
+        [
+            ("Escalation", record.get("escalation_id", record.get("id", ""))),
+            ("Delegation", record.get("delegation_id", record.get("parent_id", ""))),
+            ("Parent agent", record.get("parent_agent", "")),
+            ("Child agent", record.get("child_agent", "")),
+            ("Allowed actions", actions_text or "none"),
+            ("Max spend", f"${float(record.get('max_spend_usd', 0.0) or 0.0):.2f}"),
+            ("Max depth", record.get("max_depth", 0)),
+            ("Requested depth", record.get("current_depth", 0)),
+            ("Reason", record.get("reason", "")),
+            ("Expires", friendly_expiry(record.get("expires_at", ""))),
+        ]
+    )
+    if status in {"approved", "held"}:
+        headline = "Scoped delegation granted." if status == "approved" else "Delegation held."
+        lede = (
+            "The operator granted a scoped exception for this sub-agent. The original delegation bounds remain unchanged."
+            if status == "approved"
+            else "No exception was granted. The sub-agent remains blocked from exceeding its delegated bounds."
+        )
+        return v2_shell(
+            "Delegation escalation decided — Grant",
+            "Delegation escalation",
+            headline,
+            lede,
+            details,
+            "",
+            note='<div class="safe-hold">'
+            + ("✓ Scoped exception granted" if status == "approved" else "× Bounds enforced · sub-agent held")
+            + "</div>",
+        )
+    return v2_shell(
+        "Delegation Escalation — Grant",
+        "Delegation Escalation",
+        "Sub-agent exceeded delegation bounds.",
+        "A child sub-agent attempted an action outside its monotonically attenuated, time-boxed capability token. Grant paused the action and asks for one scoped human decision.",
+        details,
+        v2_actions(
+            str(record.get("escalation_id", record.get("id", ""))),
+            "Grant Scoped Exception",
+            "Hold Sub-Agent",
+        ),
+        note='<div class="safe-hold">Bounds enforced · no out-of-scope action is allowed until you decide</div>',
     )
 
 
@@ -7787,7 +8196,7 @@ async def demo_request(http_request: Request) -> RedirectResponse:
 async def try_service_popup(service: str, http_request: Request) -> RedirectResponse:
     """Create a real, isolated demo checkpoint with no account or API key."""
     name = str(service or "").strip().lower()
-    if name not in {"approval", "escrow", "affect", "robotics", "rewind"}:
+    if name not in {"approval", "escrow", "affect", "delegation", "robotics", "rewind"}:
         raise HTTPException(status_code=404, detail="Unknown demo service.")
     principal = validate_bearer_if_present(http_request)
     if not public_call_allowed(
@@ -7838,6 +8247,33 @@ async def try_service_popup(service: str, http_request: Request) -> RedirectResp
             skip_gate=True,
         )
         return RedirectResponse(f"/approve/{state['id']}", status_code=303)
+    if name == "delegation":
+        token = mint_delegation_token(
+            DelegationMintIn(
+                parent_agent="planner-agent",
+                child_agent="research-subagent",
+                allowed_actions=["search_docs", "summarize"],
+                max_spend_usd=2.0,
+                max_depth=1,
+                ttl_minutes=30,
+                workspace="try",
+            ),
+            "try",
+            skip_gate=True,
+        )
+        _, escalation = verify_delegation_token(
+            DelegationVerifyIn(
+                delegation_token=str(token["delegation_token"]),
+                child_agent="research-subagent",
+                action="purchase_api",
+                spend_usd=5.0,
+                depth=2,
+                workspace="try",
+            ),
+            "try",
+            skip_gate=True,
+        )
+        return RedirectResponse(f"/approve/{escalation['escalation_id']}", status_code=303)
     if name == "robotics":
         envelope = mint_robotics_capability(
             RoboticsEnvelopeIn(
@@ -8376,11 +8812,12 @@ MCP_AFFECT_TOOL = {
     },
 }
 
-MCP_ROBOTICS_ENVELOPE_TOOL = {
-    "name": "mint_robotics_envelope",
+MCP_DELEGATION_MINT_TOOL = {
+    "name": "mint_subagent_delegation",
     "description": (
-        "Mint an HMAC-signed physical capability envelope for robots, drones, or edge "
-        "controllers that must verify authority offline."
+        "Mint a monotonically attenuated, time-boxed capability token for a child "
+        "sub-agent. The token encodes allowed actions, spend, depth, TTL, and workspace; "
+        "children can only receive stricter bounds than their parent."
     ),
     "annotations": {
         "readOnlyHint": False,
@@ -8391,146 +8828,109 @@ MCP_ROBOTICS_ENVELOPE_TOOL = {
     "inputSchema": {
         "type": "object",
         "properties": {
-            "robot_id": {
+            "parent_agent": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 120,
-                "description": (
-                    "Stable identifier of the physical robot or controller covered by the "
-                    "capability envelope. Maximum 120 characters."
-                ),
+                "description": "Identifier of the parent agent minting the delegation token.",
             },
-            "operator_workspace": {
-                "type": "string",
-                "maxLength": 60,
-                "description": (
-                    "Operator workspace used for enterprise plan gating and audit routing. "
-                    "Bearer API keys override this field."
-                ),
-            },
-            "max_velocity_mps": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 1000,
-                "description": (
-                    "Maximum permitted linear velocity in meters per second. The value is "
-                    "signed into the compact token and enforced by the edge controller."
-                ),
-            },
-            "max_force_newtons": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 100000,
-                "description": (
-                    "Maximum permitted actuator force in newtons. The value is signed into the "
-                    "capability token so the controller can refuse excess force locally."
-                ),
-            },
-            "geofence_id": {
+            "child_agent": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 120,
-                "description": (
-                    "Identifier of the approved operating zone. Grant stores the identifier "
-                    "only, not coordinates or location personal data."
-                ),
+                "description": "Identifier of the child sub-agent receiving the attenuated token.",
             },
-            "allowed_actuators": {
+            "allowed_actions": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": (
-                    "Actuator identifiers permitted under this envelope, such as 'arm_left' or "
-                    "'throttle'. At least one is required; duplicates are removed."
-                ),
+                "description": "Action identifiers the child sub-agent is allowed to perform. Must be a subset of parent actions when delegating from a parent token.",
+            },
+            "max_spend_usd": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1000000,
+                "description": "Maximum spend in USD the child sub-agent may authorize. Must be <= parent max spend when attenuating.",
+            },
+            "max_depth": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 32,
+                "description": "Maximum further delegation depth allowed from this child token. Must be monotonically attenuated.",
             },
             "ttl_minutes": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 10080,
-                "description": (
-                    "Lifetime of the capability token in minutes. Expired tokens fail offline "
-                    "verification without a cloud round-trip."
-                ),
+                "description": "Token lifetime in minutes. Child TTL cannot exceed the remaining parent TTL.",
+            },
+            "workspace": {
+                "type": "string",
+                "maxLength": 60,
+                "description": "Workspace used for plan gating and audit routing. Bearer API keys override this value.",
+            },
+            "parent_token": {
+                "type": "string",
+                "maxLength": 4096,
+                "description": "Optional parent delegation token. When present, the child token is monotonically attenuated from it.",
             },
         },
-        "required": [
-            "robot_id",
-            "max_velocity_mps",
-            "max_force_newtons",
-            "geofence_id",
-            "allowed_actuators",
-        ],
+        "required": ["parent_agent", "child_agent", "allowed_actions", "max_spend_usd", "max_depth"],
     },
 }
 
-MCP_ROBOTICS_OVERRIDE_TOOL = {
-    "name": "request_robotics_override",
+MCP_DELEGATION_VERIFY_TOOL = {
+    "name": "verify_subagent_delegation",
     "description": (
-        "Pause an actuator in safe-hold and ask a human operator for one scoped physical "
-        "override after an obstacle, unmapped zone, or envelope breach."
+        "Verify a child sub-agent action against a delegation token. If the action, spend, "
+        "depth, or agent exceeds bounds, Grant creates a dedicated Delegation Escalation "
+        "human checkpoint and returns its approval URL."
     ),
     "annotations": {
         "readOnlyHint": False,
-        "destructiveHint": True,
+        "destructiveHint": False,
         "idempotentHint": False,
         "openWorldHint": True,
     },
     "inputSchema": {
         "type": "object",
         "properties": {
-            "envelope_id": {
+            "delegation_token": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": "The signed delegation token previously minted by mint_subagent_delegation.",
+            },
+            "child_agent": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 120,
-                "description": (
-                    "Identifier of the active signed capability envelope that triggered the "
-                    "boundary event. Grant moves its actuator state to safe-hold."
-                ),
+                "description": "Child sub-agent attempting the action; must match the token's child_agent.",
             },
-            "reason": {
+            "action": {
                 "type": "string",
-                "enum": ["obstacle", "unmapped_zone", "command_exceeds_envelope"],
-                "description": (
-                    "Machine-readable trigger for the override request. Free text is not "
-                    "accepted, keeping the audit record privacy-safe."
-                ),
-            },
-            "requested_velocity_mps": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 1000,
-                "description": (
-                    "Optional velocity requested by the controller. Included only as a signed "
-                    "fingerprint so a human can see the scope of the override."
-                ),
-            },
-            "requested_force_newtons": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 100000,
-                "description": (
-                    "Optional force requested by the controller. Included in the scoped "
-                    "override fingerprint, never as raw physical telemetry."
-                ),
-            },
-            "requested_actuator": {
-                "type": "string",
+                "minLength": 1,
                 "maxLength": 120,
-                "description": (
-                    "Optional actuator identifier needing the one-time override, such as "
-                    "'gripper'. Grant stores a sanitized identifier only."
-                ),
+                "description": "Action identifier the child sub-agent wants to perform.",
             },
-            "operator_workspace": {
+            "spend_usd": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1000000,
+                "description": "Requested spend in USD for this action. Values above the token bound trigger escalation.",
+            },
+            "depth": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 64,
+                "description": "Current delegation depth. Values above the token bound trigger escalation.",
+            },
+            "workspace": {
                 "type": "string",
                 "maxLength": 60,
-                "description": (
-                    "Operator workspace used for enterprise plan gating. Bearer API keys "
-                    "override this value; maximum 60 characters."
-                ),
+                "description": "Workspace used for plan gating and audit routing. Bearer API keys override this value.",
             },
         },
-        "required": ["envelope_id", "reason"],
+        "required": ["delegation_token", "child_agent", "action"],
     },
 }
 
@@ -8714,8 +9114,8 @@ MCP_TOOLS = (
     {**MCP_STATUS_TOOL, "name": "check_approval_status"},
     MCP_ESCROW_TOOL,
     MCP_AFFECT_TOOL,
-    MCP_ROBOTICS_ENVELOPE_TOOL,
-    MCP_ROBOTICS_OVERRIDE_TOOL,
+    MCP_DELEGATION_MINT_TOOL,
+    MCP_DELEGATION_VERIFY_TOOL,
     MCP_COMPILE_POLICY_TOOL,
     MCP_PREVIEW_REWIND_TOOL,
     MCP_UNDO_REWIND_TOOL,
@@ -8768,7 +9168,8 @@ def public_openapi_document() -> dict[str, Any]:
             {"name": "Receipts", "description": "Public signed Magic Receipts."},
             {"name": "Escrow", "description": "Atomic multi-agent intent escrow."},
             {"name": "Affect", "description": "Behavioral state engine with anti-manipulation gates."},
-            {"name": "Robotics", "description": "Physical capability envelopes and safe-hold overrides."},
+            {"name": "Delegation", "description": "Scoped sub-agent delegation minting, verification, and escalation."},
+            {"name": "Robotics", "description": "Physical capability envelopes and safe-hold overrides (compatibility)."},
             {"name": "Rewind", "description": "Ctrl+Z compensating undo receipts and deterministic auto-repair blueprints."},
             {"name": "Policy", "description": "Deterministic, zero-network schema and decision self-study."},
         ],
@@ -9038,6 +9439,40 @@ def public_openapi_document() -> dict[str, Any]:
                     },
                 }
             },
+            "/v1/delegation/mint": {
+                "post": {
+                    "tags": ["Delegation"],
+                    "summary": "Mint a monotonically attenuated, time-boxed delegation token",
+                    "operationId": "mintSubagentDelegation",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/DelegationMintRequest"}
+                            }
+                        },
+                    },
+                    "responses": {"201": ok_json, "400": error_json, "403": error_json},
+                }
+            },
+            "/v1/delegation/verify": {
+                "post": {
+                    "tags": ["Delegation"],
+                    "summary": "Verify a child sub-agent action and escalate on bound violations",
+                    "operationId": "verifySubagentDelegation",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/DelegationVerifyRequest"}
+                            }
+                        },
+                    },
+                    "responses": {"200": ok_json, "403": error_json, "404": error_json},
+                }
+            },
             "/v1/robotics/envelope": {
                 "post": {
                     "tags": ["Robotics"],
@@ -9260,6 +9695,32 @@ def public_openapi_document() -> dict[str, Any]:
                     },
                     "required": ["agent", "tone"],
                 },
+                "DelegationMintRequest": {
+                    "type": "object",
+                    "properties": {
+                        "parent_agent": {"type": "string"},
+                        "child_agent": {"type": "string"},
+                        "allowed_actions": {"type": "array", "items": {"type": "string"}},
+                        "max_spend_usd": {"type": "number"},
+                        "max_depth": {"type": "integer"},
+                        "ttl_minutes": {"type": "integer"},
+                        "workspace": {"type": "string"},
+                        "parent_token": {"type": "string"},
+                    },
+                    "required": ["parent_agent", "child_agent", "allowed_actions", "max_spend_usd", "max_depth"],
+                },
+                "DelegationVerifyRequest": {
+                    "type": "object",
+                    "properties": {
+                        "delegation_token": {"type": "string"},
+                        "child_agent": {"type": "string"},
+                        "action": {"type": "string"},
+                        "spend_usd": {"type": "number"},
+                        "depth": {"type": "integer"},
+                        "workspace": {"type": "string"},
+                    },
+                    "required": ["delegation_token", "child_agent", "action"],
+                },
                 "RoboticsEnvelopeRequest": {
                     "type": "object",
                     "properties": {
@@ -9305,7 +9766,7 @@ def public_openapi_document() -> dict[str, Any]:
                     "properties": {
                         "service_type": {
                             "type": "string",
-                            "enum": ["approval", "escrow", "affect", "robotics"],
+                            "enum": ["approval", "escrow", "affect", "delegation", "robotics"],
                         },
                         "source_id": {"type": "string", "minLength": 1, "maxLength": 120},
                         "action": {"type": "string", "minLength": 1, "maxLength": 120},
@@ -9517,6 +9978,18 @@ async def mcp(http_request: Request) -> Response:
         elif tool_name == "request_affect_state":
             org = principal["org_id"] if principal else safe_org_id(args.get("workspace"))
             _, result = grant_affect_state(AffectStateIn.model_validate(args), org)
+            if result.get("approval_url"):
+                result["approval_url"] = v2_public_url(str(result["approval_url"]))
+            content = result
+        elif tool_name == "mint_subagent_delegation":
+            org = principal["org_id"] if principal else safe_org_id(args.get("workspace"))
+            result = mint_delegation_token(DelegationMintIn.model_validate(args), org)
+            if result.get("approval_url"):
+                result["approval_url"] = v2_public_url(str(result["approval_url"]))
+            content = result
+        elif tool_name == "verify_subagent_delegation":
+            org = principal["org_id"] if principal else safe_org_id(args.get("workspace"))
+            _, result = verify_delegation_token(DelegationVerifyIn.model_validate(args), org)
             if result.get("approval_url"):
                 result["approval_url"] = v2_public_url(str(result["approval_url"]))
             content = result
@@ -9892,6 +10365,36 @@ async def robotics_verify_spec() -> JSONResponse:
     )
 
 
+@app.post("/v1/delegation/mint")
+async def delegation_mint(payload: DelegationMintIn, http_request: Request) -> JSONResponse:
+    """Mint a monotonically attenuated, time-boxed delegation token for a child sub-agent."""
+    result = mint_delegation_token(payload, v2_request_org(http_request, payload.workspace))
+    if result.get("approval_url"):
+        result["approval_url"] = v2_public_url(str(result["approval_url"]))
+    return JSONResponse(status_code=201, content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/delegation/verify")
+async def delegation_verify(payload: DelegationVerifyIn, http_request: Request) -> JSONResponse:
+    """Verify a child sub-agent action against its delegation bounds; escalate on violations."""
+    status, result = verify_delegation_token(
+        payload, v2_request_org(http_request, payload.workspace)
+    )
+    if result.get("approval_url"):
+        result["approval_url"] = v2_public_url(str(result["approval_url"]))
+    return JSONResponse(status_code=status, content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/v1/delegation/records/{record_id}")
+async def delegation_record_status(record_id: str) -> JSONResponse:
+    result = get_delegation_record(record_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Delegation record not found.")
+    if result.get("approval_url"):
+        result["approval_url"] = v2_public_url(str(result["approval_url"]))
+    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/receipt/{req_id}", response_class=HTMLResponse)
 async def public_receipt(req_id: str) -> HTMLResponse:
     checkpoint = v2_checkpoint_record(req_id)
@@ -9900,6 +10403,11 @@ async def public_receipt(req_id: str) -> HTMLResponse:
         if bundle is None:
             raise HTTPException(status_code=404, detail="Receipt not found.")
         return HTMLResponse(escrow_checkpoint_page(bundle), headers={"Cache-Control": "no-store"})
+    if checkpoint and checkpoint[0] == "delegation":
+        record = get_delegation_record(str(checkpoint[1]["id"]))
+        if record is None:
+            raise HTTPException(status_code=404, detail="Receipt not found.")
+        return HTMLResponse(delegation_checkpoint_page(record), headers={"Cache-Control": "no-store"})
     request_row, canonical = _approval_snapshots(req_id)
     if request_row is None:
         raise HTTPException(status_code=404, detail="Receipt not found.")
@@ -9931,6 +10439,11 @@ async def checkpoint(http_request: Request, req_id: str) -> HTMLResponse:
         if kind == "rewind":
             return HTMLResponse(
                 rewind_checkpoint_page(rewind_record(row) or {}),
+                headers={"Cache-Control": "no-store"},
+            )
+        if kind == "delegation":
+            return HTMLResponse(
+                delegation_checkpoint_page(get_delegation_record(str(row["id"])) or {}),
                 headers={"Cache-Control": "no-store"},
             )
         return HTMLResponse(
@@ -9986,6 +10499,12 @@ async def checkpoint_decide(
             result = decide_affect_state(str(row["id"]), choice)
             if result is None:
                 raise HTTPException(status_code=404, detail="Affect state not found.")
+            telemetry.mark_decision(str(row["id"]), choice, http_request)
+            return RedirectResponse(f"/approve/{row['id']}", status_code=303)
+        if kind == "delegation":
+            result = decide_delegation_escalation(str(row["id"]), choice)
+            if result is None:
+                raise HTTPException(status_code=404, detail="Delegation escalation not found.")
             telemetry.mark_decision(str(row["id"]), choice, http_request)
             return RedirectResponse(f"/approve/{row['id']}", status_code=303)
         result = decide_robotics_override(str(row["id"]), choice)

@@ -303,8 +303,8 @@ def test_mcp_v2_tools_are_discoverable_and_callable(api):
     for name in (
         "create_escrow_bundle",
         "request_affect_state",
-        "mint_robotics_envelope",
-        "request_robotics_override",
+        "mint_subagent_delegation",
+        "verify_subagent_delegation",
     ):
         tool = tools[name]
         assert tool["annotations"]["readOnlyHint"] is False
@@ -357,32 +357,36 @@ def test_mcp_v2_tools_are_discoverable_and_callable(api):
     )
     assert affect_result["affect_token_verified"] is True
 
-    envelope_result = call(
-        "mint_robotics_envelope",
+    delegation_result = call(
+        "mint_subagent_delegation",
         {
-            "robot_id": "drone-3",
-            "operator_workspace": "v2_mcp_robotics",
-            "max_velocity_mps": 12.5,
-            "max_force_newtons": 8,
-            "geofence_id": "zone-b",
-            "allowed_actuators": ["throttle"],
+            "parent_agent": "planner",
+            "child_agent": "researcher",
+            "allowed_actions": ["search_docs"],
+            "max_spend_usd": 2.0,
+            "max_depth": 1,
+            "ttl_minutes": 30,
+            "workspace": "v2_mcp_delegation",
         },
         enterprise,
         4,
     )
-    assert envelope_result["envelope_id"].startswith("env_")
+    assert delegation_result["delegation_id"].startswith("dlg_")
 
-    override_result = call(
-        "request_robotics_override",
+    verify_result = call(
+        "verify_subagent_delegation",
         {
-            "envelope_id": envelope_result["envelope_id"],
-            "reason": "obstacle",
-            "operator_workspace": "v2_mcp_robotics",
+            "delegation_token": delegation_result["delegation_token"],
+            "child_agent": "researcher",
+            "action": "purchase_api",
+            "spend_usd": 5.0,
+            "depth": 2,
+            "workspace": "v2_mcp_delegation",
         },
         enterprise,
         5,
     )
-    assert override_result["status"] == "safe_hold"
+    assert verify_result["decision"] == "escalate"
 
 
 def test_v2_features_are_hard_gated_by_plan(api):

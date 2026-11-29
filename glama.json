@@ -6,7 +6,7 @@
   "name": "grant",
   "displayName": "Grant · Human-in-the-loop approvals",
   "description": "Zero-custody consent infrastructure for AI agents. Grant pauses proposed tool calls, asks one human, and returns a signed receipt with no credentials, payment details, or raw scope values.",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -70,14 +70,14 @@
       "inputSchema": { "type": "object", "properties": { "agent": { "type": "string" }, "tone": { "type": "string" }, "intensity": { "type": "number" } } }
     },
     {
-      "name": "mint_robotics_envelope",
-      "description": "Mint a compact offline-verifiable physical capability envelope.",
-      "inputSchema": { "type": "object", "properties": { "robot_id": { "type": "string" }, "allowed_actuators": { "type": "array" } } }
+      "name": "mint_subagent_delegation",
+      "description": "Mint a monotonically attenuated, time-boxed capability token for a child sub-agent.",
+      "inputSchema": { "type": "object", "properties": { "parent_agent": { "type": "string" }, "child_agent": { "type": "string" }, "allowed_actions": { "type": "array" }, "max_spend_usd": { "type": "number" }, "max_depth": { "type": "integer" }, "ttl_minutes": { "type": "integer" }, "workspace": { "type": "string" } }, "required": ["parent_agent", "child_agent", "allowed_actions", "max_spend_usd", "max_depth"] }
     },
     {
-      "name": "request_robotics_override",
-      "description": "Hold an actuator and request a scoped human override.",
-      "inputSchema": { "type": "object", "properties": { "envelope_id": { "type": "string" }, "reason": { "type": "string" } } }
+      "name": "verify_subagent_delegation",
+      "description": "Verify a child sub-agent action against delegation bounds; escalate on violations.",
+      "inputSchema": { "type": "object", "properties": { "delegation_token": { "type": "string" }, "child_agent": { "type": "string" }, "action": { "type": "string" }, "spend_usd": { "type": "number" }, "depth": { "type": "integer" }, "workspace": { "type": "string" } }, "required": ["delegation_token", "child_agent", "action"] }
     },
     {
       "name": "compile_policy",
