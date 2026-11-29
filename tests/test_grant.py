@@ -2586,3 +2586,28 @@ def test_grantctl_stats_parser_reads_ops_token_from_env():
     assert args.url == "https://grant-approve.vercel.app"
     assert os.environ["GRANT_OPS_TOKEN"] == cli._ops_token()
 
+
+def test_grantctl_stats_prints_clean_channel_table(capsys):
+    from grant import cli
+
+    cli._print_stats(
+        {
+            "generated_at": "2026-11-29T00:00:00Z",
+            "channel_leaderboard": [
+                {
+                    "channel": "hf_email_space",
+                    "popups_7d": 4,
+                    "popups_all_time": 8,
+                    "approvals": 5,
+                    "signups": 2,
+                    "conversion_rate": 62.5,
+                }
+            ],
+        }
+    )
+    output = capsys.readouterr().out
+    assert "Grant channels - generated" in output
+    assert "hf_email_space" in output
+    assert "62.5%" in output
+    assert os.environ["GRANT_OPS_TOKEN"] not in output
+

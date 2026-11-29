@@ -92,7 +92,7 @@ def _print_stats(stats: dict[str, Any]) -> None:
         widths = [max(width, len(cell)) for width, cell in zip(widths, row)]
     def line(cells: Sequence[str]) -> str:
         return "  ".join(cell.ljust(width) for cell, width in zip(cells, widths)).rstrip()
-    print(f"Grant channels · generated {stats.get('generated_at', 'unknown')}")
+    print(f"Grant channels - generated {stats.get('generated_at', 'unknown')}")
     print(line(headers))
     print(line(tuple("-" * width for width in widths)))
     if data:
