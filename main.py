@@ -7567,7 +7567,7 @@ async def health_ready() -> JSONResponse:
             "database": "connected",
             "environment": APP_ENV,
             "signing": signing_mode(),
-            "api_version": "2.5.0",
+            "api_version": "2.5.1",
             "pool": dbmod.pool_stats(),
         }
 
@@ -9152,7 +9152,7 @@ def public_openapi_document() -> dict[str, Any]:
         "openapi": "3.1.0",
         "info": {
             "title": "Grant Zero-Wrapper API",
-            "version": "2.5.0",
+            "version": "2.5.1",
             "description": (
                 "Consent infrastructure for AI agents. API keys are Bearer "
                 "gr_live_... strings. Credential-less calls are limited to "
@@ -9811,7 +9811,7 @@ def public_openapi_document() -> dict[str, Any]:
             },
         },
         "x-grant": {
-            "version": "2.5.0",
+            "version": "2.5.1",
             "demo_limit_per_hour": DEMO_LIMIT_PER_HOUR,
             "callback_max_retries": CALLBACK_MAX_RETRIES,
             "max_request_bytes": MAX_REQUEST_BYTES,
@@ -9889,7 +9889,7 @@ async def mcp(http_request: Request) -> Response:
                 "result": {
                     "protocolVersion": requested if requested == MCP_PROTOCOL_VERSION else MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "grant", "version": "2.5.0"},
+                    "serverInfo": {"name": "grant", "version": "2.5.1"},
                     "instructions": (
                         "Grant records one scoped human decision. It never sees credentials "
                         "or payment details."

@@ -10,7 +10,7 @@ Grant is already published and active at `io.github.TheoCComputationsmain/grant-
 https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.TheoCComputationsmain%2Fgrant-consent
 ```
 
-`server.json` at the repository root declares the remote endpoint and currently publishes **v2.5.0** (description under 100 characters, as required by the registry schema). `.github/workflows/publish-mcp.yml` republishes it on `v*` tags using GitHub OIDC. To update the listing, edit `server.json`, bump the version, and push a new tag.
+`server.json` at the repository root declares the remote endpoint and currently publishes **v2.5.1** (description under 100 characters, as required by the registry schema). `.github/workflows/publish-mcp.yml` republishes it on `v*` tags using GitHub OIDC. To update the listing, edit `server.json`, bump the version, and push a new tag.
 
 **Remote MCP URL:** `https://grant-approve.vercel.app/api/mcp`
 **Public contract:** `https://grant-approve.vercel.app/openapi.json`

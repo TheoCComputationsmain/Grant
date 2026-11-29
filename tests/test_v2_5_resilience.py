@@ -388,12 +388,12 @@ def test_public_read_endpoints_are_cached(api):
     openapi = api.get("/openapi.json")
     assert openapi.status_code == 200
     assert openapi.headers["cache-control"].startswith("public")
-    assert openapi.json()["info"]["version"] == "2.5.0"
+    assert openapi.json()["info"]["version"] == "2.5.1"
 
     ready = api.get("/health/ready")
     assert ready.status_code == 200
     assert ready.headers["cache-control"].startswith("public")
-    assert ready.json()["api_version"] == "2.5.0"
+    assert ready.json()["api_version"] == "2.5.1"
     assert ready.json()["pool"]["max"] >= 0
 
     spec = api.post("/v1/robotics/verify-offline-spec")
