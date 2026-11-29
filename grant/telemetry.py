@@ -384,7 +384,10 @@ def channel_leaderboard() -> list[dict[str, Any]]:
 
 def _count(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> int:
     row = conn.execute(sql, params).fetchone()
-    return int(row[0]) if row else 0
+    if row is None:
+        return 0
+    value = next(iter(row.values())) if isinstance(row, dict) else row[0]
+    return int(value or 0)
 
 
 def overview() -> dict[str, Any]:

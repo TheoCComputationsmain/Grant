@@ -2395,6 +2395,18 @@ def test_cashfree_webhook_alias_syncs_the_email_owner():
     assert payment is None
 
 
+def test_ops_count_helper_accepts_postgres_dict_rows():
+    class Cursor:
+        def fetchone(self):
+            return {"total": 7}
+
+    class Connection:
+        def execute(self, sql, params=()):
+            return Cursor()
+
+    assert main.telemetry._count(Connection(), "SELECT COUNT(*) AS total FROM x") == 7
+
+
 def test_channel_normalization_rejects_raw_urls_and_pii():
     telemetry = main.telemetry
     assert telemetry.normalize_channel(" HF_Email_Space ") == "hf_email_space"
