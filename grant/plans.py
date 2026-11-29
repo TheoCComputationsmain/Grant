@@ -38,6 +38,9 @@ class Tier:
     white_label: bool = False
     sso_saml: bool = False
     siem_streaming: bool = False
+    escrow_bundles: bool = False
+    affect_engine: bool = False
+    robotics_bus: bool = False
 
 
 TIERS: dict[str, Tier] = {
@@ -83,6 +86,7 @@ TIERS: dict[str, Tier] = {
         ),
         conditional_auto_approve=True,
         instant_delivery=True,
+        affect_engine=True,
     ),
     "pro": Tier(
         id="pro",
@@ -109,6 +113,8 @@ TIERS: dict[str, Tier] = {
         multi_approver_routing=True,
         mobile_channels=True,
         compliance_exports=True,
+        escrow_bundles=True,
+        affect_engine=True,
     ),
     "enterprise": Tier(
         id="enterprise",
@@ -138,6 +144,9 @@ TIERS: dict[str, Tier] = {
         white_label=True,
         sso_saml=True,
         siem_streaming=True,
+        escrow_bundles=True,
+        affect_engine=True,
+        robotics_bus=True,
     ),
 }
 
@@ -178,6 +187,9 @@ def feature_locks(name: str) -> dict[str, bool]:
         "white_label": selected.white_label,
         "sso_saml": selected.sso_saml,
         "siem_streaming": selected.siem_streaming,
+        "escrow_bundles": selected.escrow_bundles,
+        "affect_engine": selected.affect_engine,
+        "robotics_bus": selected.robotics_bus,
     }
 
 

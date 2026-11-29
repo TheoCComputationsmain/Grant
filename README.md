@@ -118,6 +118,13 @@ Grant covers four interception choke points: (1) the MCP/API tool gateway, (2) t
 | `POST` | `/api/webhooks/cashfree` | Alias of `/v1/billing/webhook` (same Cashfree signature) |
 | `GET` | `/manifest.webmanifest`, `/sw.js`, `/icons/icon-{192,512}.svg` | PWA assets |
 | `GET` | `/approve/{req_id}`, `/signup`, `/account` | Checkpoint, sign-up, and standalone account app |
+| `POST` | `/v1/escrow/bundles` | Stage an atomic multi-agent escrow bundle |
+| `POST` | `/v1/escrow/bundles/{id}/join` | Add a conditional step before human approval |
+| `GET` | `/v1/escrow/bundles/{id}` | Read bundle status and committed signed receipts |
+| `POST` | `/v1/affect/state` | Request a signed or human-gated behavioral state |
+| `POST` | `/v1/robotics/envelope` | Mint an offline-verifiable physical capability envelope |
+| `POST` | `/v1/robotics/override` | Safe-hold an actuator and request a scoped override |
+| `POST` | `/v1/robotics/verify-offline-spec` | Publish public offline verification parameters |
 | `GET` | `/v1/policies/oauth-scopes` | Zero-custody OAuth scope templates |
 | `GET` | `/grant-popup.js` | Single-source pop-up `postMessage` handshake |
 | `GET` | `/grant-inject.js` | Injectable browser interceptor (`fetch`, XHR, risky clicks) |
@@ -140,6 +147,50 @@ curl -X POST https://grant-approve.vercel.app/v1/requests \
 ```
 
 The response includes `approval_url` and a ready-to-send `message`.
+
+### Grant v2 pillars
+
+All three pillars keep zero custody: identifiers, hashes, and redacted summaries only — no raw PII, passwords, or payment secrets. Plan gates are enforced server-side via the effective workspace plan (escrow: Pro, affect: Plus, robotics: Enterprise).
+
+```bash
+# Pillar 1 — atomic multi-agent intent escrow
+curl -X POST https://grant-approve.vercel.app/v1/escrow/bundles \
+  -H "Content-Type: application/json" \
+  -d '{
+    "title": "Vendor onboarding chain",
+    "workspace": "ops",
+    "ttl_minutes": 30,
+    "steps": [
+      {"agent": "scout", "action": "fetch_terms", "summary": "Fetch vendor terms", "scope_hash": "9f2c…"},
+      {"agent": "buyer", "action": "issue_po", "summary": "Issue purchase order", "scope_hash": "a41d…"}
+    ]
+  }'
+
+# Add a counterparty commitment before approval
+curl -X POST https://grant-approve.vercel.app/v1/escrow/bundles/bnd_abc/join \
+  -H "Content-Type: application/json" \
+  -d '{"agent":"legal","action":"review_terms","summary":"Review terms","workspace":"ops"}'
+
+# Pillar 2 — low/moderate tone signs in under 100 ms; coercive tone escalates to 202
+curl -X POST https://grant-approve.vercel.app/v1/affect/state \
+  -H "Content-Type: application/json" \
+  -d '{"agent":"support-agent","tone":"de-escalating","intensity":0.4,"context_summary":"Angry thread","workspace":"support"}'
+
+# Pillar 3 — compact HMAC-SHA256 capability envelope, verifiable on the edge
+curl -X POST https://grant-approve.vercel.app/v1/robotics/envelope \
+  -H "Content-Type: application/json" \
+  -d '{"robot_id":"arm-7","operator_workspace":"factory","max_velocity_mps":0.8,"max_force_newtons":40,"geofence_id":"cell-a","allowed_actuators":["gripper"],"ttl_minutes":60}'
+
+curl -X POST https://grant-approve.vercel.app/v1/robotics/override \
+  -H "Content-Type: application/json" \
+  -d '{"envelope_id":"env_abc","reason":"unmapped_zone","requested_velocity_mps":0.2,"operator_workspace":"factory"}'
+
+curl -X POST https://grant-approve.vercel.app/v1/robotics/verify-offline-spec
+```
+
+The unified `/approve/{bundle_or_req_id}` pop-up renders every escrow step as a numbered chain. **Continue** commits all steps at once with simultaneous signed receipts; **Cancel** or expiry rolls back the whole bundle. Affect escalations and robotics overrides use the same editorial checkpoint with **Approve once / Hold** controls.
+
+MCP exposes `create_escrow_bundle`, `request_affect_state`, `mint_robotics_envelope`, and `request_robotics_override` at `/api/mcp` with `readOnlyHint: false` and `openWorldHint: true`.
 
 ---
 

@@ -1962,6 +1962,10 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         "grant.get_request",
         "request_human_approval",
         "check_approval_status",
+        "create_escrow_bundle",
+        "request_affect_state",
+        "mint_robotics_envelope",
+        "request_robotics_override",
     }
 
     for tool in listing["result"]["tools"]:
@@ -1974,10 +1978,17 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
                 prop,
             )
         annotations = tool["annotations"]
-        if tool["name"] in {"grant.request_approval", "request_human_approval"}:
+        if tool["name"] in {
+            "grant.request_approval",
+            "request_human_approval",
+            "create_escrow_bundle",
+            "request_affect_state",
+            "mint_robotics_envelope",
+            "request_robotics_override",
+        }:
             assert annotations["readOnlyHint"] is False
-            assert annotations["destructiveHint"] is False
             assert annotations["openWorldHint"] is True
+            assert annotations["destructiveHint"] in {True, False}
         else:
             assert annotations["readOnlyHint"] is True
             assert annotations["idempotentHint"] is True

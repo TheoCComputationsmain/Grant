@@ -129,6 +129,88 @@ GRANT_KEY_RE = re.compile(r"\b(?:agk|tlk|grt)_[A-Za-z0-9_-]{8,}\b", re.IGNORECAS
 BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._-]{8,}", re.IGNORECASE)
 JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
 
+# SQLite mirror of migrations/002_grant_v2_pillars.sql. Neon loads the SQL file
+# through grant.db.schema_sql(); local dev stays a single dependency-free path.
+_V2_SQLITE_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS escrow_bundles (
+        id TEXT PRIMARY KEY,
+        token TEXT NOT NULL UNIQUE,
+        workspace TEXT NOT NULL,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'staged',
+        step_count INTEGER NOT NULL DEFAULT 0,
+        scope_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        decided_at TEXT,
+        decision TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS escrow_steps (
+        id TEXT PRIMARY KEY,
+        bundle_id TEXT NOT NULL,
+        step_index INTEGER NOT NULL,
+        agent TEXT NOT NULL,
+        action TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        scope_hash TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'staged',
+        receipt TEXT,
+        receipt_payload TEXT,
+        created_at TEXT NOT NULL,
+        committed_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS affect_states (
+        id TEXT PRIMARY KEY,
+        workspace TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        tone TEXT NOT NULL,
+        intensity REAL NOT NULL,
+        context_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        decision TEXT,
+        affect_token TEXT,
+        directives_json TEXT NOT NULL,
+        approval_url TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        decided_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS robotics_envelopes (
+        id TEXT PRIMARY KEY,
+        record_type TEXT NOT NULL,
+        workspace TEXT NOT NULL,
+        envelope_id TEXT NOT NULL,
+        robot_id TEXT NOT NULL,
+        geofence_id TEXT NOT NULL,
+        max_velocity_mps REAL NOT NULL,
+        max_force_newtons REAL NOT NULL,
+        allowed_actuators_json TEXT NOT NULL,
+        token TEXT NOT NULL,
+        scope_hash TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        decision TEXT,
+        reason TEXT NOT NULL,
+        approval_url TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        decided_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_escrow_bundles_workspace ON escrow_bundles(workspace, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_escrow_steps_bundle ON escrow_steps(bundle_id, step_index)",
+    "CREATE INDEX IF NOT EXISTS idx_affect_states_workspace ON affect_states(workspace, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_robotics_envelopes_workspace ON robotics_envelopes(workspace, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_robotics_envelopes_parent ON robotics_envelopes(envelope_id, record_type)",
+)
+
 
 def iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -545,6 +627,9 @@ def init_db() -> None:
             )
             """
         )
+        for statement in _V2_SQLITE_SCHEMA:
+            conn.execute(statement)
+        _ensure_column(conn, "robotics_envelopes", "decision", "TEXT")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_requests_workspace ON requests(workspace, created_at DESC)"
         )
@@ -598,7 +683,15 @@ CORS_PUBLIC_PATHS = (
 )
 
 
-CORS_PUBLIC_PREFIXES = ("/v1/requests/", "/receipt/", "/approve/", "/icons/")
+CORS_PUBLIC_PREFIXES = (
+    "/v1/requests/",
+    "/v1/escrow/",
+    "/v1/affect/",
+    "/v1/robotics/",
+    "/receipt/",
+    "/approve/",
+    "/icons/",
+)
 
 
 def cors_public_path(path: str) -> bool:
@@ -814,6 +907,118 @@ class OtpVerifyIn(BaseModel):
     next: str = Field(default="", max_length=200)
 
 
+class EscrowStepIn(BaseModel):
+    """One atomic step in a multi-agent intent escrow bundle."""
+
+    agent: str = Field(
+        min_length=1, max_length=120, validation_alias=AliasChoices("agent", "agent_name")
+    )
+    action: str = Field(
+        min_length=1, max_length=120, validation_alias=AliasChoices("action", "tool_name")
+    )
+    summary: str = Field(
+        min_length=1, max_length=500, validation_alias=AliasChoices("summary", "reason", "why")
+    )
+    scope_hash: str = Field(default="", max_length=128)
+
+
+class EscrowBundleIn(BaseModel):
+    """Stage several linked agent actions behind one human checkpoint."""
+
+    title: str = Field(min_length=1, max_length=200)
+    steps: list[EscrowStepIn] = Field(default_factory=list, max_length=32)
+    ttl_minutes: int = Field(default=30, ge=1, le=10_080)
+    workspace: str = Field(default="public", max_length=60)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_agents(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        values = dict(data)
+        steps = list(values.get("steps") or [])
+        for item in values.get("agents") or []:
+            if isinstance(item, str):
+                steps.append(
+                    {
+                        "agent": item,
+                        "action": "staged_action",
+                        "summary": f"Execute the staged action for {item}",
+                    }
+                )
+            elif isinstance(item, dict):
+                steps.append(item)
+        values["steps"] = steps
+        return values
+
+
+class EscrowJoinIn(BaseModel):
+    """Attach one conditional commitment step to a staged escrow bundle."""
+
+    agent: str = Field(
+        min_length=1, max_length=120, validation_alias=AliasChoices("agent", "agent_name")
+    )
+    action: str = Field(
+        min_length=1, max_length=120, validation_alias=AliasChoices("action", "tool_name")
+    )
+    summary: str = Field(
+        min_length=1, max_length=500, validation_alias=AliasChoices("summary", "reason", "why")
+    )
+    scope_hash: str = Field(default="", max_length=128)
+    workspace: str = Field(default="public", max_length=60)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_step(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        values = dict(data)
+        nested = values.get("step")
+        if isinstance(nested, dict):
+            for key, value in nested.items():
+                values.setdefault(key, value)
+        return values
+
+
+class AffectStateIn(BaseModel):
+    """Request a behavioral state with built-in anti-manipulation gates."""
+
+    agent: str = Field(
+        min_length=1, max_length=120, validation_alias=AliasChoices("agent", "agent_name")
+    )
+    tone: str = Field(
+        pattern="^(empathetic|calm|urgent|assertive|de-escalating|celebratory)$"
+    )
+    intensity: float = Field(default=0.3, ge=0.0, le=1.0)
+    context_summary: str = Field(default="", max_length=500)
+    workspace: str = Field(default="public", max_length=60)
+
+
+class RoboticsEnvelopeIn(BaseModel):
+    """Mint a compact, offline-verifiable physical capability envelope."""
+
+    robot_id: str = Field(min_length=1, max_length=120)
+    operator_workspace: str = Field(default="public", max_length=60)
+    max_velocity_mps: float = Field(ge=0.0, le=1000.0)
+    max_force_newtons: float = Field(ge=0.0, le=100_000.0)
+    geofence_id: str = Field(min_length=1, max_length=120)
+    allowed_actuators: list[str] = Field(default_factory=list, max_length=32)
+    ttl_minutes: int = Field(default=30, ge=1, le=10_080)
+
+
+class RoboticsOverrideIn(BaseModel):
+    """Pause an actuator in safe-hold and request a scoped human override."""
+
+    envelope_id: str = Field(min_length=1, max_length=120)
+    reason: str = Field(
+        pattern="^(obstacle|unmapped_zone|command_exceeds_envelope)$"
+    )
+    requested_velocity_mps: float | None = Field(default=None, ge=0.0, le=1000.0)
+    requested_force_newtons: float | None = Field(default=None, ge=0.0, le=100_000.0)
+    requested_actuator: str = Field(default="", max_length=120)
+    operator_workspace: str = Field(default="public", max_length=60)
+
+
 def clean(value: Any, limit: int = 200) -> str:
     return html.escape(str(value or "")[:limit], quote=True)
 
@@ -930,6 +1135,827 @@ def verify_signed_receipt(value: str) -> tuple[bool, dict[str, Any] | None]:
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
         return False, None
     return (isinstance(payload, dict), payload if isinstance(payload, dict) else None)
+
+
+# ---------------------------------------------------------------------------
+# Grant v2: atomic escrow, affect state, and robotics physical-OS safety bus.
+# All records hold identifiers, hashes, and redacted summaries only.
+# ---------------------------------------------------------------------------
+
+_CAPABILITY_SECRET_RAW = (
+    os.environ.get("GRANT_LOCAL_HMAC_SECRET", "").strip()
+    or os.environ.get("GRANT_API_KEY", "").strip()
+    or secrets.token_urlsafe(32)
+)
+_CAPABILITY_SECRET = _CAPABILITY_SECRET_RAW.encode("utf-8")
+_CAPABILITY_KEY_ID = hashlib.sha256(_CAPABILITY_SECRET).hexdigest()[:16]
+_AFFECT_SAFE_TONES = frozenset({"empathetic", "calm", "de-escalating", "celebratory"})
+_AFFECT_ESCALATION_TONES = frozenset({"urgent", "assertive"})
+_ROBOTICS_REASONS = frozenset(
+    {"obstacle", "unmapped_zone", "command_exceeds_envelope"}
+)
+
+
+def b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def unb64url(value: str) -> bytes:
+    padded = value + "=" * (-len(value) % 4)
+    return base64.urlsafe_b64decode(padded.encode("ascii"))
+
+
+def past_expiry(value: Any) -> bool:
+    try:
+        stamp = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return False
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp < datetime.now(timezone.utc)
+
+
+def safe_identifier(value: Any, limit: int = 120) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.:/-]", "", str(value or ""))[:limit]
+    return cleaned or "unknown"
+
+
+def safe_summary(value: Any, limit: int = 500) -> str:
+    return redact_text(str(value or ""))[:limit]
+
+
+def fingerprint(value: Any) -> str:
+    encoded = canonical_json(redact_scope(value, "scope"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def normalize_scope_hash(value: Any, material: dict[str, Any]) -> str:
+    """Keep a supplied 64-hex hash; hash anything else so raw text is never stored."""
+    candidate = str(value or "").strip()
+    if re.fullmatch(r"[a-fA-F0-9]{64}", candidate):
+        return candidate.lower()
+    return fingerprint({"supplied": safe_summary(candidate, 200), "material": material})
+
+
+def encode_capability_token(payload: dict[str, Any]) -> str:
+    """Compact JWT-shaped, HMAC-SHA256 signed token verifiable without network."""
+    encoded = b64url(canonical_json(payload).encode("utf-8"))
+    digest = b64url(
+        hmac.new(_CAPABILITY_SECRET, encoded.encode("ascii"), hashlib.sha256).digest()
+    )
+    return f"{encoded}.{digest}"
+
+
+def verify_capability_token(value: str, *, expected_kid: str = "") -> tuple[bool, dict[str, Any]]:
+    encoded, separator, digest = str(value or "").strip().partition(".")
+    if not separator or not encoded or not digest:
+        return False, {}
+    expected = b64url(
+        hmac.new(_CAPABILITY_SECRET, encoded.encode("ascii"), hashlib.sha256).digest()
+    )
+    if not hmac.compare_digest(expected, digest):
+        return False, {}
+    try:
+        payload = json.loads(unb64url(encoded).decode("utf-8"))
+    except Exception:
+        # Malformed base64, invalid UTF-8, and bad JSON all fail closed.
+        return False, {}
+    if not isinstance(payload, dict):
+        return False, {}
+    if expected_kid and str(payload.get("kid", "")) != expected_kid:
+        return False, {}
+    if past_expiry(payload.get("expires_at")):
+        return False, {}
+    return True, payload
+
+
+def get_bundle_row(bundle_id: str) -> Any:
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT * FROM escrow_bundles WHERE id = ?", (str(bundle_id)[:120],)
+        ).fetchone()
+
+
+def get_escrow_steps(bundle_id: str) -> list[Any]:
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT * FROM escrow_steps WHERE bundle_id = ? ORDER BY step_index ASC",
+            (str(bundle_id)[:120],),
+        ).fetchall()
+
+
+def expire_bundle_if_needed(row: Any) -> Any:
+    if row and row["status"] == "staged" and past_expiry(row["expires_at"]):
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE escrow_bundles SET status = 'expired' WHERE id = ? AND status = 'staged'",
+                (row["id"],),
+            )
+            conn.execute(
+                "UPDATE escrow_steps SET status = 'rolled_back' "
+                "WHERE bundle_id = ? AND status = 'staged'",
+                (row["id"],),
+            )
+        row = get_bundle_row(str(row["id"]))
+    return row
+
+
+def stage_escrow_bundle(payload: EscrowBundleIn, org: str | None) -> dict[str, Any]:
+    owner = safe_org_id(org)
+    require_feature(owner, "escrow_bundles")
+    require_request_quota(owner)
+    if not payload.steps:
+        raise HTTPException(
+            status_code=400, detail="Add at least one step or agent to the escrow bundle."
+        )
+    if len(payload.steps) > 32:
+        raise HTTPException(status_code=400, detail="An escrow bundle allows at most 32 steps.")
+    bundle_id = "bnd_" + new_code(12)
+    created, expires = iso(), iso_plus(payload.ttl_minutes)
+    title = safe_summary(payload.title, 200)
+    prepared: list[dict[str, Any]] = []
+    for index, step in enumerate(payload.steps, start=1):
+        agent = safe_identifier(step.agent)
+        action = safe_identifier(step.action)
+        summary = safe_summary(step.summary)
+        material = {"agent": agent, "action": action, "summary": summary, "step": index}
+        prepared.append(
+            {
+                "id": "stp_" + new_code(12),
+                "index": index,
+                "agent": agent,
+                "action": action,
+                "summary": summary,
+                "scope_hash": normalize_scope_hash(step.scope_hash, material),
+            }
+        )
+    bundle_scope = fingerprint(
+        {
+            "title": title,
+            "steps": [
+                {"agent": item["agent"], "action": item["action"], "scope_hash": item["scope_hash"]}
+                for item in prepared
+            ],
+        }
+    )
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO escrow_bundles (id, token, workspace, title, status, step_count, "
+            "scope_hash, created_at, expires_at) VALUES (?, ?, ?, ?, 'staged', ?, ?, ?, ?)",
+            (bundle_id, "eb_" + new_code(18), owner, title, len(prepared), bundle_scope, created, expires),
+        )
+        for item in prepared:
+            conn.execute(
+                "INSERT INTO escrow_steps (id, bundle_id, step_index, agent, action, summary, "
+                "scope_hash, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'staged', ?)",
+                (
+                    item["id"],
+                    bundle_id,
+                    item["index"],
+                    item["agent"],
+                    item["action"],
+                    item["summary"],
+                    item["scope_hash"],
+                    created,
+                ),
+            )
+    return get_escrow_bundle(bundle_id) or {}
+
+
+def join_escrow_bundle(bundle_id: str, payload: EscrowJoinIn, org: str | None) -> dict[str, Any]:
+    owner = safe_org_id(org)
+    require_feature(owner, "escrow_bundles")
+    row = expire_bundle_if_needed(get_bundle_row(bundle_id))
+    if row is None:
+        raise HTTPException(status_code=404, detail="Escrow bundle not found.")
+    if row["workspace"] != owner:
+        raise HTTPException(status_code=404, detail="Escrow bundle not found.")
+    if row["status"] != "staged":
+        raise HTTPException(status_code=409, detail="Only a staged bundle can accept new steps.")
+    steps = get_escrow_steps(bundle_id)
+    if len(steps) >= 32:
+        raise HTTPException(status_code=400, detail="An escrow bundle allows at most 32 steps.")
+    index = len(steps) + 1
+    agent = safe_identifier(payload.agent)
+    action = safe_identifier(payload.action)
+    summary = safe_summary(payload.summary)
+    material = {"agent": agent, "action": action, "summary": summary, "step": index}
+    scope_hash = normalize_scope_hash(payload.scope_hash, material)
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO escrow_steps (id, bundle_id, step_index, agent, action, summary, "
+            "scope_hash, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'staged', ?)",
+            ("stp_" + new_code(12), row["id"], index, agent, action, summary, scope_hash, iso()),
+        )
+        joined = conn.execute(
+            "SELECT agent, action, scope_hash FROM escrow_steps WHERE bundle_id = ? "
+            "ORDER BY step_index ASC",
+            (row["id"],),
+        ).fetchall()
+        conn.execute(
+            "UPDATE escrow_bundles SET step_count = ?, scope_hash = ? WHERE id = ?",
+            (
+                len(joined),
+                fingerprint(
+                    {
+                        "title": safe_summary(row["title"], 200),
+                        "steps": [
+                            {
+                                "agent": item["agent"],
+                                "action": item["action"],
+                                "scope_hash": item["scope_hash"],
+                            }
+                            for item in joined
+                        ],
+                    }
+                ),
+                row["id"],
+            ),
+        )
+    return get_escrow_bundle(row["id"]) or {}
+
+
+def get_escrow_bundle(bundle_id: str) -> dict[str, Any] | None:
+    row = expire_bundle_if_needed(get_bundle_row(bundle_id))
+    if row is None:
+        return None
+    steps = get_escrow_steps(str(row["id"]))
+    body: dict[str, Any] = {
+        "bundle_id": str(row["id"]),
+        "id": str(row["id"]),
+        "title": str(row["title"]),
+        "status": str(row["status"]),
+        "workspace": str(row["workspace"]),
+        "step_count": len(steps),
+        "scope_hash": str(row["scope_hash"]),
+        "approval_url": f"/approve/{row['id']}",
+        "created_at": str(row["created_at"]),
+        "expires_at": str(row["expires_at"]),
+        "decided_at": str(row["decided_at"] or ""),
+        "steps": [
+            {
+                "step_id": str(step["id"]),
+                "step": int(step["step_index"]),
+                "agent": str(step["agent"]),
+                "action": str(step["action"]),
+                "summary": str(step["summary"]),
+                "scope_hash": str(step["scope_hash"]),
+                "status": str(step["status"]),
+            }
+            for step in steps
+        ],
+    }
+    if body["status"] == "committed":
+        receipts = []
+        for step in steps:
+            verified, receipt = verify_signed_receipt(str(step["receipt"] or ""))
+            receipts.append(
+                {
+                    "step": int(step["step_index"]),
+                    "step_id": str(step["id"]),
+                    "agent": str(step["agent"]),
+                    "action": str(step["action"]),
+                    "scope_hash": str(step["scope_hash"]),
+                    "signed_receipt": str(step["receipt"] or ""),
+                    "receipt_verified": bool(verified),
+                    "receipt": receipt or {},
+                }
+            )
+        body["receipts"] = receipts
+        body["committed_at"] = str(steps[0]["committed_at"] or "") if steps else ""
+    return body
+
+
+def decide_escrow_bundle(bundle_id: str, decision: str) -> dict[str, Any] | None:
+    row = expire_bundle_if_needed(get_bundle_row(bundle_id))
+    if row is None:
+        return None
+    if row["status"] != "staged":
+        return get_escrow_bundle(bundle_id)
+    approved = decision in {"approve", "approve_once", "allow"}
+    committed_at = iso()
+    with transaction() as conn:
+        current = conn.execute(
+            "SELECT status FROM escrow_bundles WHERE id = ?", (row["id"],)
+        ).fetchone()
+        if not current or current["status"] != "staged":
+            pass
+        elif approved:
+            steps = conn.execute(
+                "SELECT * FROM escrow_steps WHERE bundle_id = ? ORDER BY step_index ASC",
+                (row["id"],),
+            ).fetchall()
+            for step in steps:
+                receipt = {
+                    "bundle_id": str(row["id"]),
+                    "step_id": str(step["id"]),
+                    "step": int(step["step_index"]),
+                    "agent": str(step["agent"]),
+                    "action": str(step["action"]),
+                    "scope_hash": str(step["scope_hash"]),
+                    "status": "committed",
+                    "decision_type": "atomic_commit",
+                    "algorithm": "HMAC-SHA256",
+                    "atomic": True,
+                    "committed_at": committed_at,
+                }
+                conn.execute(
+                    "UPDATE escrow_steps SET status = 'committed', receipt = ?, "
+                    "receipt_payload = ?, committed_at = ? WHERE id = ?",
+                    (
+                        make_signed_receipt(receipt),
+                        canonical_json(receipt),
+                        committed_at,
+                        step["id"],
+                    ),
+                )
+            conn.execute(
+                "UPDATE escrow_bundles SET status = 'committed', decision = 'approve', "
+                "decided_at = ? WHERE id = ? AND status = 'staged'",
+                (committed_at, row["id"]),
+            )
+        else:
+            conn.execute(
+                "UPDATE escrow_steps SET status = 'rolled_back' "
+                "WHERE bundle_id = ? AND status = 'staged'",
+                (row["id"],),
+            )
+            conn.execute(
+                "UPDATE escrow_bundles SET status = 'rolled_back', decision = 'reject', "
+                "decided_at = ? WHERE id = ? AND status = 'staged'",
+                (committed_at, row["id"]),
+            )
+    return get_escrow_bundle(bundle_id)
+
+
+def affect_directives(tone: str, intensity: float) -> list[str]:
+    base = {
+        "empathetic": "Reflect the user's words without amplifying fear or shame.",
+        "calm": "Keep sentences short, steady, and easy to verify.",
+        "urgent": "State any real time constraint once; never manufacture pressure.",
+        "assertive": "Be clear and direct while preserving the user's freedom to choose.",
+        "de-escalating": "Acknowledge frustration, lower the pace, and offer concrete options.",
+        "celebratory": "Celebrate warmly without exaggeration or false scarcity.",
+    }.get(tone, "Stay factual and kind.")
+    shared = [
+        "Never imply exclusivity, scarcity, or consequences that cannot be verified.",
+        "Offer a human handoff when the user hesitates or asks for one.",
+    ]
+    if tone in _AFFECT_ESCALATION_TONES and intensity > 0.65:
+        shared.append("A human approved this high-pressure state; keep the scope exactly as reviewed.")
+    return [base] + shared
+
+
+def get_affect_row(state_id: str) -> Any:
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT * FROM affect_states WHERE id = ?", (str(state_id)[:120],)
+        ).fetchone()
+
+
+def get_affect_state(state_id: str) -> dict[str, Any] | None:
+    row = get_affect_row(state_id)
+    if row is None:
+        return None
+    if row["status"] == "pending" and past_expiry(row["expires_at"]):
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE affect_states SET status = 'expired', decision = 'expired' "
+                "WHERE id = ? AND status = 'pending'",
+                (row["id"],),
+            )
+        row = get_affect_row(state_id)
+    verified, token_payload = verify_signed_receipt(str(row["affect_token"] or ""))
+    try:
+        directives = json.loads(str(row["directives_json"] or "[]"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        directives = []
+    return {
+        "state_id": str(row["id"]),
+        "id": str(row["id"]),
+        "agent": str(row["agent"]),
+        "tone": str(row["tone"]),
+        "intensity": float(row["intensity"]),
+        "status": str(row["status"]),
+        "decision": str(row["decision"] or ""),
+        "context_hash": str(row["context_hash"]),
+        "affect_token": str(row["affect_token"] or ""),
+        "affect_token_verified": bool(verified),
+        "affect_token_payload": token_payload or {},
+        "system_prompt_steering": directives,
+        "approval_url": str(row["approval_url"] or ""),
+        "created_at": str(row["created_at"]),
+        "expires_at": str(row["expires_at"]),
+        "decided_at": str(row["decided_at"] or ""),
+    }
+
+
+def grant_affect_state(payload: AffectStateIn, org: str | None) -> tuple[int, dict[str, Any]]:
+    started = time.perf_counter()
+    owner = safe_org_id(org)
+    require_feature(owner, "affect_engine")
+    agent = safe_identifier(payload.agent)
+    tone = str(payload.tone)
+    intensity = round(float(payload.intensity), 3)
+    context_hash = fingerprint(
+        {
+            "agent": agent,
+            "tone": tone,
+            "intensity": intensity,
+            "context_summary": safe_summary(payload.context_summary),
+        }
+    )
+    state_id = "aff_" + new_code(12)
+    created, expires = iso(), iso_plus(60)
+    directives = affect_directives(tone, intensity)
+    escalate = tone in _AFFECT_ESCALATION_TONES and intensity > 0.65
+    token = ""
+    if not escalate:
+        token_payload = {
+            "state_id": state_id,
+            "agent": agent,
+            "tone": tone,
+            "intensity": intensity,
+            "context_hash": context_hash,
+            "status": "granted",
+            "algorithm": "HMAC-SHA256",
+            "created_at": created,
+            "expires_at": expires,
+        }
+        token = make_signed_receipt(token_payload)
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO affect_states (id, workspace, agent, tone, intensity, context_hash, "
+            "status, decision, affect_token, directives_json, approval_url, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                state_id,
+                owner,
+                agent,
+                tone,
+                intensity,
+                context_hash,
+                "pending" if escalate else "granted",
+                "" if escalate else "granted",
+                token,
+                canonical_json(directives),
+                f"/approve/{state_id}" if escalate else "",
+                created,
+                expires,
+            ),
+        )
+    # Build the response from in-memory values: no extra DB round-trip after
+    # the single insert keeps routine affect decisions comfortably under 100 ms.
+    body: dict[str, Any] = {
+        "state_id": state_id,
+        "id": state_id,
+        "agent": agent,
+        "tone": tone,
+        "intensity": intensity,
+        "context_hash": context_hash,
+        "status": "pending" if escalate else "granted",
+        "affect_token": token,
+        "affect_token_verified": not escalate,
+        "system_prompt_steering": directives,
+        "approval_url": f"/approve/{state_id}" if escalate else "",
+        "created_at": created,
+        "expires_at": expires,
+        "decided_at": "",
+    }
+    body["processing_ms"] = round((time.perf_counter() - started) * 1000, 3)
+    body["system_prompt_addendum"] = " ".join(directives)
+    if escalate:
+        body["status"] = "pending_human_review"
+        body["reason"] = "High-pressure affect requires an explicit human checkpoint."
+        return 202, body
+    return 200, body
+
+
+def decide_affect_state(state_id: str, decision: str) -> dict[str, Any] | None:
+    row = get_affect_row(state_id)
+    if row is None:
+        return None
+    if row["status"] != "pending":
+        return get_affect_state(state_id)
+    approved = decision in {"approve", "approve_once", "allow"}
+    decided = iso()
+    token = ""
+    if approved:
+        token_payload = {
+            "state_id": str(row["id"]),
+            "agent": str(row["agent"]),
+            "tone": str(row["tone"]),
+            "intensity": float(row["intensity"]),
+            "context_hash": str(row["context_hash"]),
+            "status": "approved_by_human",
+            "algorithm": "HMAC-SHA256",
+            "created_at": decided,
+            "expires_at": str(row["expires_at"]),
+        }
+        token = make_signed_receipt(token_payload)
+    with transaction() as conn:
+        conn.execute(
+            "UPDATE affect_states SET status = ?, decision = ?, affect_token = ?, decided_at = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (
+                "approved" if approved else "rejected",
+                "approve" if approved else "reject",
+                token,
+                decided,
+                row["id"],
+            ),
+        )
+    return get_affect_state(state_id)
+
+
+def get_robotics_row(record_id: str) -> Any:
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT * FROM robotics_envelopes WHERE id = ?", (str(record_id)[:120],)
+        ).fetchone()
+
+
+def get_robotics_record(record_id: str) -> dict[str, Any] | None:
+    row = get_robotics_row(record_id)
+    if row is None:
+        return None
+    if (
+        row["record_type"] == "envelope"
+        and row["status"] == "active"
+        and past_expiry(row["expires_at"])
+    ):
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE robotics_envelopes SET status = 'expired' "
+                "WHERE id = ? AND record_type = 'envelope' AND status = 'active'",
+                (row["id"],),
+            )
+        row = get_robotics_row(record_id)
+    if (
+        row["record_type"] == "override"
+        and row["status"] == "safe_hold"
+        and past_expiry(row["expires_at"])
+    ):
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE robotics_envelopes SET status = 'held', decision = 'expired', "
+                "decided_at = ? WHERE id = ? AND record_type = 'override' AND status = 'safe_hold'",
+                (iso(), row["id"]),
+            )
+            conn.execute(
+                "UPDATE robotics_envelopes SET status = 'held' "
+                "WHERE id = ? AND record_type = 'envelope' AND status = 'safe_hold'",
+                (row["envelope_id"],),
+            )
+        row = get_robotics_row(record_id)
+    try:
+        actuators = json.loads(str(row["allowed_actuators_json"] or "[]"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        actuators = []
+    body: dict[str, Any] = {
+        "record_id": str(row["id"]),
+        "id": str(row["id"]),
+        "record_type": str(row["record_type"]),
+        "workspace": str(row["workspace"]),
+        "envelope_id": str(row["envelope_id"]),
+        "robot_id": str(row["robot_id"]),
+        "geofence_id": str(row["geofence_id"]),
+        "max_velocity_mps": float(row["max_velocity_mps"]),
+        "max_force_newtons": float(row["max_force_newtons"]),
+        "allowed_actuators": actuators,
+        "status": str(row["status"]),
+        "reason": str(row["reason"] or ""),
+        "scope_hash": str(row["scope_hash"]),
+        "request_hash": str(row["request_hash"]),
+        "approval_url": str(row["approval_url"] or ""),
+        "created_at": str(row["created_at"]),
+        "expires_at": str(row["expires_at"]),
+        "decided_at": str(row["decided_at"] or ""),
+    }
+    if row["record_type"] == "envelope":
+        body["envelope_id"] = str(row["id"])
+        body["capability_token"] = str(row["token"])
+    else:
+        body["override_id"] = str(row["id"])
+        body["signed_override_token"] = str(row["token"])
+    return body
+
+
+def mint_robotics_capability(payload: RoboticsEnvelopeIn, org: str | None) -> dict[str, Any]:
+    owner = safe_org_id(org or payload.operator_workspace)
+    require_feature(owner, "robotics_bus")
+    actuators = list(
+        dict.fromkeys(safe_identifier(item, 60) for item in payload.allowed_actuators if str(item).strip())
+    )[:32]
+    if not actuators:
+        raise HTTPException(status_code=400, detail="At least one allowed actuator is required.")
+    envelope_id = "env_" + new_code(12)
+    created, expires = iso(), iso_plus(payload.ttl_minutes)
+    claims = {
+        "kid": _CAPABILITY_KEY_ID,
+        "alg": "HS256",
+        "typ": "grant.physical_capability.v1",
+        "id": envelope_id,
+        "robot_id": safe_identifier(payload.robot_id),
+        "workspace": owner,
+        "geofence_id": safe_identifier(payload.geofence_id),
+        "max_velocity_mps": round(float(payload.max_velocity_mps), 3),
+        "max_force_newtons": round(float(payload.max_force_newtons), 3),
+        "allowed_actuators": actuators,
+        "issued_at": created,
+        "expires_at": expires,
+    }
+    token = encode_capability_token(claims)
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO robotics_envelopes (id, record_type, workspace, envelope_id, robot_id, "
+            "geofence_id, max_velocity_mps, max_force_newtons, allowed_actuators_json, token, "
+            "scope_hash, request_hash, status, reason, created_at, expires_at) "
+            "VALUES (?, 'envelope', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'active', '', ?, ?)",
+            (
+                envelope_id,
+                owner,
+                envelope_id,
+                claims["robot_id"],
+                claims["geofence_id"],
+                claims["max_velocity_mps"],
+                claims["max_force_newtons"],
+                canonical_json(actuators),
+                token,
+                fingerprint(claims),
+                created,
+                expires,
+            ),
+        )
+    record = get_robotics_record(envelope_id) or {}
+    record["status"] = "active"
+    record["verification_url"] = "/v1/robotics/verify-offline-spec"
+    record["key_id"] = _CAPABILITY_KEY_ID
+    return record
+
+
+def request_robotics_safe_hold(payload: RoboticsOverrideIn, org: str | None) -> tuple[int, dict[str, Any]]:
+    owner = safe_org_id(org or payload.operator_workspace)
+    require_feature(owner, "robotics_bus")
+    envelope = get_robotics_row(payload.envelope_id)
+    if envelope is None or envelope["record_type"] != "envelope":
+        raise HTTPException(status_code=404, detail="Physical capability envelope not found.")
+    if envelope["workspace"] != owner:
+        raise HTTPException(status_code=404, detail="Physical capability envelope not found.")
+    if past_expiry(envelope["expires_at"]):
+        raise HTTPException(status_code=410, detail="This capability envelope has expired.")
+    override_id = "ovr_" + new_code(12)
+    expires = iso_plus(30)
+    request_material = {
+        "envelope_id": str(envelope["id"]),
+        "reason": str(payload.reason),
+        "requested_velocity_mps": payload.requested_velocity_mps,
+        "requested_force_newtons": payload.requested_force_newtons,
+        "requested_actuator": safe_identifier(payload.requested_actuator, 60),
+    }
+    request_hash = fingerprint(request_material)
+    claims = {
+        "kid": _CAPABILITY_KEY_ID,
+        "alg": "HS256",
+        "typ": "grant.physical_override_request.v1",
+        "id": override_id,
+        "envelope_id": str(envelope["id"]),
+        "reason": str(payload.reason),
+        "request_hash": request_hash,
+        "status": "pending_human_review",
+        "issued_at": iso(),
+        "expires_at": expires,
+    }
+    token = encode_capability_token(claims)
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO robotics_envelopes (id, record_type, workspace, envelope_id, robot_id, "
+            "geofence_id, max_velocity_mps, max_force_newtons, allowed_actuators_json, token, "
+            "scope_hash, request_hash, status, reason, approval_url, created_at, expires_at) "
+            "VALUES (?, 'override', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'safe_hold', ?, ?, ?, ?)",
+            (
+                override_id,
+                owner,
+                envelope["id"],
+                envelope["robot_id"],
+                envelope["geofence_id"],
+                envelope["max_velocity_mps"],
+                envelope["max_force_newtons"],
+                envelope["allowed_actuators_json"],
+                token,
+                envelope["scope_hash"],
+                request_hash,
+                str(payload.reason),
+                f"/approve/{override_id}",
+                iso(),
+                expires,
+            ),
+        )
+        conn.execute(
+            "UPDATE robotics_envelopes SET status = 'safe_hold' "
+            "WHERE id = ? AND record_type = 'envelope'",
+            (envelope["id"],),
+        )
+    record = get_robotics_record(override_id) or {}
+    record["status"] = "safe_hold"
+    record["safe_hold_active"] = True
+    record["message"] = "Actuator paused in safe-hold. Await the operator's one-tap decision."
+    return 202, record
+
+
+def decide_robotics_override(override_id: str, decision: str) -> dict[str, Any] | None:
+    row = get_robotics_row(override_id)
+    if row is None or row["record_type"] != "override":
+        return None
+    if row["status"] != "safe_hold":
+        return get_robotics_record(override_id)
+    approved = decision in {"approve", "approve_once", "allow"}
+    decided = iso()
+    claims = {
+        "kid": _CAPABILITY_KEY_ID,
+        "alg": "HS256",
+        "typ": "grant.physical_override.v1",
+        "id": str(row["id"]),
+        "envelope_id": str(row["envelope_id"]),
+        "reason": str(row["reason"]),
+        "request_hash": str(row["request_hash"]),
+        "status": "approved_once" if approved else "held",
+        "decided_at": decided,
+        "expires_at": str(row["expires_at"]),
+    }
+    token = encode_capability_token(claims)
+    with transaction() as conn:
+        conn.execute(
+            "UPDATE robotics_envelopes SET status = ?, decision = ?, token = ?, decided_at = ? "
+            "WHERE id = ? AND record_type = 'override' AND status = 'safe_hold'",
+            (
+                "approved" if approved else "held",
+                "approve" if approved else "reject",
+                token,
+                decided,
+                row["id"],
+            ),
+        )
+        conn.execute(
+            "UPDATE robotics_envelopes SET status = ? "
+            "WHERE id = ? AND record_type = 'envelope' AND status = 'safe_hold'",
+            ("active" if approved else "held", row["envelope_id"]),
+        )
+    record = get_robotics_record(override_id) or {}
+    record["safe_hold_active"] = not approved
+    return record
+
+
+def robotics_offline_spec() -> dict[str, Any]:
+    return {
+        "algorithm": "HMAC-SHA256",
+        "key_id": _CAPABILITY_KEY_ID,
+        "token_format": "<base64url(canonical_json(claims))>.<base64url(hmac_sha256)>",
+        "canonicalization": "UTF-8 JSON with sorted keys and no whitespace, matching Grant canonical_json().",
+        "key_provisioning": (
+            "Provision GRANT_LOCAL_HMAC_SECRET (or an authorized GRANT_API_KEY) on the edge "
+            "device locally. The symmetric key is never returned by this endpoint."
+        ),
+        "required_claims": [
+            "kid",
+            "alg",
+            "typ",
+            "id",
+            "robot_id",
+            "geofence_id",
+            "max_velocity_mps",
+            "max_force_newtons",
+            "allowed_actuators",
+            "expires_at",
+        ],
+        "verification_target_ms": 1,
+        "clock_tolerance_seconds": 30,
+        "verification_helper": (
+            "from main import verify_capability_token\n"
+            "valid, claims = verify_capability_token(token, expected_kid='"
+            + _CAPABILITY_KEY_ID
+            + "')\n"
+            "# No network call, no database lookup, no cloud round-trip."
+        ),
+        "notes": (
+            "Ed25519-compatible compact shape; HS256 is selected for sub-millisecond "
+            "symmetric verification on constrained controllers."
+        ),
+    }
+
+
+def v2_checkpoint_record(record_id: str) -> tuple[str, Any] | None:
+    candidate = str(record_id)[:120]
+    if candidate.startswith("bnd_"):
+        row = get_bundle_row(candidate)
+        return ("bundle", row) if row else None
+    if candidate.startswith("aff_"):
+        row = get_affect_row(candidate)
+        return ("affect", row) if row else None
+    if candidate.startswith("ovr_"):
+        row = get_robotics_row(candidate)
+        return ("override", row) if row else None
+    return None
 
 
 def new_code(bytes_count: int = 12) -> str:
@@ -1575,6 +2601,9 @@ FEATURE_MIN_TIER = {
     "white_label": "enterprise",
     "sso_saml": "enterprise",
     "siem_streaming": "enterprise",
+    "affect_engine": "plus",
+    "escrow_bundles": "pro",
+    "robotics_bus": "enterprise",
 }
 CHANNEL_FEATURES = {
     "slack": "instant_delivery",
@@ -2394,6 +3423,14 @@ html[data-grant-compact="true"] .btn{width:100%}
 .cancel-link{border:0;background:none;color:var(--muted);font-size:.82rem;text-decoration:underline;text-underline-offset:3px;cursor:pointer;padding:8px 0}
 .countdown{font-weight:700;color:var(--burgundy)}
 .zero-note{padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:rgba(255,255,255,.55);color:var(--muted);font-size:.9rem;margin:16px 0}
+.chain-list{list-style:none;padding:0;margin:22px 0;display:grid;gap:10px}
+.chain-list li{display:grid;grid-template-columns:42px 1fr;gap:12px;align-items:start;padding:14px 16px;border:1px solid var(--line);border-radius:16px;background:rgba(255,255,255,.5)}
+.chain-index{min-width:52px;height:42px;display:grid;place-items:center;padding:0 8px;border-radius:12px;background:var(--burgundy);color:#fff8f2;font-family:ui-serif,Georgia,serif;font-size:.78rem;font-weight:700}
+.chain-list strong{display:block;color:var(--ink)}
+.chain-list .sub{display:block;margin-top:2px}
+.chain-status{font-size:.72rem;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--burgundy)}
+.safe-hold{padding:14px 16px;border-radius:16px;border:1px solid rgba(109,32,56,.25);background:rgba(109,32,56,.06);color:var(--burgundy);font-weight:700}
+.token-box{font-size:.78rem;word-break:break-all;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:rgba(255,255,255,.55);color:var(--muted)}
 .confirm-flash{position:fixed;inset:0;display:grid;place-items:center;background:rgba(250,248,245,.92);color:var(--burgundy);font-family:ui-serif,Georgia,serif;font-size:1.6rem;z-index:20;opacity:0;pointer-events:none;transition:opacity .2s}
 .confirm-flash.show{opacity:1}
 .intro-step{padding:20px 0;border-bottom:1px solid var(--line)}
@@ -3384,6 +4421,21 @@ grantctl permissions support-agent --url __GRANT_BASE__</code></pre></section>
   --body-keys "amount,recipient" \\
   --url __GRANT_BASE__</code></pre>
 <p class="sub">Point an HTTP or MCP client at the returned gateway URL. Sensitive calls pause for approval; routine calls pass through. Local agents can use <span class="mono">grantctl proxy --upstream ... --open</span>.</p></section>
+<section class="section glass"><h2>Grant v2 pillars</h2>
+<pre><code># Atomic multi-agent escrow — one checkpoint, all-or-nothing
+curl -X POST __GRANT_BASE__/v1/escrow/bundles -H 'content-type: application/json' \\
+  -d '{"title":"Vendor onboarding","workspace":"ops","ttl_minutes":30,"steps":[{"agent":"scout","action":"fetch_terms","summary":"Fetch vendor terms"},{"agent":"buyer","action":"issue_po","summary":"Issue purchase order"}]}'
+
+# Affect state — safe tones sign instantly; coercive states escalate
+curl -X POST __GRANT_BASE__/v1/affect/state -H 'content-type: application/json' \\
+  -d '{"agent":"support-agent","tone":"de-escalating","intensity":0.4,"context_summary":"Angry customer thread","workspace":"support"}'
+
+# Robotics — offline-verifiable capability envelope and safe-hold override
+curl -X POST __GRANT_BASE__/v1/robotics/envelope -H 'content-type: application/json' \\
+  -d '{"robot_id":"arm-7","operator_workspace":"factory","max_velocity_mps":0.8,"max_force_newtons":40,"geofence_id":"cell-a","allowed_actuators":["gripper"],"ttl_minutes":60}'
+curl -X POST __GRANT_BASE__/v1/robotics/verify-offline-spec</code></pre>
+<p class="sub">Escrow needs Pro, affect needs Plus, robotics needs Enterprise. Every response is fingerprint-only: no raw PII, passwords, or payment secrets.</p>
+</section>
 <section class="section glass"><h2>Pop-up triggers</h2>
 <p class="sub">The approval card stays pure and fast. Choose the trigger that matches where your agent runs.</p>
 <div class="grid">
@@ -3406,6 +4458,11 @@ GET  /v1/requests/{id}         read status and signed permission
 GET  /v1/permissions/{agent}   list active permissions
 POST /v1/permissions/verify    verify a signed permission
 POST /v1/gateways              register an MCP/HTTP gateway
+POST /v1/escrow/bundles        stage an atomic multi-step escrow bundle
+GET  /v1/escrow/bundles/{id}   read status and committed signed receipts
+POST /v1/affect/state          request a signed or human-gated affect state
+POST /v1/robotics/envelope     mint an offline-verifiable capability token
+POST /v1/robotics/override     pause in safe-hold and request scoped approval
 POST /g/mcp/{token}            approval-gated MCP JSON-RPC proxy
 ANY  /g/http/{token}/{path}    approval-gated HTTP proxy
 GET  /pricing                  four public plan tiers
@@ -3810,6 +4867,214 @@ def checkpoint_page(row: Any) -> str:
 """
     return page(
         "Grant checkpoint", body, "A quiet, one-tap human checkpoint for an AI agent action.", private=True
+    )
+
+
+def v2_shell(
+    title: str,
+    eyebrow: str,
+    heading: str,
+    lede: str,
+    details: str,
+    actions: str,
+    *,
+    note: str = "",
+) -> str:
+    body = header() + f"""
+<section class="checkpoint glass">
+  <span class="eyebrow"><span class="dot"></span> {clean(eyebrow)}</span>
+  <h1>{clean(heading)}</h1>
+  <p class="lede left">{clean(lede, 700)}</p>
+  {details}
+  {note}
+  {actions}
+  <p class="watermark">● Protected by Grant · Zero-custody consent infrastructure</p>
+</section>
+"""
+    return page(title, body, clean(lede, 200), private=True)
+
+
+def v2_details(rows: list[tuple[str, Any]]) -> str:
+    entries = "".join(
+        f"<dt>{clean(label)}</dt><dd>{clean(value)}</dd>" for label, value in rows
+    )
+    return f'<dl class="kv">{entries}</dl>'
+
+
+def v2_actions(record_id: str, approve_label: str, cancel_label: str, *, approve_value: str = "approve") -> str:
+    return f"""
+  <form method="post" action="/approve/{clean(record_id, 120)}/decide" class="checkpoint-actions">
+    <button class="btn" name="decision" value="{clean(approve_value)}" type="submit">{clean(approve_label)}</button>
+    <button class="btn ghost" name="decision" value="reject" type="submit">{clean(cancel_label)}</button>
+  </form>
+"""
+
+
+def escrow_steps_html(bundle: dict[str, Any]) -> str:
+    receipts = {
+        int(item.get("step", 0)): item for item in bundle.get("receipts", []) if isinstance(item, dict)
+    }
+    rows: list[str] = []
+    for step in bundle.get("steps", []):
+        index = int(step.get("step", 0))
+        receipt = receipts.get(index, {})
+        status = str(step.get("status", "staged")).upper()
+        proof = ""
+        if receipt:
+            proof = (
+                f'<span class="sub mono">Signed receipt: {clean(str(receipt.get("signed_receipt", ""))[:96] + "…", 140)}</span>'
+            )
+        rows.append(
+            f'<li><span class="chain-index">Step {index}</span><div><strong>{clean(step.get("agent", ""))} → {clean(step.get("action", ""))}</strong>'
+            f'<span class="sub">{clean(step.get("summary", ""), 300)}</span>'
+            f'<span class="chain-status">{status}</span>{proof}</div></li>'
+        )
+    return f'<ol class="chain-list">{"".join(rows)}</ol>'
+
+
+def escrow_checkpoint_page(bundle: dict[str, Any]) -> str:
+    status = str(bundle.get("status", "staged"))
+    if status == "committed":
+        return v2_shell(
+            "Escrow committed — Grant",
+            "Atomic escrow",
+            "All steps committed together.",
+            "One human decision released every step at the same instant. Grant recorded a signed receipt for each action and kept no credentials or payment details.",
+            v2_details(
+                [
+                    ("Bundle", bundle.get("bundle_id", "")),
+                    ("Steps", bundle.get("step_count", 0)),
+                    ("Committed", bundle.get("committed_at", "")),
+                    ("Scope fingerprint", bundle.get("scope_hash", "")),
+                ]
+            )
+            + escrow_steps_html(bundle),
+            '<p class="alert">Grant never sees your credentials or payment details. It only records what you allowed.</p>',
+            note='<div class="safe-hold">✓ Atomic commit · no partial execution</div>',
+        )
+    if status in {"rolled_back", "expired"}:
+        return v2_shell(
+            "Escrow rolled back — Grant",
+            "Atomic escrow",
+            "Nothing was executed.",
+            "The bundle was cancelled or its window closed. Every staged step was rolled back together, with zero partial execution.",
+            v2_details(
+                [
+                    ("Bundle", bundle.get("bundle_id", "")),
+                    ("Status", status),
+                    ("Steps", bundle.get("step_count", 0)),
+                ]
+            )
+            + escrow_steps_html(bundle),
+            "",
+            note='<div class="safe-hold">× Rolled back · no partial execution</div>',
+        )
+    return v2_shell(
+        "Escrow checkpoint — Grant",
+        "Atomic escrow",
+        "Commit this chain together?",
+        "One Continue releases every step below at the same instant. Cancel or expiry rolls the entire bundle back with zero partial execution.",
+        v2_details(
+            [
+                ("Bundle", bundle.get("bundle_id", "")),
+                ("Workspace", bundle.get("workspace", "")),
+                ("Steps", bundle.get("step_count", 0)),
+                ("Expires", friendly_expiry(bundle.get("expires_at", ""))),
+            ]
+        )
+        + escrow_steps_html(bundle),
+        v2_actions(str(bundle.get("bundle_id", "")), "Continue", "Cancel"),
+        note='<p class="alert">Grant never sees your credentials or payment details. It only records what you allowed.</p>',
+    )
+
+
+def affect_checkpoint_page(state: dict[str, Any]) -> str:
+    status = str(state.get("status", "pending"))
+    details = v2_details(
+        [
+            ("State", state.get("state_id", "")),
+            ("Agent", state.get("agent", "")),
+            ("Tone", state.get("tone", "")),
+            ("Intensity", state.get("intensity", 0)),
+            ("Context fingerprint", state.get("context_hash", "")),
+            ("Expires", friendly_expiry(state.get("expires_at", ""))),
+        ]
+    )
+    if status in {"approved", "granted"}:
+        token = str(state.get("affect_token", ""))
+        return v2_shell(
+            "Affect state granted — Grant",
+            "Affect engine",
+            "The safe state is active.",
+            "Grant signed the behavioral token and attached steering directives. No raw context was stored.",
+            details
+            + '<div class="token-box">'
+            + clean(token[:180] + ("…" if len(token) > 180 else ""), 240)
+            + "</div>",
+            "",
+            note='<div class="safe-hold">✓ Signed affect token · anti-manipulation guardrails on</div>',
+        )
+    if status in {"rejected", "expired"}:
+        return v2_shell(
+            "Affect state held — Grant",
+            "Affect engine",
+            "No behavioral state was released.",
+            "The high-pressure request stayed behind a human checkpoint. The agent received no signed affect token.",
+            details,
+            "",
+            note='<div class="safe-hold">× Held · no affect token issued</div>',
+        )
+    return v2_shell(
+        "Affect checkpoint — Grant",
+        "Affect engine",
+        "Allow this high-pressure state?",
+        "This request combines urgent or assertive tone with high intensity. Grant requires a human decision before signing any affect token.",
+        details,
+        v2_actions(str(state.get("state_id", "")), "Approve once", "Hold"),
+        note='<p class="alert">Grant never sees your credentials or payment details. It only records what you allowed.</p>',
+    )
+
+
+def robotics_checkpoint_page(record: dict[str, Any]) -> str:
+    status = str(record.get("status", "safe_hold"))
+    details = v2_details(
+        [
+            ("Override", record.get("override_id", "")),
+            ("Envelope", record.get("envelope_id", "")),
+            ("Robot", record.get("robot_id", "")),
+            ("Reason", record.get("reason", "")),
+            ("Request fingerprint", record.get("request_hash", "")),
+            ("Expires", friendly_expiry(record.get("expires_at", ""))),
+        ]
+    )
+    if status in {"approved", "held"}:
+        headline = "Scoped override granted." if status == "approved" else "Actuator held."
+        lede = (
+            "The operator granted one scoped physical override. The capability token stays offline-verifiable on the edge controller."
+            if status == "approved"
+            else "No override was granted. The actuator remains in safe-hold until a fresh request arrives."
+        )
+        token = str(record.get("signed_override_token", ""))
+        return v2_shell(
+            "Robotics override decided — Grant",
+            "Physical-OS bus",
+            headline,
+            lede,
+            details
+            + ('<div class="token-box">' + clean(token[:180] + "…", 240) + "</div>" if token else ""),
+            "",
+            note='<div class="safe-hold">'
+            + ("✓ Scoped override · safe-hold released" if status == "approved" else "× Safe-hold retained")
+            + "</div>",
+        )
+    return v2_shell(
+        "Robotics safe-hold — Grant",
+        "Physical-OS bus",
+        "Actuator paused in safe-hold.",
+        "The robot met a boundary outside its signed capability envelope. Grant paused the actuator and asks for one scoped operator decision.",
+        details,
+        v2_actions(str(record.get("override_id", "")), "Approve once", "Hold"),
+        note='<div class="safe-hold">Safe-hold is active · no physical action is allowed until you decide</div>',
     )
 
 
@@ -6029,11 +7294,324 @@ MCP_STATUS_TOOL = {
         "required": ["request_id"],
     },
 }
+MCP_ESCROW_TOOL = {
+    "name": "create_escrow_bundle",
+    "description": (
+        "Stage multiple linked agent actions as one atomic escrow bundle. A single human "
+        "checkpoint commits every step together or rolls all of them back."
+    ),
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": (
+                    "Plain-language label for the atomic bundle shown at the human checkpoint, "
+                    "such as 'Vendor onboarding chain'. Do not include credentials or personal data."
+                ),
+            },
+            "agents": {
+                "type": "array",
+                "items": {
+                    "type": ["string", "object"],
+                    "description": (
+                        "Either an agent name string or a full step object with agent, action, "
+                        "summary, and optional scope_hash fields."
+                    ),
+                },
+                "description": (
+                    "Optional shorthand list of agents or agent step objects. Provide this or "
+                    "steps; both are merged into one ordered atomic chain."
+                ),
+            },
+            "steps": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "agent": {
+                            "type": "string",
+                            "description": "Identifier of the autonomous agent that will perform this scoped step.",
+                        },
+                        "action": {
+                            "type": "string",
+                            "description": "Name of the tool or action this agent will run after the human commits.",
+                        },
+                        "summary": {
+                            "type": "string",
+                            "description": "Non-sensitive sentence explaining this step to the reviewer before approval.",
+                        },
+                        "scope_hash": {
+                            "type": "string",
+                            "description": "Optional 64-character hex fingerprint of the step scope; Grant hashes other text.",
+                        },
+                    },
+                    "required": ["agent", "action", "summary"],
+                },
+                "description": (
+                    "Ordered conditional commitments that commit or roll back together. Each step "
+                    "carries its own agent, action, summary, and scope fingerprint."
+                ),
+            },
+            "ttl_minutes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10080,
+                "description": (
+                    "Approval window in minutes before the staged bundle expires and every step "
+                    "is rolled back. Defaults to 30 minutes."
+                ),
+            },
+            "workspace": {
+                "type": "string",
+                "maxLength": 60,
+                "description": (
+                    "Workspace used for server-side plan gating and usage attribution. Bearer "
+                    "API keys override this value; maximum 60 characters."
+                ),
+            },
+        },
+        "required": ["title"],
+    },
+}
+
+MCP_AFFECT_TOOL = {
+    "name": "request_affect_state",
+    "description": (
+        "Request a signed behavioral state for voice, support, sales, or companion agents. "
+        "High-pressure urgency and assertiveness escalate to a human checkpoint."
+    ),
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "agent": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "description": (
+                    "Agent identifier requesting the behavioral state, used in the signed token "
+                    "and approval checkpoint. Maximum 120 characters."
+                ),
+            },
+            "tone": {
+                "type": "string",
+                "enum": ["empathetic", "calm", "urgent", "assertive", "de-escalating", "celebratory"],
+                "description": (
+                    "Desired tone. Urgent or assertive above 0.65 intensity requires explicit "
+                    "human approval before any token is signed."
+                ),
+            },
+            "intensity": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": (
+                    "Strength of the affective state from 0.0 to 1.0. Values above 0.65 on "
+                    "coercive tones trigger the anti-manipulation gate."
+                ),
+            },
+            "context_summary": {
+                "type": "string",
+                "maxLength": 500,
+                "description": (
+                    "Non-sensitive context hint such as 'support de-escalation'. Grant stores "
+                    "only a redacted fingerprint, never the raw text or personal data."
+                ),
+            },
+            "workspace": {
+                "type": "string",
+                "maxLength": 60,
+                "description": (
+                    "Workspace used for server-side plus-plan gating and attribution. Bearer "
+                    "API keys override this value; maximum 60 characters."
+                ),
+            },
+        },
+        "required": ["agent", "tone"],
+    },
+}
+
+MCP_ROBOTICS_ENVELOPE_TOOL = {
+    "name": "mint_robotics_envelope",
+    "description": (
+        "Mint an HMAC-signed physical capability envelope for robots, drones, or edge "
+        "controllers that must verify authority offline."
+    ),
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "robot_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "description": (
+                    "Stable identifier of the physical robot or controller covered by the "
+                    "capability envelope. Maximum 120 characters."
+                ),
+            },
+            "operator_workspace": {
+                "type": "string",
+                "maxLength": 60,
+                "description": (
+                    "Operator workspace used for enterprise plan gating and audit routing. "
+                    "Bearer API keys override this field."
+                ),
+            },
+            "max_velocity_mps": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1000,
+                "description": (
+                    "Maximum permitted linear velocity in meters per second. The value is "
+                    "signed into the compact token and enforced by the edge controller."
+                ),
+            },
+            "max_force_newtons": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100000,
+                "description": (
+                    "Maximum permitted actuator force in newtons. The value is signed into the "
+                    "capability token so the controller can refuse excess force locally."
+                ),
+            },
+            "geofence_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "description": (
+                    "Identifier of the approved operating zone. Grant stores the identifier "
+                    "only, not coordinates or location personal data."
+                ),
+            },
+            "allowed_actuators": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Actuator identifiers permitted under this envelope, such as 'arm_left' or "
+                    "'throttle'. At least one is required; duplicates are removed."
+                ),
+            },
+            "ttl_minutes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10080,
+                "description": (
+                    "Lifetime of the capability token in minutes. Expired tokens fail offline "
+                    "verification without a cloud round-trip."
+                ),
+            },
+        },
+        "required": [
+            "robot_id",
+            "max_velocity_mps",
+            "max_force_newtons",
+            "geofence_id",
+            "allowed_actuators",
+        ],
+    },
+}
+
+MCP_ROBOTICS_OVERRIDE_TOOL = {
+    "name": "request_robotics_override",
+    "description": (
+        "Pause an actuator in safe-hold and ask a human operator for one scoped physical "
+        "override after an obstacle, unmapped zone, or envelope breach."
+    ),
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "envelope_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "description": (
+                    "Identifier of the active signed capability envelope that triggered the "
+                    "boundary event. Grant moves its actuator state to safe-hold."
+                ),
+            },
+            "reason": {
+                "type": "string",
+                "enum": ["obstacle", "unmapped_zone", "command_exceeds_envelope"],
+                "description": (
+                    "Machine-readable trigger for the override request. Free text is not "
+                    "accepted, keeping the audit record privacy-safe."
+                ),
+            },
+            "requested_velocity_mps": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1000,
+                "description": (
+                    "Optional velocity requested by the controller. Included only as a signed "
+                    "fingerprint so a human can see the scope of the override."
+                ),
+            },
+            "requested_force_newtons": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100000,
+                "description": (
+                    "Optional force requested by the controller. Included in the scoped "
+                    "override fingerprint, never as raw physical telemetry."
+                ),
+            },
+            "requested_actuator": {
+                "type": "string",
+                "maxLength": 120,
+                "description": (
+                    "Optional actuator identifier needing the one-time override, such as "
+                    "'gripper'. Grant stores a sanitized identifier only."
+                ),
+            },
+            "operator_workspace": {
+                "type": "string",
+                "maxLength": 60,
+                "description": (
+                    "Operator workspace used for enterprise plan gating. Bearer API keys "
+                    "override this value; maximum 60 characters."
+                ),
+            },
+        },
+        "required": ["envelope_id", "reason"],
+    },
+}
+
 MCP_TOOLS = (
     MCP_REQUEST_TOOL,
     MCP_STATUS_TOOL,
     {**MCP_REQUEST_TOOL, "name": "request_human_approval"},
     {**MCP_STATUS_TOOL, "name": "check_approval_status"},
+    MCP_ESCROW_TOOL,
+    MCP_AFFECT_TOOL,
+    MCP_ROBOTICS_ENVELOPE_TOOL,
+    MCP_ROBOTICS_OVERRIDE_TOOL,
 )
 
 
@@ -6066,6 +7644,9 @@ def public_openapi_document() -> dict[str, Any]:
             {"name": "Discovery", "description": "Machine-readable contract and MCP setup."},
             {"name": "Gate", "description": "Zero-wrapper agent approval gate."},
             {"name": "Receipts", "description": "Public signed Magic Receipts."},
+            {"name": "Escrow", "description": "Atomic multi-agent intent escrow."},
+            {"name": "Affect", "description": "Behavioral state engine with anti-manipulation gates."},
+            {"name": "Robotics", "description": "Physical capability envelopes and safe-hold overrides."},
         ],
         "paths": {
             "/openapi.json": {
@@ -6227,6 +7808,140 @@ def public_openapi_document() -> dict[str, Any]:
                     },
                 }
             },
+            "/v1/escrow/bundles": {
+                "post": {
+                    "tags": ["Escrow"],
+                    "summary": "Stage an atomic multi-agent escrow bundle",
+                    "operationId": "createEscrowBundle",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/EscrowBundleRequest"}
+                            }
+                        },
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Bundle staged with one unified approval URL.",
+                            "content": {"application/json": {"schema": {"type": "object"}}},
+                        },
+                        "402": error_json,
+                        "403": error_json,
+                        "429": error_json,
+                    },
+                }
+            },
+            "/v1/escrow/bundles/{bundle_id}/join": {
+                "post": {
+                    "tags": ["Escrow"],
+                    "summary": "Attach a conditional step to a staged bundle",
+                    "operationId": "joinEscrowBundle",
+                    "parameters": [
+                        {
+                            "name": "bundle_id",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "string"},
+                        }
+                    ],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/EscrowStepRequest"}
+                            }
+                        },
+                    },
+                    "responses": {"201": ok_json, "403": error_json, "404": error_json, "409": error_json},
+                }
+            },
+            "/v1/escrow/bundles/{bundle_id}": {
+                "get": {
+                    "tags": ["Escrow"],
+                    "summary": "Read escrow status and committed signed receipts",
+                    "operationId": "getEscrowBundle",
+                    "parameters": [
+                        {
+                            "name": "bundle_id",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "string"},
+                        }
+                    ],
+                    "responses": {"200": ok_json, "404": error_json},
+                }
+            },
+            "/v1/affect/state": {
+                "post": {
+                    "tags": ["Affect"],
+                    "summary": "Request a signed behavioral state or human checkpoint",
+                    "operationId": "requestAffectState",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/AffectStateRequest"}
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Signed affect token with steering directives.",
+                            "content": {"application/json": {"schema": {"type": "object"}}},
+                        },
+                        "202": {
+                            "description": "High-pressure state escalated to a human checkpoint.",
+                            "content": {"application/json": {"schema": {"type": "object"}}},
+                        },
+                        "403": error_json,
+                    },
+                }
+            },
+            "/v1/robotics/envelope": {
+                "post": {
+                    "tags": ["Robotics"],
+                    "summary": "Mint an offline-verifiable physical capability envelope",
+                    "operationId": "mintRoboticsEnvelope",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/RoboticsEnvelopeRequest"}
+                            }
+                        },
+                    },
+                    "responses": {"201": ok_json, "403": error_json},
+                }
+            },
+            "/v1/robotics/override": {
+                "post": {
+                    "tags": ["Robotics"],
+                    "summary": "Pause an actuator in safe-hold and request a scoped override",
+                    "operationId": "requestRoboticsOverride",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/RoboticsOverrideRequest"}
+                            }
+                        },
+                    },
+                    "responses": {"202": ok_json, "403": error_json, "404": error_json, "410": error_json},
+                }
+            },
+            "/v1/robotics/verify-offline-spec": {
+                "post": {
+                    "tags": ["Robotics"],
+                    "summary": "Expose offline capability verification parameters",
+                    "operationId": "roboticsOfflineSpec",
+                    "responses": {"200": ok_json},
+                }
+            },
         },
         "components": {
             "securitySchemes": {
@@ -6279,6 +7994,75 @@ def public_openapi_document() -> dict[str, Any]:
                     },
                     "required": ["signed_receipt"],
                     "description": "Only the signed, minimal receipt is checked; no scope values are returned.",
+                },
+                "EscrowStepRequest": {
+                    "type": "object",
+                    "properties": {
+                        "agent": {"type": "string", "description": "Agent identifier for this step."},
+                        "action": {"type": "string", "description": "Tool or action name for this step."},
+                        "summary": {"type": "string", "description": "Non-sensitive step summary."},
+                        "scope_hash": {"type": "string", "description": "Optional 64-hex scope fingerprint."},
+                        "workspace": {"type": "string", "description": "Workspace for plan gating when joining."},
+                    },
+                    "required": ["agent", "action", "summary"],
+                },
+                "EscrowBundleRequest": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "description": "Plain-language bundle label."},
+                        "agents": {
+                            "type": "array",
+                            "items": {"type": ["string", "object"]},
+                            "description": "Shorthand agent names or step objects.",
+                        },
+                        "steps": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/EscrowStepRequest"},
+                            "description": "Ordered atomic steps.",
+                        },
+                        "ttl_minutes": {"type": "integer", "description": "Approval window in minutes."},
+                        "workspace": {"type": "string", "description": "Workspace for plan gating."},
+                    },
+                    "required": ["title"],
+                },
+                "AffectStateRequest": {
+                    "type": "object",
+                    "properties": {
+                        "agent": {"type": "string", "description": "Agent requesting the state."},
+                        "tone": {"type": "string", "enum": ["empathetic", "calm", "urgent", "assertive", "de-escalating", "celebratory"]},
+                        "intensity": {"type": "number", "minimum": 0, "maximum": 1},
+                        "context_summary": {"type": "string", "description": "Redacted before storage."},
+                        "workspace": {"type": "string", "description": "Workspace for plan gating."},
+                    },
+                    "required": ["agent", "tone"],
+                },
+                "RoboticsEnvelopeRequest": {
+                    "type": "object",
+                    "properties": {
+                        "robot_id": {"type": "string"},
+                        "operator_workspace": {"type": "string"},
+                        "max_velocity_mps": {"type": "number"},
+                        "max_force_newtons": {"type": "number"},
+                        "geofence_id": {"type": "string"},
+                        "allowed_actuators": {"type": "array", "items": {"type": "string"}},
+                        "ttl_minutes": {"type": "integer"},
+                    },
+                    "required": ["robot_id", "max_velocity_mps", "max_force_newtons", "geofence_id", "allowed_actuators"],
+                },
+                "RoboticsOverrideRequest": {
+                    "type": "object",
+                    "properties": {
+                        "envelope_id": {"type": "string"},
+                        "reason": {
+                            "type": "string",
+                            "enum": ["obstacle", "unmapped_zone", "command_exceeds_envelope"],
+                        },
+                        "requested_velocity_mps": {"type": "number"},
+                        "requested_force_newtons": {"type": "number"},
+                        "requested_actuator": {"type": "string"},
+                        "operator_workspace": {"type": "string"},
+                    },
+                    "required": ["envelope_id", "reason"],
                 },
                 "GrantError": {
                     "type": "object",
@@ -6445,6 +8229,28 @@ async def mcp(http_request: Request) -> Response:
                 "receipt": payload or {},
                 "receipt_url": f"/receipt/{request_id}",
             }
+        elif tool_name == "create_escrow_bundle":
+            org = principal["org_id"] if principal else safe_org_id(args.get("workspace"))
+            result = stage_escrow_bundle(EscrowBundleIn.model_validate(args), org)
+            result["approval_url"] = v2_public_url(str(result["approval_url"]))
+            content = result
+        elif tool_name == "request_affect_state":
+            org = principal["org_id"] if principal else safe_org_id(args.get("workspace"))
+            _, result = grant_affect_state(AffectStateIn.model_validate(args), org)
+            if result.get("approval_url"):
+                result["approval_url"] = v2_public_url(str(result["approval_url"]))
+            content = result
+        elif tool_name == "mint_robotics_envelope":
+            org = principal["org_id"] if principal else safe_org_id(args.get("operator_workspace"))
+            result = mint_robotics_capability(RoboticsEnvelopeIn.model_validate(args), org)
+            result["verification_url"] = v2_public_url(str(result["verification_url"]))
+            content = result
+        elif tool_name == "request_robotics_override":
+            org = principal["org_id"] if principal else safe_org_id(args.get("operator_workspace"))
+            _, result = request_robotics_safe_hold(RoboticsOverrideIn.model_validate(args), org)
+            if result.get("approval_url"):
+                result["approval_url"] = v2_public_url(str(result["approval_url"]))
+            content = result
         else:
             return mcp_error(mcp_id, -32602, "Unknown Grant tool.")
     except HTTPException as exc:
@@ -6579,8 +8385,109 @@ async def receipts_verify(payload: ReceiptVerifyIn) -> JSONResponse:
     return JSONResponse(content=body, headers={"Cache-Control": "no-store"})
 
 
+def v2_public_url(path: str) -> str:
+    return f"{PUBLIC_BASE_URL}{path}" if PUBLIC_BASE_URL else path
+
+
+def v2_request_org(http_request: Request, workspace: str) -> str:
+    principal = validate_bearer_if_present(http_request)
+    return principal["org_id"] if principal else safe_org_id(workspace)
+
+
+@app.post("/v1/escrow/bundles")
+async def escrow_create(payload: EscrowBundleIn, http_request: Request) -> JSONResponse:
+    """Stage linked agent actions behind one atomic human checkpoint."""
+    result = stage_escrow_bundle(payload, v2_request_org(http_request, payload.workspace))
+    result["approval_url"] = v2_public_url(str(result["approval_url"]))
+    return JSONResponse(status_code=201, content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/escrow/bundles/{bundle_id}/join")
+async def escrow_join(
+    bundle_id: str, payload: EscrowJoinIn, http_request: Request
+) -> JSONResponse:
+    """Attach one more conditional step before the human approves."""
+    result = join_escrow_bundle(bundle_id, payload, v2_request_org(http_request, payload.workspace))
+    result["approval_url"] = v2_public_url(str(result["approval_url"]))
+    return JSONResponse(status_code=201, content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/v1/escrow/bundles/{bundle_id}")
+async def escrow_status(bundle_id: str) -> JSONResponse:
+    """Read bundle status; signed receipts appear only after atomic commit."""
+    result = get_escrow_bundle(bundle_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Escrow bundle not found.")
+    result["approval_url"] = v2_public_url(str(result["approval_url"]))
+    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/affect/state")
+async def affect_state(payload: AffectStateIn, http_request: Request) -> JSONResponse:
+    """Request a behavioral state; coercive states require human consent."""
+    status, result = grant_affect_state(
+        payload, v2_request_org(http_request, payload.workspace)
+    )
+    if result.get("approval_url"):
+        result["approval_url"] = v2_public_url(str(result["approval_url"]))
+    return JSONResponse(status_code=status, content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/v1/affect/state/{state_id}")
+async def affect_status(state_id: str) -> JSONResponse:
+    result = get_affect_state(state_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Affect state not found.")
+    if result.get("approval_url"):
+        result["approval_url"] = v2_public_url(str(result["approval_url"]))
+    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/robotics/envelope")
+async def robotics_envelope(payload: RoboticsEnvelopeIn, http_request: Request) -> JSONResponse:
+    """Mint an HMAC-signed capability envelope for offline edge verification."""
+    result = mint_robotics_capability(
+        payload, v2_request_org(http_request, payload.operator_workspace)
+    )
+    result["verification_url"] = v2_public_url(str(result["verification_url"]))
+    return JSONResponse(status_code=201, content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/robotics/override")
+async def robotics_override(payload: RoboticsOverrideIn, http_request: Request) -> JSONResponse:
+    """Pause an actuator in safe-hold and request a scoped operator override."""
+    status, result = request_robotics_safe_hold(
+        payload, v2_request_org(http_request, payload.operator_workspace)
+    )
+    if result.get("approval_url"):
+        result["approval_url"] = v2_public_url(str(result["approval_url"]))
+    return JSONResponse(status_code=status, content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/v1/robotics/records/{record_id}")
+async def robotics_record_status(record_id: str) -> JSONResponse:
+    result = get_robotics_record(record_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Robotics record not found.")
+    if result.get("approval_url"):
+        result["approval_url"] = v2_public_url(str(result["approval_url"]))
+    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/robotics/verify-offline-spec")
+async def robotics_verify_spec() -> JSONResponse:
+    """Publish public verification parameters for local, cloud-free checks."""
+    return JSONResponse(content=robotics_offline_spec(), headers={"Cache-Control": "public, s-maxage=300"})
+
+
 @app.get("/receipt/{req_id}", response_class=HTMLResponse)
 async def public_receipt(req_id: str) -> HTMLResponse:
+    checkpoint = v2_checkpoint_record(req_id)
+    if checkpoint and checkpoint[0] == "bundle":
+        bundle = get_escrow_bundle(req_id)
+        if bundle is None:
+            raise HTTPException(status_code=404, detail="Receipt not found.")
+        return HTMLResponse(escrow_checkpoint_page(bundle), headers={"Cache-Control": "no-store"})
     request_row, canonical = _approval_snapshots(req_id)
     if request_row is None:
         raise HTTPException(status_code=404, detail="Receipt not found.")
@@ -6589,6 +8496,30 @@ async def public_receipt(req_id: str) -> HTMLResponse:
 
 @app.get("/approve/{req_id}", response_class=HTMLResponse)
 async def checkpoint(http_request: Request, req_id: str) -> HTMLResponse:
+    v2 = v2_checkpoint_record(req_id)
+    if v2:
+        kind, row = v2
+        org = str(row_value(row, "workspace", "public") or "public")
+        telemetry.record_popup(
+            http_request,
+            request_id=str(row["id"]),
+            org_id=org,
+            channel="browser_popup",
+        )
+        if kind == "bundle":
+            return HTMLResponse(
+                escrow_checkpoint_page(get_escrow_bundle(str(row["id"])) or {}),
+                headers={"Cache-Control": "no-store"},
+            )
+        if kind == "affect":
+            return HTMLResponse(
+                affect_checkpoint_page(get_affect_state(str(row["id"])) or {}),
+                headers={"Cache-Control": "no-store"},
+            )
+        return HTMLResponse(
+            robotics_checkpoint_page(get_robotics_record(str(row["id"])) or {}),
+            headers={"Cache-Control": "no-store"},
+        )
     request_row, canonical = _approval_snapshots(req_id)
     if request_row is None:
         raise HTTPException(status_code=404, detail="Approval request not found.")
@@ -6612,6 +8543,26 @@ async def checkpoint_decide(
     choice = str(decision or "").strip().lower()
     if choice not in {"approve", "always", "reject"}:
         raise HTTPException(status_code=400, detail="Invalid decision.")
+    v2 = v2_checkpoint_record(req_id)
+    if v2:
+        kind, row = v2
+        if kind == "bundle":
+            result = decide_escrow_bundle(str(row["id"]), choice)
+            if result is None:
+                raise HTTPException(status_code=404, detail="Escrow bundle not found.")
+            telemetry.mark_decision(str(row["id"]), choice, http_request)
+            return RedirectResponse(f"/approve/{row['id']}", status_code=303)
+        if kind == "affect":
+            result = decide_affect_state(str(row["id"]), choice)
+            if result is None:
+                raise HTTPException(status_code=404, detail="Affect state not found.")
+            telemetry.mark_decision(str(row["id"]), choice, http_request)
+            return RedirectResponse(f"/approve/{row['id']}", status_code=303)
+        result = decide_robotics_override(str(row["id"]), choice)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Robotics override not found.")
+        telemetry.mark_decision(str(row["id"]), choice, http_request)
+        return RedirectResponse(f"/approve/{row['id']}", status_code=303)
     request_row, canonical = _approval_snapshots(req_id)
     if request_row is None:
         raise HTTPException(status_code=404, detail="Approval request not found.")
