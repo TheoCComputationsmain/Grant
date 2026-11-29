@@ -49,7 +49,8 @@ Set these in Vercel Production:
 | `GRANT_OPS_TOKEN` | Yes for `/ops` | Token for the token-gated user-count page |
 | `GRANT_POPUP_ALLOWED_ORIGINS` | For OAuth-style popups | Comma-separated origins allowed for `postMessage` |
 | `GRANT_TELEMETRY_SALT` | No | Salt for privacy-preserving hashed login/pop-up telemetry; defaults to the signing secret |
-| `DATABASE_URL` (or `NEON_DATABASE_URL` / `GRANT_NEON_DATABASE_URL`) | **Yes in production** | Neon Postgres DSN. `grant/db.py` auto-applies `migrations/001_neon_schema.sql` on boot and routes all reads/writes to Postgres. Without it, production refuses to boot. |
+| `DATABASE_URL` (or `NEON_DATABASE_URL` / `GRANT_NEON_DATABASE_URL`) | **Yes in production** | Neon Postgres DSN. `grant/db.py` auto-applies `migrations/001_neon_schema.sql` and `migrations/003_rewind_resilience.sql` on boot, with pooled retries for transient Neon wake-ups. Without it, production refuses to boot. |
+| `GRANT_LOCAL_HMAC_SECRET` | No | Local/edge key for rewind capability tokens; falls back to `GRANT_API_KEY`, then an ephemeral per-process secret. Never returned by `/v1/robotics/verify-offline-spec`. |
 
 Generate a signing secret locally and store it as a Vercel Secret:
 
@@ -94,14 +95,19 @@ These public endpoints need no wrapper SDK. They send permissive CORS headers, s
 | `POST /api/mcp` | MCP JSON-RPC over HTTP: `initialize`, `tools/list`, `tools/call`. A browser `GET /api/mcp` returns the setup card |
 | `POST /v1/gate/webhook` | Approval entry point for incoming webhooks; matching auto-approve rules are evaluated first, otherwise a human checkpoint is created. Decisions are delivered as signed callbacks (HMAC) with at most 2 retries (`GRANT_CALLBACK_MAX_RETRIES`) |
 | `GET /receipt/{req_id}` | Public signed receipt page for a decided request; no account needed |
+| `GET /try`, `POST /v1/try/{service}` | Five no-account demo checkpoints (approval, escrow, affect, robotics, rewind) |
+| `POST /v1/policy/compile` | Deterministic <5 ms cap and repair recommendation; no network or raw arguments |
+| `POST /v1/rewind/preview`, `/undo`, `/auto-repair` | Redacted Ctrl+Z undo and machine-readable self-correction blueprint |
 
 Without an `Authorization` header, these integration endpoints run in demo mode: at most **20 requests per hour per hashed IP** (`GRANT_DEMO_LIMIT_PER_HOUR`). Raw IPs are never stored. A valid `Authorization: Bearer gr_live_…` key is not subject to that demo limiter. `/receipt/{req_id}` and `/approve/{req_id}` are capability pages, not public stats; keep them `noindex`.
+
+All POST bodies are limited to 64 KiB. `Idempotency-Key` replays the original response on `/v1/approvals`, `/v1/escrow/bundles`, and `/v1/rewind/*` writes. Errors are structured JSON with stable codes (`400/401/402/404/409/413/422/429/500`) and never include a traceback or submitted value. `/openapi.json`, `/health/ready`, and `/v1/robotics/verify-offline-spec` send public cache headers.
 
 Identity also accepts email OTP in addition to magic links: `POST /v1/auth/otp` sends a one-time code and `POST /v1/auth/otp/verify` verifies it through the same session path as magic links. Only an OTP hash is stored (`magic_links.otp_hash`); delivery uses the provider configured above.
 
 ## Checkpoint, signup, PWA, and account app
 
-- `GET /approve/{req_id}` is the checkpoint page: **Continue**, **Always allow**, and a subtle **Cancel**. The decision writes a signed receipt and fires the signed callback if one was registered.
+- `GET /approve/{req_id}` is the unified checkpoint page. Approvals show **Approve once · Continue / Always allow / Reject · Cancel**; escrow shows the pipeline with **Commit All Atomically / Roll Back Bundle**; affect shows the tone meter with **Authorize Tone / Cap Intensity**; robotics shows telemetry with **Grant Scoped Override / Hold Actuator**; rewind shows the redacted diff with **1-Tap Ctrl+Z Rewind / Emit Auto-Repair Blueprint**. The decision writes a signed receipt and fires the signed callback if one was registered.
 - `GET /signup` is the sign-up flow. **Add Shortcut** (PWA install) is mandatory before continuing to the workspace.
 - PWA assets are served at `/manifest.webmanifest`, `/sw.js`, `/icons/icon-192.svg`, and `/icons/icon-512.svg`. The manifest declares `start_url: /account`, `display: standalone`, and colors `#FAF8F5` and `#6d2038`.
 - `GET /account` is the standalone app: profile and plan, usage meter, Cashfree links, claim payment, rule kill switches, spend/scope cap editor, audit trail, login/device history, API-key minting, and the OpenAPI/MCP URLs.
@@ -110,25 +116,31 @@ Every UI screen carries the exact trust line **“Grant never sees your credenti
 
 ## Deploy
 
+Git integration is not connected, so production must be deployed manually. Provision storage once, then deploy and pin the alias:
+
 ```bash
 cd Grant
 vercel storage create grant-consent-state --type blob --access private
 vercel storage connect grant-consent-state --yes
-vercel deploy --prod --yes --verify
+vercel --prod --yes
+vercel alias set <deployment-url> grant-approve.vercel.app
 ```
 
 Then verify:
 
 ```bash
-curl https://grant-approve.vercel.app/health/live
-curl https://grant-approve.vercel.app/health/ready
-curl https://grant-approve.vercel.app/stats.json
-curl https://grant-approve.vercel.app/openapi.json
-curl https://grant-approve.vercel.app/manifest.webmanifest
-curl https://grant-approve.vercel.app/grant-inject.js
-curl -X POST https://grant-approve.vercel.app/api/mcp \
+curl -sS -o /dev/null -w '%{http_code}\n' https://grant-approve.vercel.app/
+curl -sS -o /dev/null -w '%{http_code}\n' https://grant-approve.vercel.app/try
+curl -sS -o /dev/null -w '%{http_code}\n' https://grant-approve.vercel.app/docs
+curl -sS https://grant-approve.vercel.app/health/live
+curl -sS https://grant-approve.vercel.app/health/ready
+curl -sS https://grant-approve.vercel.app/stats.json
+curl -sS https://grant-approve.vercel.app/openapi.json
+curl -sS https://grant-approve.vercel.app/manifest.webmanifest
+curl -sS https://grant-approve.vercel.app/grant-inject.js
+curl -sS -X POST https://grant-approve.vercel.app/api/mcp \
   -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 curl -X POST https://grant-approve.vercel.app/v1/a2a/gate \
   -H "Content-Type: application/json" \
   -d '{"sender":"planner","receiver":"worker","task":"pay vendor"}'
@@ -139,13 +151,15 @@ Configure `DATABASE_URL` and one email provider before production boot; otherwis
 
 ## Storage model
 
-Neon Postgres is the primary production store. When `DATABASE_URL` is set, every read and write goes through Postgres, and `grant/db.py` applies `migrations/001_neon_schema.sql` idempotently on boot. In production, boot fails fast with `DATABASE_URL is required in production` rather than silently falling back to instance-local SQLite. The only escape hatch is an explicit `GRANT_ALLOW_SQLITE_IN_PROD=true` for local verification.
+Neon Postgres is the primary production store. When `DATABASE_URL` is set, every read and write goes through Postgres, and `grant/db.py` applies `migrations/001_neon_schema.sql`, `migrations/002_grant_v2_pillars.sql`, and `migrations/003_rewind_resilience.sql` idempotently on boot. `grant/db.py` keeps a small bounded connection pool and retries transient `OperationalError`/`InterfaceError` with short backoff. In production, boot fails fast with `DATABASE_URL is required in production` rather than silently falling back to instance-local SQLite. The only escape hatch is an explicit `GRANT_ALLOW_SQLITE_IN_PROD=true` for local verification.
 
 SQLite (`GRANT_DB`, `/tmp/grant.db` on Vercel) remains the zero-config local development store. It is ephemeral and instance-local and must not be used to claim durable history.
 
 Canonical durable tables include `users`, `organizations`, `api_keys`, `approval_requests`, `auto_approve_rules`, `login_history`, and `popup_impressions`. `workspaces` and `requests` are kept as hot compatibility tables and are dual-written with `organizations` and `approval_requests` so gateways and signed-receipt retries keep working. `magic_links` and `auth_sessions` store only token digests and expiries; no raw key, magic-link token, or OTP is persisted. The additive full-product columns cover user plan/quota state, request ownership and signed receipts, callback secrets, rule conditions and kill switches, and `magic_links.otp_hash`; `demo_rate_limits` holds only hourly counters keyed by hashed IP.
 
 Gateway registrations, pending requests, and decisions are additionally mirrored to a private Vercel Blob store. Pending and decided states use separate immutable object paths, so a retry that lands on a different function instance still sees the human's decision instead of a stale pending copy. Blob stays the hot decision cache; Neon is the source of truth.
+
+v2.5 adds `rewind_receipts` (only IDs, hashes, compact summaries, and signed undo receipts), `resilience_rate_limits` (hashed identities and window counts), and `policy_decisions` (fingerprints, caps, and reasons). No raw tool arguments, prompts, emails, or payment details are stored by these tables.
 
 Plan tier, trial, and usage metering tables (`plans`, `usage_events`, `billing_events`) live in Neon when configured. `plans` carries `plan_expires_at` and `quota_reset_at`; `unclaimed_payments` holds verified-but-unmatched receipts; `renewal_reminders` holds the day-27 static-form reminder queue. A billing webhook only flips plan flags; it never handles money. It also updates `organizations.plan_tier`, which the server-side gates read directly.
 
@@ -181,7 +195,11 @@ Open the private views with `?token=<GRANT_OPS_TOKEN>`, a `X-Grant-Ops-Token` he
 - [x] Request IDs on every response
 - [x] Security headers and CSP
 - [x] Rate limiting
-- [x] Idempotency keys
+- [x] Idempotency keys on approvals, escrow bundles, and all rewind writes
+- [x] 64 KiB request cap with structured `413` JSON
+- [x] Structured `400/401/402/404/409/413/422/429/500` errors with no tracebacks or value echo
+- [x] Neon pooled retries for transient wake-ups, with privacy-safe DB limiter fallback
+- [x] Cached public `/openapi.json`, `/health/ready`, and offline-spec reads
 - [x] WAL SQLite mode and busy timeout
 - [x] Duplicate-decision protection
 - [x] Signed permissions with verification endpoint
@@ -221,6 +239,10 @@ Open the private views with `?token=<GRANT_OPS_TOKEN>`, a `X-Grant-Ops-Token` he
 - [x] Real `gr_live_…` API keys with SHA-256-only storage and Bearer validation
 - [x] Ops-gated Cashfree tier verification script and test-webhook endpoint
 - [x] Honest "coming soon" copy for unconnected SMS / WhatsApp channels
+- [x] Five service-specific pop-ups on `/` and no-account `/try`
+- [x] Deterministic <5 ms policy compiler with zero network and no raw arguments
+- [x] Rewind diff, reversibility timer, one-tap Ctrl+Z, and auto-repair blueprint
+- [x] Strict-opt-in upstream gateway adapters (LiteLLM #54800, Portkey #1922)
 - [ ] Browser extension package (injectable script and Shadow-DOM widget routes are live)
 - [ ] Neon DSN provisioned in Vercel (schema applies automatically once set)
 - [ ] Live paid Cashfree transaction verified end to end

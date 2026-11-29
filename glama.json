@@ -6,7 +6,7 @@
   "name": "grant",
   "displayName": "Grant · Human-in-the-loop approvals",
   "description": "Zero-custody consent infrastructure for AI agents. Grant pauses proposed tool calls, asks one human, and returns a signed receipt with no credentials, payment details, or raw scope values.",
-  "version": "0.1.0",
+  "version": "2.5.0",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -21,7 +21,8 @@
     "approvals",
     "guardrails",
     "payments",
-    "zero-custody"
+    "zero-custody",
+    "rewind"
   ],
   "remotes": [
     {
@@ -57,6 +58,46 @@
         },
         "required": ["request_id"]
       }
+    },
+    {
+      "name": "create_escrow_bundle",
+      "description": "Stage an atomic multi-agent chain with one human decision.",
+      "inputSchema": { "type": "object", "properties": { "title": { "type": "string" }, "steps": { "type": "array" } } }
+    },
+    {
+      "name": "request_affect_state",
+      "description": "Sign a safe tone state or escalate coercive pressure to a human.",
+      "inputSchema": { "type": "object", "properties": { "agent": { "type": "string" }, "tone": { "type": "string" }, "intensity": { "type": "number" } } }
+    },
+    {
+      "name": "mint_robotics_envelope",
+      "description": "Mint a compact offline-verifiable physical capability envelope.",
+      "inputSchema": { "type": "object", "properties": { "robot_id": { "type": "string" }, "allowed_actuators": { "type": "array" } } }
+    },
+    {
+      "name": "request_robotics_override",
+      "description": "Hold an actuator and request a scoped human override.",
+      "inputSchema": { "type": "object", "properties": { "envelope_id": { "type": "string" }, "reason": { "type": "string" } } }
+    },
+    {
+      "name": "compile_policy",
+      "description": "Deterministically recommend caps and repair directives in under 5 ms with zero network calls.",
+      "inputSchema": { "type": "object", "properties": { "tool_schema": { "type": "object" }, "workspace": { "type": "string" } }, "required": ["tool_schema"] }
+    },
+    {
+      "name": "preview_rewind",
+      "description": "Preview a redacted before/after diff and reversibility timer.",
+      "inputSchema": { "type": "object", "properties": { "service_type": { "type": "string" }, "source_id": { "type": "string" }, "action": { "type": "string" }, "summary": { "type": "string" } }, "required": ["service_type", "source_id", "action", "summary"] }
+    },
+    {
+      "name": "undo_rewind",
+      "description": "Emit the signed one-tap Ctrl+Z compensating receipt.",
+      "inputSchema": { "type": "object", "properties": { "receipt_id": { "type": "string" } }, "required": ["receipt_id"] }
+    },
+    {
+      "name": "emit_auto_repair",
+      "description": "Emit the machine-readable auto-repair blueprint.",
+      "inputSchema": { "type": "object", "properties": { "receipt_id": { "type": "string" } }, "required": ["receipt_id"] }
     }
   ]
 }

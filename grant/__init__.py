@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib import error, request
 
-__version__ = "0.1.0"
+__version__ = "2.5.0"
 DEFAULT_BASE_URL = os.environ.get("GRANT_BASE_URL", "https://grant-approve.vercel.app").rstrip("/")
 
 

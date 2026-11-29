@@ -10,7 +10,7 @@ Grant is already published and active at `io.github.TheoCComputationsmain/grant-
 https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.TheoCComputationsmain%2Fgrant-consent
 ```
 
-`server.json` at the repository root declares the remote endpoint, and `.github/workflows/publish-mcp.yml` republishes it on `v*` tags using GitHub OIDC. To update the listing, edit `server.json`, bump the version, and push a new tag.
+`server.json` at the repository root declares the remote endpoint and currently publishes **v2.5.0** (description under 100 characters, as required by the registry schema). `.github/workflows/publish-mcp.yml` republishes it on `v*` tags using GitHub OIDC. To update the listing, edit `server.json`, bump the version, and push a new tag.
 
 **Remote MCP URL:** `https://grant-approve.vercel.app/api/mcp`
 **Public contract:** `https://grant-approve.vercel.app/openapi.json`
@@ -39,7 +39,7 @@ Grant is consent infrastructure for AI agents. When an assistant is about to sen
 
 Grant is zero-custody: it never receives credentials, payment details, raw scope values, or raw PII. It stores a one-way hash of redacted scope metadata and a minimal signed receipt containing the request ID, decision, agent, tool name, and timestamp.
 
-This is a hosted Remote MCP server over Streamable HTTP. There is nothing to install and no local runtime: point your MCP client at https://grant-approve.vercel.app/api/mcp and call request_human_approval or check_approval_status. A free demo tier allows 20 calls per hour without a key; add a gr_live_ Bearer key for production.
+This is a hosted Remote MCP server over Streamable HTTP. There is nothing to install and no local runtime: point your MCP client at https://grant-approve.vercel.app/api/mcp. v2.5 tools cover human approvals, atomic escrow, affect guardrails, robotics safety, deterministic compile_policy, and preview_rewind → undo_rewind / emit_auto_repair. The machine-readable contract is at https://grant-approve.vercel.app/openapi.json. A free demo tier allows 20 calls per hour without a key; add a gr_live_ Bearer key for production.
 ```
 
 **Tags**
@@ -54,8 +54,16 @@ security, human-in-the-loop, approvals, guardrails, payments
 | --- | --- |
 | `request_human_approval` | Creates a scoped checkpoint and returns `request_id`, `approval_url`, `receipt_url`, and `expires_at`. |
 | `check_approval_status` | Returns status, decision, `decision_type`, `signed_receipt`, and `receipt_verified`. |
+| `create_escrow_bundle` | Stages an atomic multi-agent chain with one human decision. |
+| `request_affect_state` | Signs a safe tone state or escalates coercive pressure to a human. |
+| `mint_robotics_envelope` | Mints a compact offline-verifiable physical capability envelope. |
+| `request_robotics_override` | Holds an actuator and requests a scoped human override. |
+| `compile_policy` | Deterministically recommends caps and repair directives in under 5 ms with zero network calls. |
+| `preview_rewind` | Previews a redacted before/after diff and reversibility timer. |
+| `undo_rewind` | Emits the signed one-tap Ctrl+Z compensating receipt. |
+| `emit_auto_repair` | Emits the machine-readable auto-repair blueprint. |
 
-Legacy aliases `grant.request_approval` and `grant.get_request` are also available.
+Legacy aliases `grant.request_approval` and `grant.get_request` are also available. All tools accept only names, counts, hashes, and redacted summaries — never raw arguments, credentials, or PII.
 
 ## Smithery.ai — retired
 

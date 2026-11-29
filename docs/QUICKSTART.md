@@ -1,17 +1,30 @@
 # Grant quickstart
 
-Grant has two surfaces:
+Grant has three surfaces:
 
-- the **service**, which creates approval links and signed permissions;
-- the **SDK**, which lets an agent ask for permission in one call.
+- the **hosted service**, which creates approval links and signed permissions;
+- **Zero-Install Remote MCP + OpenAPI 3.1**, which need no wrapper, install, or local process;
+- the **optional SDK**, which lets an agent ask for permission in one call.
 
-## 1. Install the client
+## 1. Connect without installing anything
 
 ```bash
-pip install grant-consent
+curl -sS https://grant-approve.vercel.app/api/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+curl -sS https://grant-approve.vercel.app/openapi.json
 ```
 
-The SDK uses only the Python standard library.
+Point any Remote MCP client at `https://grant-approve.vercel.app/api/mcp`. A free demo allows 20 calls/hour per hashed IP; add `Authorization: Bearer gr_live_…` for production.
+
+The optional SDK is available from the repository only; Grant is not published to PyPI.
+
+```bash
+cd Grant
+pip install -e .
+python -c "import grant; print(grant.__version__)"  # 2.5.0
+```
 
 ## 2. Check the service
 
@@ -26,7 +39,7 @@ Expected shape:
   "status": "ready",
   "database": "connected",
   "signing": "environment",
-  "api_version": "0.1.0"
+  "api_version": "2.5.0"
 }
 ```
 
@@ -109,6 +122,35 @@ grantctl gateway \
 
 Point the client at the returned `http_url` or `mcp_url`. No agent code change is needed. See `GATEWAY.md` for the local proxy daemon and OAuth policy templates.
 
-## 8. Open a workspace
+## 8. Try all five pop-ups
+
+Open `https://grant-approve.vercel.app/try` and choose a tab: approval, escrow, affect, robotics, or rewind. Each tab posts to `/v1/try/{service}` and opens a service-specific checkpoint without an account or API key.
+
+## 9. Rewind and self-correct
+
+Every v2.5 checkpoint can expose a redacted before→after diff and a one-tap undo window. Use the same `Idempotency-Key` on retries:
+
+```bash
+curl -sS -X POST https://grant-approve.vercel.app/v1/rewind/preview \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: undo-refund-ord_42" \
+  -d '{"service_type":"approval","source_id":"req_abc","action":"refund_order","summary":"Rewind one scoped refund","scope":{"order_id":"ord_42"},"before":{"status":"pending"},"after":{"status":"refunded"},"reversibility_minutes":60}'
+
+curl -sS -X POST https://grant-approve.vercel.app/v1/rewind/rwd_abc/undo \
+  -H "Idempotency-Key: undo-refund-ord_42"
+
+curl -sS -X POST https://grant-approve.vercel.app/v1/rewind/rwd_abc/auto-repair \
+  -H "Idempotency-Key: repair-refund-ord_42"
+```
+
+`compile_policy` is the deterministic (under 5 ms, zero network) cap and repair recommender behind the auto-repair blueprint:
+
+```bash
+curl -sS -X POST https://grant-approve.vercel.app/v1/policy/compile \
+  -H "Content-Type: application/json" \
+  -d '{"tool_schema":{"type":"object","properties":{"amount":{"type":"number","maximum":60}}},"workspace":"support"}'
+```
+
+## 10. Open a workspace
 
 Visit `/start` on the Grant host, name a workspace, and bookmark the link. Pass the workspace code to `Grant(..., workspace="ws_...")` so approvals appear in that quiet audit view.

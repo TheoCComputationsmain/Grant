@@ -8,6 +8,8 @@ When an agent acts on someone’s behalf — sends a message, refunds an order, 
 
 The human gets one link. The agent gets a signed permission. Grant keeps the audit trail.
 
+Grant v2.5 unifies five services behind that one checkpoint: approvals, atomic escrow, affect guardrails, robotics physical-OS safety, and **Ctrl+Z rewind with autonomous self-correction**. Try all five without an account at [`https://grant-approve.vercel.app/try`](https://grant-approve.vercel.app/try).
+
 This is a new product with its own brand, repository, database, and deployment. It is not a feature of AgentGrid or TraceLock.
 
 ---
@@ -34,15 +36,25 @@ The hosted service lives at **https://grant-approve.vercel.app**. The approval p
 
 ## Quickstart
 
+Grant is a hosted Remote MCP server. There is nothing to install: point an MCP client at `https://grant-approve.vercel.app/api/mcp`, or read the OpenAPI 3.1 contract at `https://grant-approve.vercel.app/openapi.json`.
+
+```bash
+curl -sS https://grant-approve.vercel.app/api/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+curl -sS https://grant-approve.vercel.app/openapi.json | head -c 400
+```
+
+The optional Python SDK and `grantctl` are available from this repository only; Grant is not published to PyPI.
+
 ```bash
 cd Grant
 pip install -e .
 
-python -c "import grant; print(grant.__version__)"
+python -c "import grant; print(grant.__version__)"  # 2.5.0
 grantctl doctor --url https://grant-approve.vercel.app
 ```
-
-Grant is not published to PyPI; install it from this repository.
 
 ```python
 from grant import Grant, GrantDenied
@@ -77,15 +89,19 @@ The approval URL is a capability link. No account is required to approve.
 | `main.py` | FastAPI service: approval pages, gateway proxy, HTTP API, stats, health checks |
 | `grant/` | Python SDK with no third-party imports, plus local proxy daemon |
 | `grant/cli.py` | `grantctl` gateway, proxy, request, status, and verify commands |
-| `grant/db.py` | Neon Postgres primary adapter with a dev-only SQLite fallback; production refuses ephemeral storage |
-| `grant/telemetry.py` | Privacy-preserving login/pop-up telemetry and live reach metrics |
+| `grant/db.py` | Neon Postgres primary adapter with pooled retries for transient `OperationalError`/`InterfaceError`; production refuses ephemeral storage |
+| `grant/telemetry.py` | Privacy-preserving login/pop-up telemetry, aggregate policy history, and privacy-safe resilience counters |
+| `grant/policy_compiler.py` | Deterministic stdlib-only policy compiler (<5 ms, zero network, no raw arguments) |
 | `grant/login_library.py` | Read-only login/reach library: users, logins, pop-ups, computers, sanitized history |
 | `grant/assets/grant-inject.js` | Injectable browser interceptor for fetch/XHR and risky clicks |
 | `grant/policies/oauth_scopes.json` | Zero-custody OAuth scope → gateway rule templates |
 | `migrations/001_neon_schema.sql` | Durable Neon schema, applied automatically when `DATABASE_URL` is set |
+| `migrations/003_rewind_resilience.sql` | Rewind receipts, resilience counters, and policy decisions (hashes/counts only) |
 | `grant/emailer.py` | Resend / SMTP / dev-console magic-link delivery with no third-party SDK |
 | `scripts/verify_cashfree.py` | Checkout, simulated webhook, and tier-activation verification CLI |
+| `tests/test_v2_5_resilience.py` | Five live pop-ups, idempotency, payload cap, Neon retry, deterministic compiler, and structured errors |
 | `tests/` | Launch tests covering consent, gateway, popup, magic receipt, A2A, browser inject, identity, API keys, gates, billing, telemetry, login library, and policy flows |
+| `integrations/starter-kits/` | Strict-opt-in Python/TypeScript examples for upstream gateway adapters |
 | `docs/GATEWAY.md` | MCP gateway, local proxy, and OAuth policy templates |
 | `docs/` | Quickstart, framework examples, deployment, brand system |
 | `vercel.json` | Vercel function configuration |
@@ -112,7 +128,10 @@ Grant covers four interception choke points: (1) the MCP/API tool gateway, (2) t
 | `POST` | `/v1/a2a/gate` | Hold an agent-to-agent handoff until a human signs it |
 | `GET` | `/openapi.json`, `/api/openapi.json` | OpenAPI 3.1 contract (public CORS) |
 | `POST` / `GET` | `/api/mcp` | MCP JSON-RPC (`initialize`, `tools/list`, `tools/call`); browser GET setup card |
+| `GET` | `/try` | Five no-account demo tabs that open every service-specific pop-up |
+| `POST` | `/v1/try/{service}` | Demo-only staging for `approval`, `escrow`, `affect`, `robotics`, `rewind` |
 | `POST` | `/v1/gate/webhook` | Webhook approval gate with rules-first decisions and signed callbacks |
+| `POST` | `/v1/approvals` | Unified approval checkpoint with `Idempotency-Key` replay |
 | `GET` | `/receipt/{req_id}` | Public signed receipt page |
 | `POST` | `/v1/auth/otp`, `/v1/auth/otp/verify` | Email OTP sign-in alongside magic links |
 | `POST` | `/api/webhooks/cashfree` | Alias of `/v1/billing/webhook` (same Cashfree signature) |
@@ -124,7 +143,12 @@ Grant covers four interception choke points: (1) the MCP/API tool gateway, (2) t
 | `POST` | `/v1/affect/state` | Request a signed or human-gated behavioral state |
 | `POST` | `/v1/robotics/envelope` | Mint an offline-verifiable physical capability envelope |
 | `POST` | `/v1/robotics/override` | Safe-hold an actuator and request a scoped override |
-| `POST` | `/v1/robotics/verify-offline-spec` | Publish public offline verification parameters |
+| `POST` | `/v1/robotics/verify-offline-spec` | Publish public offline verification parameters (cached) |
+| `POST` | `/v1/policy/compile` | Deterministic, zero-network cap and auto-repair recommendation |
+| `POST` | `/v1/rewind/preview` | Redacted before/after diff + reversibility timer (`Idempotency-Key`) |
+| `GET` | `/v1/rewind/{receipt_id}` | Rewind receipt status and undo window |
+| `POST` | `/v1/rewind/{receipt_id}/undo` | One-tap Ctrl+Z compensating undo (`Idempotency-Key`) |
+| `POST` | `/v1/rewind/{receipt_id}/auto-repair` | Emit deterministic repair blueprint (`Idempotency-Key`) |
 | `GET` | `/v1/policies/oauth-scopes` | Zero-custody OAuth scope templates |
 | `GET` | `/grant-popup.js` | Single-source pop-up `postMessage` handshake |
 | `GET` | `/grant-inject.js` | Injectable browser interceptor (`fetch`, XHR, risky clicks) |
@@ -148,9 +172,9 @@ curl -X POST https://grant-approve.vercel.app/v1/requests \
 
 The response includes `approval_url` and a ready-to-send `message`.
 
-### Grant v2 pillars
+### Grant v2.5 services
 
-All three pillars keep zero custody: identifiers, hashes, and redacted summaries only — no raw PII, passwords, or payment secrets. Plan gates are enforced server-side via the effective workspace plan (escrow: Pro, affect: Plus, robotics: Enterprise).
+All five services keep zero custody: identifiers, hashes, and redacted summaries only — no raw PII, passwords, or payment secrets. Plan gates are enforced server-side via the effective workspace plan (escrow: Pro, affect: Plus, robotics: Enterprise). The `/try` page and `/v1/try/{service}` demo routes stage all five flows with `skip_gate=True` without changing those public plan rules.
 
 ```bash
 # Pillar 1 — atomic multi-agent intent escrow
@@ -186,11 +210,22 @@ curl -X POST https://grant-approve.vercel.app/v1/robotics/override \
   -d '{"envelope_id":"env_abc","reason":"unmapped_zone","requested_velocity_mps":0.2,"operator_workspace":"factory"}'
 
 curl -X POST https://grant-approve.vercel.app/v1/robotics/verify-offline-spec
+
+# Service 4 — deterministic self-study, under 5 ms and no network calls
+curl -X POST https://grant-approve.vercel.app/v1/policy/compile \
+  -H "Content-Type: application/json" \
+  -d '{"tool_schema":{"type":"object","properties":{"amount":{"type":"number","maximum":60}}},"workspace":"ops"}'
+
+# Service 5 — redacted Ctrl+Z rewind + machine-readable repair plan
+curl -X POST https://grant-approve.vercel.app/v1/rewind/preview \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: undo-refund-ord_42" \
+  -d '{"service_type":"approval","source_id":"req_abc","action":"refund_order","summary":"Rewind one scoped refund","scope":{"order_id":"ord_42"},"before":{"status":"pending"},"after":{"status":"refunded"},"reversibility_minutes":60}'
 ```
 
-The unified `/approve/{bundle_or_req_id}` pop-up renders every escrow step as a numbered chain. **Continue** commits all steps at once with simultaneous signed receipts; **Cancel** or expiry rolls back the whole bundle. Affect escalations and robotics overrides use the same editorial checkpoint with **Approve once / Hold** controls.
+The unified `/approve/{bundle_or_req_id}` pop-up adapts by `service_type`. Approvals show **Approve once / Always allow / Reject**; escrow renders a numbered pipeline with **Commit All Atomically / Roll Back Bundle**; affect shows a tone/intensity meter with **Authorize Tone / Cap Intensity**; robotics includes velocity, force, geofence, and actuator controls with **Grant Scoped Override / Hold Actuator**; rewind shows the before→after digest, reversibility timer, **1-Tap Ctrl+Z Rewind**, and **Emit Auto-Repair Blueprint**.
 
-MCP exposes `create_escrow_bundle`, `request_affect_state`, `mint_robotics_envelope`, and `request_robotics_override` at `/api/mcp` with `readOnlyHint: false` and `openWorldHint: true`.
+MCP exposes `create_escrow_bundle`, `request_affect_state`, `mint_robotics_envelope`, `request_robotics_override`, `compile_policy`, `preview_rewind`, `undo_rewind`, and `emit_auto_repair` at `/api/mcp` with explicit annotations and no raw arguments.
 
 ---
 
@@ -203,6 +238,8 @@ No SDK is required for these surfaces, and they send permissive CORS headers:
 - `POST /v1/gate/webhook` evaluates matching auto-approve rules first, then falls back to a human checkpoint. Decisions are delivered as signed HMAC callbacks with at most 2 retries (`GRANT_CALLBACK_MAX_RETRIES`).
 - `GET /receipt/{req_id}` is a public signed receipt page; no sign-in required.
 
+Every POST body is capped at **64 KiB**. `Idempotency-Key` is accepted on `/v1/approvals`, `/v1/escrow/bundles`, and all `/v1/rewind/*` writes; retries replay the original response instead of duplicating work. Errors are structured JSON (`400/401/402/404/409/413/422/429/500`) with stable codes and no traceback or submitted value. `/openapi.json`, `/health/ready`, and `/v1/robotics/verify-offline-spec` are cached public reads.
+
 Without an `Authorization` header these integration endpoints run in demo mode: **20 requests/hour per hashed IP** (`GRANT_DEMO_LIMIT_PER_HOUR`). A valid `Authorization: Bearer gr_live_…` key is exempt from the demo limiter. Raw IPs and callback secrets are never exposed in public docs or logs.
 
 ### Native ecosystem plumbing
@@ -214,6 +251,8 @@ Distribution is shared plumbing, not individual end-user templates:
 - `modelcontextprotocol/servers` does not accept pull requests, so the shared tool-approval gate is contributed through LangChain's `BaseTool` execution layer instead.
 
 All four patches are zero-dependency and send redacted hashes instead of values. The three open core-layer patches (CrewAI [#9928](https://github.com/crewAIInc/crewAI/pull/9928), Pipecat [#7051](https://github.com/pipecat-ai/pipecat/pull/7051), and ROS 2 [#3834](https://github.com/ros-controls/ros2_control/pull/3834)) are strictly opt-in and refuse redirects, cap response reads at 64 KiB, and fail open on any network error. CrewAI additionally requires an explicit HTTPS `GRANT_BASE_URL` before any request, attaches `Authorization: Bearer` only to that operator-selected host, defaults keyed requests to a private workspace, and uses the import-time machine proxy/CA pin so a project `.env` cannot steer the request. LangChain [#42159](https://github.com/langchain-ai/langchain/pull/42159) was auto-closed by the repository's approved-issue assignment gate and can be reopened once a maintainer assigns an approved issue.
+
+The upstream gateway adapters follow the same v2.5 security standard: LiteLLM [#54800](https://github.com/BerriAI/litellm/pull/54800) and Portkey [#1922](https://github.com/Portkey-AI/gateway/pull/1922) act only when `GRANT_API_KEY` or an explicit `GRANT_BASE_URL` is configured, require HTTPS (except exact localhost), refuse redirects, cap response reads at 64 KiB before parsing, catch broad exceptions, and never send raw argument keys, values, credentials, or PII. Integer `0` is treated as a real value. Opt-in auto-repair attaches only sanitized repair plans from `/v1/rewind/{receipt_id}/auto-repair`.
 
 ---
 

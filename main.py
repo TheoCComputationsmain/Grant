@@ -27,8 +27,10 @@ from urllib import request as urlrequest
 from urllib.parse import urlencode, urlparse, urlsplit
 
 from fastapi import FastAPI, Form, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from pydantic import AliasChoices, BaseModel, Field, model_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from grant import (
     billing,
@@ -38,6 +40,7 @@ from grant import (
     login_library,
     plans,
     policies,
+    policy_compiler,
     telemetry,
 )
 
@@ -54,6 +57,9 @@ SMS_PROVIDER_CONFIGURED = bool(
     or os.environ.get("GRANT_WHATSAPP_PROVIDER", "").strip()
 )
 DEMO_LIMIT_PER_HOUR = max(1, min(1000, int(os.environ.get("GRANT_DEMO_LIMIT_PER_HOUR", "20"))))
+MAX_REQUEST_BYTES = 64 * 1024
+RESILIENCE_LIMIT_PER_MIN = max(1, int(os.environ.get("GRANT_RESILIENCE_LIMIT_PER_MIN", "240")))
+CACHE_TTL_SECONDS = max(1, min(300, int(os.environ.get("GRANT_CACHE_TTL_SECONDS", "30"))))
 CALLBACK_MAX_RETRIES = max(0, min(5, int(os.environ.get("GRANT_CALLBACK_MAX_RETRIES", "2"))))
 ALLOW_TEST_WEBHOOK = os.environ.get("GRANT_ALLOW_TEST_WEBHOOK", "").strip().lower() in {
     "1", "true", "yes"
@@ -91,6 +97,10 @@ _IDEMPOTENCY: dict[str, tuple[str, str]] = {}
 _IDEMPOTENCY_LOCK = threading.Lock()
 _IDEMPOTENCY_EVENTS: dict[str, threading.Event] = {}
 _PENDING: dict[str, dict[str, Any]] = {}
+_RESILIENCE_BUCKETS: dict[str, dict[str, int]] = {}
+_RESILIENCE_LOCK = threading.Lock()
+_RESPONSE_CACHE: dict[str, tuple[float, Any]] = {}
+_RESPONSE_CACHE_LOCK = threading.Lock()
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -209,6 +219,51 @@ _V2_SQLITE_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_affect_states_workspace ON affect_states(workspace, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_robotics_envelopes_workspace ON robotics_envelopes(workspace, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_robotics_envelopes_parent ON robotics_envelopes(envelope_id, record_type)",
+    """
+    CREATE TABLE IF NOT EXISTS rewind_receipts (
+        id TEXT PRIMARY KEY,
+        token TEXT NOT NULL UNIQUE,
+        workspace TEXT NOT NULL,
+        service_type TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        scope_hash TEXT NOT NULL,
+        before_hash TEXT NOT NULL,
+        after_hash TEXT NOT NULL,
+        blast_radius INTEGER NOT NULL DEFAULT 0,
+        reversible INTEGER NOT NULL DEFAULT 1,
+        reversibility_minutes INTEGER NOT NULL DEFAULT 60,
+        status TEXT NOT NULL DEFAULT 'previewed',
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        rewound_at TEXT,
+        repair_plan_json TEXT,
+        undo_receipt TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS resilience_rate_limits (
+        identity_hash TEXT NOT NULL,
+        bucket TEXT NOT NULL,
+        window_started_at TEXT NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (identity_hash, bucket)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS policy_decisions (
+        id TEXT PRIMARY KEY,
+        workspace_hash TEXT NOT NULL,
+        schema_fingerprint TEXT NOT NULL,
+        caps_json TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_rewind_workspace ON rewind_receipts(workspace, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_rewind_expiry ON rewind_receipts(expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_policy_fingerprint ON policy_decisions(schema_fingerprint, created_at DESC)",
 )
 
 
@@ -660,7 +715,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Grant",
-    version="0.1.0",
+    version="2.5.0",
     description="Consent infrastructure for AI agents. One link. One decision. Full audit.",
     lifespan=lifespan,
     docs_url=None,
@@ -671,6 +726,7 @@ app = FastAPI(
 
 CORS_PUBLIC_PATHS = (
     "/v1/requests",
+    "/v1/rewind/preview",
     "/v1/a2a/gate",
     "/openapi.json",
     "/api/openapi.json",
@@ -685,6 +741,7 @@ CORS_PUBLIC_PATHS = (
 
 CORS_PUBLIC_PREFIXES = (
     "/v1/requests/",
+    "/v1/rewind/",
     "/v1/escrow/",
     "/v1/affect/",
     "/v1/robotics/",
@@ -705,6 +762,18 @@ def cors_public_path(path: str) -> bool:
 async def polish_headers(request: Request, call_next):
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
     public_cors = cors_public_path(request.url.path)
+    if request.method in {"POST", "PUT", "PATCH"}:
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
+            response = error_response(413, "Payload exceeds 64 KiB.", request_id)
+            response.headers["x-grant-request-id"] = request_id
+            return response
+        if not declared:
+            body = await request.body()
+            if len(body) > MAX_REQUEST_BYTES:
+                response = error_response(413, "Payload exceeds 64 KiB.", request_id)
+                response.headers["x-grant-request-id"] = request_id
+                return response
     if public_cors and request.method == "OPTIONS":
         response = Response(status_code=204)
     else:
@@ -727,6 +796,79 @@ async def polish_headers(request: Request, call_next):
         "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
     )
     return response
+
+
+_ERROR_CODES = {
+    400: "bad_request",
+    401: "unauthorized",
+    402: "payment_required",
+    403: "forbidden",
+    404: "not_found",
+    409: "conflict",
+    410: "gone",
+    413: "payload_too_large",
+    422: "validation_error",
+    429: "rate_limited",
+    500: "internal_error",
+}
+
+
+def error_response(status_code: int, detail: Any, request_id: str = "") -> JSONResponse:
+    """Structured, traceback-free JSON error with a stable machine code."""
+    code = _ERROR_CODES.get(status_code, "request_failed")
+    body: dict[str, Any] = {
+        "error": code,
+        "detail": detail if isinstance(detail, (str, dict, list)) else str(detail),
+        "status": status_code,
+    }
+    if request_id:
+        body["request_id"] = request_id[:40]
+    response = JSONResponse(status_code=status_code, content=body)
+    response.headers["cache-control"] = "no-store"
+    return response
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    response = error_response(
+        int(exc.status_code),
+        exc.detail,
+        str(request.headers.get("x-request-id", "")),
+    )
+    for key, value in dict(getattr(exc, "headers", None) or {}).items():
+        if key.lower() in {"www-authenticate", "retry-after"}:
+            response.headers[key] = value
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    # Never echo the submitted value: it can contain credentials or PII.
+    safe_errors = []
+    for item in exc.errors():
+        location = [str(part) for part in item.get("loc", ()) if str(part) != "body"][:6]
+        safe_errors.append(
+            {
+                "loc": location,
+                "msg": str(item.get("msg", "Invalid value."))[:240],
+                "type": str(item.get("type", "value_error"))[:80],
+            }
+        )
+    return error_response(
+        422,
+        {"errors": safe_errors[:24]},
+        str(request.headers.get("x-request-id", "")),
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    # Deliberately omit str(exc), stack traces, and upstream URLs: they leak secrets.
+    return error_response(
+        500,
+        "An internal error occurred. No request details are included.",
+        str(request.headers.get("x-request-id", "")),
+    )
 
 
 def expiry_to_minutes(value: Any) -> int | None:
@@ -1019,6 +1161,53 @@ class RoboticsOverrideIn(BaseModel):
     operator_workspace: str = Field(default="public", max_length=60)
 
 
+class RewindPreviewIn(BaseModel):
+    """Preview one compensating undo without storing raw state or arguments."""
+
+    service_type: str = Field(pattern="^(approval|escrow|affect|robotics)$")
+    source_id: str = Field(min_length=1, max_length=120)
+    action: str = Field(min_length=1, max_length=120)
+    summary: str = Field(min_length=1, max_length=500)
+    workspace: str = Field(default="public", max_length=60)
+    scope: dict[str, Any] = Field(default_factory=dict)
+    before: dict[str, Any] = Field(default_factory=dict)
+    after: dict[str, Any] = Field(default_factory=dict)
+    tool_schema: dict[str, Any] = Field(
+        default_factory=dict, validation_alias=AliasChoices("tool_schema", "schema")
+    )
+    reversibility_minutes: int = Field(default=60, ge=1, le=10_080)
+    ttl_minutes: int = Field(default=30, ge=1, le=10_080)
+    reason: str = Field(default="policy_recommendation", max_length=60)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_schema_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "tool_schema" not in data and "schema" in data:
+            values = dict(data)
+            values["tool_schema"] = values.get("schema")
+            return values
+        return data
+
+
+class PolicyCompileIn(BaseModel):
+    """Deterministic, zero-network policy self-study over a safe tool schema."""
+
+    tool_schema: dict[str, Any] = Field(
+        default_factory=dict, validation_alias=AliasChoices("tool_schema", "schema")
+    )
+    workspace: str = Field(default="public", max_length=60)
+    reason: str = Field(default="policy_recommendation", max_length=60)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_schema_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "tool_schema" not in data and "schema" in data:
+            values = dict(data)
+            values["tool_schema"] = values.get("schema")
+            return values
+        return data
+
+
 def clean(value: Any, limit: int = 200) -> str:
     return html.escape(str(value or "")[:limit], quote=True)
 
@@ -1260,10 +1449,13 @@ def expire_bundle_if_needed(row: Any) -> Any:
     return row
 
 
-def stage_escrow_bundle(payload: EscrowBundleIn, org: str | None) -> dict[str, Any]:
+def stage_escrow_bundle(
+    payload: EscrowBundleIn, org: str | None, *, skip_gate: bool = False
+) -> dict[str, Any]:
     owner = safe_org_id(org)
-    require_feature(owner, "escrow_bundles")
-    require_request_quota(owner)
+    if not skip_gate:
+        require_feature(owner, "escrow_bundles")
+        require_request_quota(owner)
     if not payload.steps:
         raise HTTPException(
             status_code=400, detail="Add at least one step or agent to the escrow bundle."
@@ -1550,10 +1742,13 @@ def get_affect_state(state_id: str) -> dict[str, Any] | None:
     }
 
 
-def grant_affect_state(payload: AffectStateIn, org: str | None) -> tuple[int, dict[str, Any]]:
+def grant_affect_state(
+    payload: AffectStateIn, org: str | None, *, skip_gate: bool = False
+) -> tuple[int, dict[str, Any]]:
     started = time.perf_counter()
     owner = safe_org_id(org)
-    require_feature(owner, "affect_engine")
+    if not skip_gate:
+        require_feature(owner, "affect_engine")
     agent = safe_identifier(payload.agent)
     tone = str(payload.tone)
     intensity = round(float(payload.intensity), 3)
@@ -1741,9 +1936,12 @@ def get_robotics_record(record_id: str) -> dict[str, Any] | None:
     return body
 
 
-def mint_robotics_capability(payload: RoboticsEnvelopeIn, org: str | None) -> dict[str, Any]:
+def mint_robotics_capability(
+    payload: RoboticsEnvelopeIn, org: str | None, *, skip_gate: bool = False
+) -> dict[str, Any]:
     owner = safe_org_id(org or payload.operator_workspace)
-    require_feature(owner, "robotics_bus")
+    if not skip_gate:
+        require_feature(owner, "robotics_bus")
     actuators = list(
         dict.fromkeys(safe_identifier(item, 60) for item in payload.allowed_actuators if str(item).strip())
     )[:32]
@@ -1794,9 +1992,12 @@ def mint_robotics_capability(payload: RoboticsEnvelopeIn, org: str | None) -> di
     return record
 
 
-def request_robotics_safe_hold(payload: RoboticsOverrideIn, org: str | None) -> tuple[int, dict[str, Any]]:
+def request_robotics_safe_hold(
+    payload: RoboticsOverrideIn, org: str | None, *, skip_gate: bool = False
+) -> tuple[int, dict[str, Any]]:
     owner = safe_org_id(org or payload.operator_workspace)
-    require_feature(owner, "robotics_bus")
+    if not skip_gate:
+        require_feature(owner, "robotics_bus")
     envelope = get_robotics_row(payload.envelope_id)
     if envelope is None or envelope["record_type"] != "envelope":
         raise HTTPException(status_code=404, detail="Physical capability envelope not found.")
@@ -1944,6 +2145,224 @@ def robotics_offline_spec() -> dict[str, Any]:
     }
 
 
+def compile_workspace_policy(
+    tool_schema: dict[str, Any] | None,
+    workspace: str,
+    reason: str = "policy_recommendation",
+) -> dict[str, Any]:
+    """Run the deterministic zero-network compiler with aggregate history only."""
+    owner = safe_org_id(workspace)
+    history = telemetry.workspace_policy_history(owner)
+    result = policy_compiler.compile_policy(
+        tool_schema or {}, history, workspace=owner, reason=reason
+    )
+    telemetry.record_policy_decision(
+        str(result["policy_id"]),
+        owner,
+        str(result["schema_fingerprint"]),
+        dict(result["caps"]),
+        "recommended",
+    )
+    return result
+
+
+def get_rewind_row(receipt_id: str) -> Any:
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT * FROM rewind_receipts WHERE id = ?", (str(receipt_id)[:120],)
+        ).fetchone()
+
+
+def _minutes_after(stamp: Any, minutes: int) -> str:
+    try:
+        base = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        if base.tzinfo is None:
+            base = base.replace(tzinfo=timezone.utc)
+        return (base + timedelta(minutes=max(1, int(minutes)))).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (TypeError, ValueError):
+        return iso_plus(minutes)
+
+
+def expire_rewind_if_needed(row: Any) -> Any:
+    if row and row["status"] == "previewed" and past_expiry(row["expires_at"]):
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE rewind_receipts SET status = 'expired' "
+                "WHERE id = ? AND status = 'previewed'",
+                (row["id"],),
+            )
+        row = get_rewind_row(str(row["id"]))
+    return row
+
+
+def _redacted_hash(value: Any, key: str = "") -> str:
+    return fingerprint(redact_scope(value, key))
+
+
+def _blast_radius(before: dict[str, Any], after: dict[str, Any], scope: dict[str, Any]) -> int:
+    """Deterministic count of changed, redacted fields; never stores values."""
+    before_keys = set(str(key) for key in before)
+    after_keys = set(str(key) for key in after)
+    changes = len(before_keys.symmetric_difference(after_keys))
+    for key in before_keys & after_keys:
+        left = canonical_json(redact_scope(before.get(key), key))
+        right = canonical_json(redact_scope(after.get(key), key))
+        if left != right:
+            changes += 1
+    return max(1, min(1000, len(scope) + (changes * 3)))
+
+
+def create_rewind_preview(payload: RewindPreviewIn) -> dict[str, Any]:
+    owner = safe_org_id(payload.workspace)
+    receipt_id = "rwd_" + new_code(12)
+    created = iso()
+    expires = iso_plus(payload.ttl_minutes)
+    scope_hash = _redacted_hash(payload.scope, "scope")
+    before_hash = _redacted_hash(payload.before, "before")
+    after_hash = _redacted_hash(payload.after, "after")
+    radius = _blast_radius(payload.before, payload.after, payload.scope)
+    compiled = compile_workspace_policy(payload.tool_schema, owner, payload.reason)
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO rewind_receipts (id, token, workspace, service_type, source_id, action, "
+            "summary, scope_hash, before_hash, after_hash, blast_radius, reversible, "
+            "reversibility_minutes, status, created_at, expires_at, repair_plan_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'previewed', ?, ?, ?)",
+            (
+                receipt_id,
+                "rw_" + new_code(18),
+                owner,
+                payload.service_type,
+                safe_identifier(payload.source_id),
+                safe_identifier(payload.action),
+                safe_summary(payload.summary),
+                scope_hash,
+                before_hash,
+                after_hash,
+                radius,
+                payload.reversibility_minutes,
+                created,
+                expires,
+                canonical_json(compiled),
+            ),
+        )
+    return rewind_record(get_rewind_row(receipt_id)) or {}
+
+
+def rewind_record(row: Any) -> dict[str, Any] | None:
+    row = expire_rewind_if_needed(row)
+    if row is None:
+        return None
+    try:
+        compiled = json.loads(str(row["repair_plan_json"] or "{}"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        compiled = {}
+    reversible_until = _minutes_after(row["created_at"], int(row["reversibility_minutes"] or 60))
+    remaining = max(
+        0,
+        int(
+            (
+                datetime.fromisoformat(reversible_until.replace("Z", "+00:00"))
+                - datetime.now(timezone.utc)
+            ).total_seconds()
+        ),
+    )
+    body: dict[str, Any] = {
+        "receipt_id": str(row["id"]),
+        "id": str(row["id"]),
+        "token": str(row["token"]),
+        "service_type": str(row["service_type"]),
+        "source_id": str(row["source_id"]),
+        "action": str(row["action"]),
+        "summary": str(row["summary"]),
+        "status": str(row["status"]),
+        "scope_hash": str(row["scope_hash"]),
+        "blast_radius": int(row["blast_radius"] or 0),
+        "reversible": bool(int(row["reversible"] or 0)) and row["status"] == "previewed",
+        "reversibility_minutes": int(row["reversibility_minutes"] or 60),
+        "reversible_until": reversible_until,
+        "seconds_remaining": remaining,
+        "diff": {
+            "before": str(row["before_hash"])[:16],
+            "after": str(row["after_hash"])[:16],
+            "scope_hash": str(row["scope_hash"])[:16],
+            "blast_radius": int(row["blast_radius"] or 0),
+        },
+        "repair_plan": compiled,
+        "approval_url": f"/approve/{row['id']}",
+        "created_at": str(row["created_at"]),
+        "expires_at": str(row["expires_at"]),
+        "rewound_at": str(row["rewound_at"] or ""),
+        "undo_receipt": str(row["undo_receipt"] or ""),
+    }
+    if row["undo_receipt"]:
+        body["signed_receipt"] = str(row["undo_receipt"])
+    return body
+
+
+def undo_rewind_receipt(receipt_id: str, *, allow_replay: bool = False) -> dict[str, Any] | None:
+    row = expire_rewind_if_needed(get_rewind_row(receipt_id))
+    if row is None:
+        return None
+    if row["status"] in {"rewound", "undone"}:
+        return rewind_record(row) if allow_replay else None
+    if row["status"] != "previewed":
+        return None
+    reversible_until = _minutes_after(row["created_at"], int(row["reversibility_minutes"] or 60))
+    if past_expiry(reversible_until):
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE rewind_receipts SET status = 'expired' WHERE id = ? AND status = 'previewed'",
+                (row["id"],),
+            )
+        return rewind_record(get_rewind_row(receipt_id))
+    signed = make_signed_receipt(
+        {
+            "receipt_id": str(row["id"]),
+            "action": "compensating_undo",
+            "scope_hash": str(row["scope_hash"]),
+            "before_hash": str(row["before_hash"]),
+            "after_hash": str(row["after_hash"]),
+            "decided_at": iso(),
+            "algorithm": "HMAC-SHA256",
+        }
+    )
+    with transaction() as conn:
+        conn.execute(
+            "UPDATE rewind_receipts SET status = 'rewound', rewound_at = ?, undo_receipt = ? "
+            "WHERE id = ? AND status = 'previewed'",
+            (iso(), signed, row["id"]),
+        )
+    return rewind_record(get_rewind_row(receipt_id))
+
+
+def emit_auto_repair(receipt_id: str) -> dict[str, Any] | None:
+    row = expire_rewind_if_needed(get_rewind_row(receipt_id))
+    if row is None:
+        return None
+    record = rewind_record(row) or {}
+    compiled = dict(record.get("repair_plan") or {})
+    if not compiled.get("repair_plan"):
+        compiled = compile_workspace_policy({}, str(row["workspace"]), "auto_repair")
+    signed = make_signed_receipt(
+        {
+            "receipt_id": str(row["id"]),
+            "action": "auto_repair_blueprint",
+            "policy_id": str(compiled.get("policy_id", "")),
+            "schema_fingerprint": str(compiled.get("schema_fingerprint", "")),
+            "decided_at": iso(),
+            "algorithm": "HMAC-SHA256",
+        }
+    )
+    return {
+        "status": "repair_plan_emitted",
+        "receipt_id": str(row["id"]),
+        "service_type": str(row["service_type"]),
+        "repair_plan": compiled,
+        "signed_receipt": signed,
+    }
+
+
 def v2_checkpoint_record(record_id: str) -> tuple[str, Any] | None:
     candidate = str(record_id)[:120]
     if candidate.startswith("bnd_"):
@@ -1955,6 +2374,9 @@ def v2_checkpoint_record(record_id: str) -> tuple[str, Any] | None:
     if candidate.startswith("ovr_"):
         row = get_robotics_row(candidate)
         return ("override", row) if row else None
+    if candidate.startswith("rwd_"):
+        row = get_rewind_row(candidate)
+        return ("rewind", row) if row else None
     return None
 
 
@@ -2006,6 +2428,159 @@ def demo_rate_allowed(http_request: Request, bucket: str = "public") -> bool:
 def public_call_allowed(http_request: Request, *, bucket: str, authorized: bool) -> bool:
     """A live API key bypasses the demo limiter; anonymous calls do not."""
     return True if authorized else demo_rate_allowed(http_request, bucket)
+
+
+def resilience_rate_allowed(
+    http_request: Request,
+    bucket: str,
+    limit: int | None = None,
+    *,
+    durable: bool = True,
+) -> bool:
+    """Fast in-memory limiter with a privacy-safe durable DB fallback."""
+    allowance = RESILIENCE_LIMIT_PER_MIN if limit is None else max(1, int(limit))
+    if allowance <= 0:
+        return True
+    identity = telemetry.hash_value(
+        (http_request.client.host if http_request.client else "unknown") or "unknown"
+    )
+    now = time.monotonic()
+    safe_bucket = re.sub(r"[^a-z0-9_-]", "_", str(bucket).lower())[:40] or "default"
+    key = f"{safe_bucket}:{int(now // 60)}"
+    with _RESILIENCE_LOCK:
+        counters = _RESILIENCE_BUCKETS.setdefault(identity, {})
+        used = int(counters.get(key, 0))
+        if used >= allowance:
+            return False
+        counters[key] = used + 1
+        if len(counters) > 16:
+            for stale in [name for name in counters if name != key][:-8]:
+                counters.pop(stale, None)
+    if durable and os.environ.get("GRANT_RESILIENCE_DB_FALLBACK", "1") != "0":
+        return telemetry.resilience_rate_allowed(identity, safe_bucket, allowance)
+    return True
+
+
+def cached_json(key: str, producer: Any) -> Any:
+    """Short-TTL shared cache for read-only, public, deterministic payloads."""
+    now = time.monotonic()
+    with _RESPONSE_CACHE_LOCK:
+        hit = _RESPONSE_CACHE.get(key)
+        if hit and now - hit[0] < CACHE_TTL_SECONDS:
+            return hit[1]
+    value = producer()
+    with _RESPONSE_CACHE_LOCK:
+        _RESPONSE_CACHE[key] = (now, value)
+        if len(_RESPONSE_CACHE) > 32:
+            for stale in sorted(_RESPONSE_CACHE, key=lambda item: _RESPONSE_CACHE[item][0])[:8]:
+                _RESPONSE_CACHE.pop(stale, None)
+    return value
+
+
+def _idempotency_token(key: str) -> str:
+    return "v25:" + hashlib.sha256(
+        (str(os.environ.get("GRANT_SIGNING_SECRET", "")) + "|" + key).encode("utf-8")
+    ).hexdigest()[:32]
+
+
+def _response_payload(result: Any, default_status: int = 201) -> tuple[Any, int]:
+    if isinstance(result, JSONResponse):
+        try:
+            payload = json.loads(result.body.decode("utf-8")) if result.body else {}
+        except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+            payload = {}
+        return payload, int(result.status_code or default_status)
+    return result, default_status
+
+
+def idempotent_json(key: str | None, producer: Any, default_status: int = 201) -> JSONResponse:
+    """Return the first stored result for a hashed Idempotency-Key."""
+    clean_key = str(key or "").strip()[:200]
+    if not clean_key:
+        payload, status = _response_payload(producer(), default_status)
+        return JSONResponse(payload, status_code=status, headers={"Cache-Control": "no-store"})
+    token = _idempotency_token(clean_key)
+    event: threading.Event | None = None
+    owner = False
+    with _IDEMPOTENCY_LOCK:
+        cached = _IDEMPOTENCY.get(token)
+        if cached and cached[1] is not None:
+            payload = json.loads(cached[1]) if isinstance(cached[1], str) else cached[1]
+            return JSONResponse(payload, status_code=int(cached[2]), headers={"Cache-Control": "no-store"})
+        if cached and cached[0] is not None:
+            event = cached[0]
+        else:
+            event = threading.Event()
+            owner = True
+            _IDEMPOTENCY[token] = (event, None, default_status)
+    if not owner and event is not None and not event.is_set():
+        event.wait(timeout=10.0)
+        with _IDEMPOTENCY_LOCK:
+            cached = _IDEMPOTENCY.get(token)
+            if cached and cached[1] is not None:
+                payload = json.loads(cached[1]) if isinstance(cached[1], str) else cached[1]
+                return JSONResponse(payload, status_code=int(cached[2]), headers={"Cache-Control": "no-store"})
+        return error_response(409, "A duplicate request is still in progress.")
+    try:
+        payload, status = _response_payload(producer(), default_status)
+        with _IDEMPOTENCY_LOCK:
+            _IDEMPOTENCY[token] = (event, canonical_json(payload), status)
+        if event is not None:
+            event.set()
+        return JSONResponse(payload, status_code=status, headers={"Cache-Control": "no-store"})
+    except Exception:
+        with _IDEMPOTENCY_LOCK:
+            _IDEMPOTENCY.pop(token, None)
+        if event is not None:
+            event.set()
+        raise
+
+
+async def idempotent_json_async(
+    key: str | None, producer: Any, default_status: int = 201
+) -> JSONResponse:
+    """Async twin of idempotent_json for route handlers that await producers."""
+    clean_key = str(key or "").strip()[:200]
+    if not clean_key:
+        payload, status = _response_payload(await producer(), default_status)
+        return JSONResponse(payload, status_code=status, headers={"Cache-Control": "no-store"})
+    token = _idempotency_token(clean_key)
+    event: asyncio.Event | None = None
+    owner = False
+    with _IDEMPOTENCY_LOCK:
+        cached = _IDEMPOTENCY.get(token)
+        if cached and cached[1] is not None:
+            payload = json.loads(cached[1]) if isinstance(cached[1], str) else cached[1]
+            return JSONResponse(payload, status_code=int(cached[2]), headers={"Cache-Control": "no-store"})
+        if cached and cached[0] is not None:
+            event = cached[0]
+        else:
+            event = asyncio.Event()
+            owner = True
+            _IDEMPOTENCY[token] = (event, None, default_status)
+    if not owner and event is not None and not event.is_set():
+        try:
+            await asyncio.wait_for(event.wait(), timeout=10.0)
+        except asyncio.TimeoutError:
+            return error_response(409, "A duplicate request is still in progress.")
+        with _IDEMPOTENCY_LOCK:
+            cached = _IDEMPOTENCY.get(token)
+            if cached and cached[1] is not None:
+                payload = json.loads(cached[1]) if isinstance(cached[1], str) else cached[1]
+                return JSONResponse(payload, status_code=int(cached[2]), headers={"Cache-Control": "no-store"})
+    try:
+        payload, status = _response_payload(await producer(), default_status)
+        with _IDEMPOTENCY_LOCK:
+            _IDEMPOTENCY[token] = (event, canonical_json(payload), status)
+        if event is not None:
+            event.set()
+        return JSONResponse(payload, status_code=status, headers={"Cache-Control": "no-store"})
+    except Exception:
+        with _IDEMPOTENCY_LOCK:
+            _IDEMPOTENCY.pop(token, None)
+        if event is not None:
+            event.set()
+        raise
 
 
 def scope_amount(scope: dict[str, Any]) -> float | None:
@@ -3454,6 +4029,40 @@ html[data-grant-compact="true"] .btn{width:100%}
 .kill-row:last-child{border-bottom:0}
 .key-once{padding:14px;border:1px solid var(--line);border-radius:14px;background:#fff;word-break:break-all}
 @media(max-width:700px){.plan-mini{grid-template-columns:repeat(2,minmax(0,1fr))}.account-grid{grid-template-columns:1fr}.checkpoint,.intro,.receipt-cert,.account-app{padding:22px 18px}}
+.service-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-top:22px}
+.service-card{padding:22px;border:1px solid var(--line);border-radius:20px;background:rgba(255,255,255,.62);display:flex;flex-direction:column;gap:10px;transition:transform .18s ease,box-shadow .18s ease}
+.service-card:hover{transform:translateY(-3px);box-shadow:var(--shadow)}
+.service-card .num{font-family:ui-serif,Georgia,serif;color:var(--burgundy);font-size:1.1rem;letter-spacing:.08em}
+.service-card h3{font-family:ui-serif,Georgia,serif;font-size:1.35rem;margin:0}
+.service-card p{margin:0;color:var(--muted);font-size:.94rem}
+.service-card .endpoint{font-size:.76rem;color:var(--burgundy);font-weight:800;word-break:break-all}
+.service-card .card-foot{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:auto;padding-top:10px}
+.connect-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;margin:18px 0}
+.connect-card{padding:18px;border:1px solid var(--line);border-radius:16px;background:rgba(255,255,255,.55)}
+.connect-card h3{margin:0 0 6px;font-family:ui-serif,Georgia,serif}
+.try-shell{max-width:980px;margin:0 auto;padding:32px 36px}
+.try-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:20px 0 24px}
+.try-tab{border:1px solid var(--line);background:rgba(255,255,255,.5);color:var(--muted);padding:10px 14px;border-radius:99px;font-size:.82rem;font-weight:800;cursor:pointer}
+.try-tab[aria-selected="true"]{background:var(--burgundy);color:#fff8f2;border-color:var(--burgundy)}
+.try-panel{display:none;padding:24px;border:1px solid var(--line);border-radius:20px;background:rgba(255,255,255,.58)}
+.try-panel.active{display:block}
+.try-panel h2{font-family:ui-serif,Georgia,serif;margin-top:0}
+.pipeline{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:18px 0}
+.pipeline .step{padding:12px 14px;border-radius:14px;border:1px solid var(--line);background:#fff;font-size:.82rem;font-weight:700}
+.pipeline .arrow{color:var(--burgundy);font-weight:900}
+.meter-wrap{margin:20px 0}
+.meter-head{display:flex;justify-content:space-between;gap:12px;font-size:.86rem;color:var(--muted)}
+.meter-track{height:12px;border-radius:99px;background:var(--paper-deep);border:1px solid var(--line);overflow:hidden;margin:8px 0}
+.meter-fill{height:100%;background:linear-gradient(90deg,var(--burgundy-2),var(--burgundy))}
+.threshold-badge{display:inline-block;padding:5px 10px;border-radius:99px;background:rgba(109,32,56,.08);color:var(--burgundy);font-size:.74rem;font-weight:800}
+.telemetry-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:18px 0}
+.telemetry-cell{padding:14px;border:1px solid var(--line);border-radius:14px;background:#fff}
+.telemetry-cell span{display:block;font-size:.72rem;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.telemetry-cell strong{display:block;font-family:ui-serif,Georgia,serif;font-size:1.3rem;margin-top:4px;color:var(--ink);word-break:break-all}
+.diff-card{display:grid;grid-template-columns:1fr auto 1fr;gap:12px;align-items:center;padding:18px;border:1px solid var(--line);border-radius:16px;background:#fff;margin:18px 0}
+.diff-card .hash{font-size:.82rem;word-break:break-all;color:var(--muted)}
+.diff-card .arrow{font-size:1.4rem;color:var(--burgundy)}
+.timer{font-variant-numeric:tabular-nums;color:var(--burgundy);font-weight:800}
 """
 
 CIRCUIT = """
@@ -3612,10 +4221,21 @@ def header() -> str:
 def home_page() -> str:
     body = header() + """
 <section class="hero glass">
-  <span class="eyebrow"><span class="dot"></span> Simple approvals for AI agents</span>
+  <span class="eyebrow"><span class="dot"></span> Five core services. One consent layer.</span>
   <h1>Permission for everything<br><em>your agents do.</em></h1>
   <p class="lede">When an agent acts on someone’s behalf, Grant appears with one calm question: allow this, or not? No signup to approve. No secrets to install. No friction to trust.</p>
-  <div class="cta"><a class="btn" href="/docs">Read the 30-second guide</a><form method="post" action="/v1/demo"><button class="btn ghost" type="submit">Try an approval</button></form></div>
+  <div class="cta"><a class="btn" href="/try">Test all five pop-ups</a><a class="btn ghost" href="/docs">Read the 30-second guide</a></div>
+</section>
+<section class="section glass" id="services">
+  <h2>Five core infrastructure services.</h2>
+  <p class="sub">Each service has its own pop-up, its own scope layout, and its own signed receipt. Open any live demo without an account.</p>
+  <div class="service-grid">
+    <article class="service-card"><div class="num">01 / HUMAN IN THE LOOP</div><h3>Human-in-the-Loop Approvals</h3><p>Zero-custody 2FA checkpoints for emails, payments, and database mutations.</p><div class="endpoint mono">/v1/approvals</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=approval">Test This Pop-Up</a></div></article>
+    <article class="service-card"><div class="num">02 / ATOMIC ESCROW</div><h3>Atomic Multi-Agent Escrow</h3><p>All-or-nothing multi-agent transaction commits: BEGIN → APPROVE → COMMIT / ROLLBACK.</p><div class="endpoint mono">/v1/escrow/bundles</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=escrow">Test This Pop-Up</a></div></article>
+    <article class="service-card"><div class="num">03 / AFFECT GUARDRAILS</div><h3>Affect &amp; Anti-Manipulation Guardrails</h3><p>Dynamic behavioral steering plus automatic escalation for high-pressure urgency or coercion.</p><div class="endpoint mono">/v1/affect/state</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=affect">Test This Pop-Up</a></div></article>
+    <article class="service-card"><div class="num">04 / PHYSICAL OS</div><h3>Robotics Physical-OS Safety Bus</h3><p>Offline-verifiable kinematic and geofence capability tokens with mobile safe-hold overrides.</p><div class="endpoint mono">/v1/robotics/envelope</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=robotics">Test This Pop-Up</a></div></article>
+    <article class="service-card"><div class="num">05 / CTRL+Z</div><h3>Grant Rewind &amp; Autonomous Self-Correction</h3><p>Blast-radius preview, one-tap compensating undo receipts, and machine-readable repair plans.</p><div class="endpoint mono">/v1/rewind/*</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=rewind">Test This Pop-Up</a></div></article>
+  </div>
 </section>
 <section class="message glass">
   <span class="from">What your agent says</span>
@@ -3634,6 +4254,20 @@ Approve once · Always allow · Reject. No account needed.</p>
     <div class="mock-side"><span class="eyebrow">What Grant gives you</span><h3 style="margin-top:14px">A decision, not a dashboard.</h3><p>Approve once, set a standing policy, or refuse. The agent receives a signed permission and your audit stays intact.</p></div>
   </div>
 </section>
+<section class="section glass" id="connect">
+  <h2>Connect in seconds. Zero install.</h2>
+  <p class="sub">Grant is a remote MCP server and a plain OpenAPI 3.1 service. There is no package to install, no SDK to keep in sync, and no credential in your agent’s prompt.</p>
+  <div class="connect-grid">
+    <div class="connect-card"><span class="eyebrow">ZERO-INSTALL REMOTE MCP</span><h3>POST /api/mcp</h3><p>Call <span class="mono">tools/list</span> from any MCP client, then invoke approval, escrow, affect, robotics, and rewind tools directly.</p></div>
+    <div class="connect-card"><span class="eyebrow">OPENAPI 3.1</span><h3>GET /openapi.json</h3><p>A hand-written public contract with only consent surfaces, structured errors, and idempotent operations.</p></div>
+  </div>
+  <pre><code>curl -s __GRANT_BASE__/api/mcp \\
+  -H 'content-type: application/json' \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+
+curl -s __GRANT_BASE__/openapi.json</code></pre>
+  <div class="zero-note">No package install. No local daemon. No raw arguments, credentials, or PII leave your gateway — only salted digests, counts, and signed permissions.</div>
+</section>
 <section class="section glass">
   <h2>A confirmation people already understand.</h2>
   <p class="sub">People do not install trust. They encounter it exactly when it matters.</p>
@@ -3643,28 +4277,87 @@ Approve once · Always allow · Reject. No account needed.</p>
     <div class="tile"><div class="num">03</div><h3>The agent continues</h3><p>Grant returns a signed permission. Every decision is recorded for audit and revocation.</p></div>
   </div>
 </section>
-<section class="section glass">
-  <h2>Install it where your agent already runs.</h2>
-  <p class="sub">Python package, tiny CLI, plain HTTP. The approval link is the interface.</p>
-  <pre><code>pip install grant-consent
-
-from grant import Grant
-
-grant = Grant("__GRANT_BASE__")
-ask = grant.request(
-    agent="support-agent",
-    action="refund_order",
-    summary="Refund order ord_42 for $48.00",
-    scope={"order_id": "ord_42", "amount": 48},
-)
-
-print(ask.message)  # the agent sends this at the moment of action
-permission = grant.wait(ask.id, timeout=300)</code></pre>
-</section>
 """
     base = PUBLIC_BASE_URL or "https://grant.yourdomain.com"
     body = body.replace("__GRANT_BASE__", base)
-    return page("Grant — consent infrastructure for AI agents", body, "Grant gives every AI agent action one clear approval link and a signed permission.")
+    return page(
+        "Grant — consent infrastructure for AI agents",
+        body,
+        "Five consent services: approvals, atomic escrow, affect guardrails, robotics safety, and Ctrl+Z rewind.",
+    )
+
+
+def try_page() -> str:
+    """Five no-account demos, one click each, including rewind and auto-repair."""
+    body = header() + """
+<section class="try-shell glass">
+  <span class="eyebrow"><span class="dot"></span> Live pop-up studio</span>
+  <h1>Try all five consent surfaces.</h1>
+  <p class="lede left">No account, no API key, no install. Pick a service and open its real pop-up. Every demo is rate-limited, redacted, and expires automatically.</p>
+  <div class="try-tabs" role="tablist" aria-label="Grant services">
+    <button class="try-tab" type="button" role="tab" data-try-tab="approval" aria-selected="true">01 Approvals</button>
+    <button class="try-tab" type="button" role="tab" data-try-tab="escrow" aria-selected="false">02 Atomic Escrow</button>
+    <button class="try-tab" type="button" role="tab" data-try-tab="affect" aria-selected="false">03 Affect Guardrails</button>
+    <button class="try-tab" type="button" role="tab" data-try-tab="robotics" aria-selected="false">04 Robotics Bus</button>
+    <button class="try-tab" type="button" role="tab" data-try-tab="rewind" aria-selected="false">05 Rewind + Repair</button>
+  </div>
+  <div class="try-panel active" id="try-approval" data-try-panel="approval" role="tabpanel">
+    <span class="eyebrow">/v1/approvals</span><h2>Human-in-the-Loop Approval</h2>
+    <p class="sub">A quiet action summary, redacted scope hash, and expiry countdown. Decide once, always, or reject.</p>
+    <form method="post" action="/v1/try/approval"><button class="btn" type="submit">Trigger approval pop-up</button></form>
+  </div>
+  <div class="try-panel" id="try-escrow" data-try-panel="escrow" role="tabpanel">
+    <span class="eyebrow">/v1/escrow/bundles</span><h2>Atomic Multi-Agent Escrow</h2>
+    <p class="sub">Three agents, one all-or-nothing commit. Roll the entire bundle back with one tap.</p>
+    <div class="pipeline"><span class="step">Step 1 · planner</span><span class="arrow">→</span><span class="step">Step 2 · executor</span><span class="arrow">→</span><span class="step">Step 3 · verifier</span></div>
+    <form method="post" action="/v1/try/escrow"><button class="btn" type="submit">Trigger escrow pop-up</button></form>
+  </div>
+  <div class="try-panel" id="try-affect" data-try-panel="affect" role="tabpanel">
+    <span class="eyebrow">/v1/affect/state</span><h2>Affect &amp; Anti-Manipulation</h2>
+    <p class="sub">Tone and intensity are visible. A high-pressure threshold badge triggers human escalation.</p>
+    <div class="meter-wrap"><div class="meter-head"><span>Intensity 0.82</span><span class="threshold-badge">Threshold 0.65 · escalation</span></div><div class="meter-track"><div class="meter-fill" style="width:82%"></div></div></div>
+    <form method="post" action="/v1/try/affect"><button class="btn" type="submit">Trigger affect pop-up</button></form>
+  </div>
+  <div class="try-panel" id="try-robotics" data-try-panel="robotics" role="tabpanel">
+    <span class="eyebrow">/v1/robotics/envelope</span><h2>Robotics Physical-OS Safety Bus</h2>
+    <p class="sub">Telemetry-first safety card with kinematic limits, geofence, actuator list, and safe-hold.</p>
+    <div class="telemetry-grid"><div class="telemetry-cell"><span>Max velocity</span><strong>0.8 m/s</strong></div><div class="telemetry-cell"><span>Max force</span><strong>40 N</strong></div><div class="telemetry-cell"><span>Geofence</span><strong>cell-7</strong></div></div>
+    <form method="post" action="/v1/try/robotics"><button class="btn" type="submit">Trigger robotics pop-up</button></form>
+  </div>
+  <div class="try-panel" id="try-rewind" data-try-panel="rewind" role="tabpanel">
+    <span class="eyebrow">/v1/rewind/*</span><h2>Rewind (Ctrl+Z) + Auto-Repair</h2>
+    <p class="sub">Preview the blast radius, rewind with one tap, and emit a machine-readable repair blueprint.</p>
+    <div class="diff-card"><span class="hash">before · SHA-256 digest</span><span class="arrow">→</span><span class="hash">after · SHA-256 digest</span></div>
+    <form method="post" action="/v1/try/rewind"><button class="btn" type="submit">Trigger rewind pop-up</button></form>
+  </div>
+  <script>
+  (function(){
+    function selectGrantTryTab(name){
+      document.querySelectorAll('[data-try-tab]').forEach(function(tab){
+        tab.setAttribute('aria-selected', tab.getAttribute('data-try-tab') === name ? 'true' : 'false');
+      });
+      document.querySelectorAll('[data-try-panel]').forEach(function(panel){
+        panel.classList.toggle('active', panel.getAttribute('data-try-panel') === name);
+      });
+      var url = new URL(location.href);
+      url.searchParams.set('service', name);
+      history.replaceState(null, '', url.toString());
+    }
+    document.querySelectorAll('[data-try-tab]').forEach(function(tab){
+      tab.addEventListener('click', function(){selectGrantTryTab(tab.getAttribute('data-try-tab'));});
+    });
+    var initial = new URLSearchParams(location.search).get('service') || 'approval';
+    if(!['approval','escrow','affect','robotics','rewind'].includes(initial)){initial='approval';}
+    selectGrantTryTab(initial);
+  })();
+  </script>
+</section>
+"""
+    return page(
+        "Grant · Try all five pop-ups",
+        body,
+        "Trigger approval, escrow, affect, robotics, and rewind pop-ups without an account.",
+    )
 
 
 def guardrail_drawer(kind: str, org_id: str) -> str:
@@ -4837,7 +5530,7 @@ SIGNUP_SCRIPT = """
 
 
 def checkpoint_page(row: Any) -> str:
-    """Pop-Up 1: the quiet Continue / Always allow / Cancel checkpoint."""
+    """Pop-Up 1: the zero-custody 2FA checkpoint."""
     request_id = clean(str(row["id"] or ""), 120)
     agent = clean(row["agent"], 120)
     tool = clean(row["action"], 120)
@@ -4845,21 +5538,19 @@ def checkpoint_page(row: Any) -> str:
     expires = friendly_expiry(row["expires_at"])
     body = header() + f"""
 <section class="checkpoint glass">
-  <span class="eyebrow"><span class="dot"></span> Grant checkpoint</span>
+  <span class="eyebrow"><span class="dot"></span> Grant 2FA checkpoint</span>
   <h1>Let {tool} continue?</h1>
   <p class="lede left">{agent} is asking for one scoped action. Grant records the decision; it never sees credentials or payment details.</p>
   <dl class="kv">
     <dt>Agent</dt><dd>{agent}</dd>
     <dt>Action</dt><dd>{tool}</dd>
-    <dt>Scope fingerprint</dt><dd class="scope-fingerprint">{scope_hash}</dd>
-    <dt>Window</dt><dd>{expires}</dd>
+    <dt>Scope fingerprint</dt><dd class="scope-fingerprint">Redacted · {scope_hash}</dd>
+    <dt>Expiry countdown</dt><dd class="countdown">{expires}</dd>
   </dl>
   <form method="post" action="/approve/{request_id}/decide" class="checkpoint-actions">
-    <button class="btn" name="decision" value="approve" type="submit">Continue</button>
+    <button class="btn" name="decision" value="approve" type="submit">Approve once · Continue</button>
     <button class="btn ghost" name="decision" value="always" type="submit">Always allow</button>
-  </form>
-  <form method="post" action="/approve/{request_id}/decide">
-    <button class="cancel-link" name="decision" value="reject" type="submit">Cancel</button>
+    <button class="btn ghost" name="decision" value="reject" type="submit">Reject · Cancel</button>
   </form>
   <p class="zero-note">Grant never sees your credentials or payment details. It only records what you allowed.</p>
   <p class="watermark">● Protected by Grant · Zero-custody consent infrastructure</p>
@@ -4932,6 +5623,17 @@ def escrow_steps_html(bundle: dict[str, Any]) -> str:
     return f'<ol class="chain-list">{"".join(rows)}</ol>'
 
 
+def escrow_pipeline_html(bundle: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for index, step in enumerate(list(bundle.get("steps", []))[:32], start=1):
+        if index > 1:
+            parts.append('<span class="arrow">→</span>')
+        parts.append(
+            f'<span class="step">Step {index} · {clean(step.get("agent", ""), 60)}</span>'
+        )
+    return f'<div class="pipeline">{"".join(parts)}</div>' if parts else ""
+
+
 def escrow_checkpoint_page(bundle: dict[str, Any]) -> str:
     status = str(bundle.get("status", "staged"))
     if status == "committed":
@@ -4979,12 +5681,39 @@ def escrow_checkpoint_page(bundle: dict[str, Any]) -> str:
                 ("Bundle", bundle.get("bundle_id", "")),
                 ("Workspace", bundle.get("workspace", "")),
                 ("Steps", bundle.get("step_count", 0)),
+                ("Total commitment scope", bundle.get("scope_hash", "")),
                 ("Expires", friendly_expiry(bundle.get("expires_at", ""))),
             ]
         )
+        + escrow_pipeline_html(bundle)
         + escrow_steps_html(bundle),
-        v2_actions(str(bundle.get("bundle_id", "")), "Continue", "Cancel"),
+        v2_actions(
+            str(bundle.get("bundle_id", "")),
+            "Commit All Atomically",
+            "Roll Back Bundle",
+        ),
         note='<p class="alert">Grant never sees your credentials or payment details. It only records what you allowed.</p>',
+    )
+
+
+def affect_meter_html(state: dict[str, Any]) -> str:
+    try:
+        intensity = max(0.0, min(1.0, float(state.get("intensity", 0) or 0)))
+    except (TypeError, ValueError):
+        intensity = 0.0
+    percent = round(intensity * 100)
+    escalation = intensity > 0.65
+    badge = (
+        '<span class="threshold-badge">Threshold 0.65 · escalation</span>'
+        if escalation
+        else '<span class="threshold-badge">Threshold 0.65 · within policy</span>'
+    )
+    return (
+        '<div class="meter-wrap"><div class="meter-head">'
+        f'<span>Tone · {clean(state.get("tone", ""), 40)}</span><span>Intensity {intensity:.2f} / 1.0</span>'
+        "</div>"
+        f'<div class="meter-track"><div class="meter-fill" style="width:{percent}%"></div></div>'
+        f"{badge}</div>"
     )
 
 
@@ -5026,12 +5755,33 @@ def affect_checkpoint_page(state: dict[str, Any]) -> str:
         )
     return v2_shell(
         "Affect checkpoint — Grant",
-        "Affect engine",
+        "Affect & anti-manipulation",
         "Allow this high-pressure state?",
         "This request combines urgent or assertive tone with high intensity. Grant requires a human decision before signing any affect token.",
-        details,
-        v2_actions(str(state.get("state_id", "")), "Approve once", "Hold"),
-        note='<p class="alert">Grant never sees your credentials or payment details. It only records what you allowed.</p>',
+        details + affect_meter_html(state),
+        v2_actions(
+            str(state.get("state_id", "")),
+            "Authorize Tone",
+            "Cap Intensity",
+        ),
+        note=(
+            '<p class="alert">Approve once here authorizes the requested tone. '
+            "Cap Intensity holds the high-pressure state. Grant never sees your "
+            "credentials or payment details; it only records what you allowed.</p>"
+        ),
+    )
+
+
+def robotics_telemetry_html(record: dict[str, Any]) -> str:
+    actuators = record.get("allowed_actuators", [])
+    actuator_text = ", ".join(str(item) for item in actuators[:32]) if isinstance(actuators, list) else ""
+    return (
+        '<div class="telemetry-grid">'
+        f'<div class="telemetry-cell"><span>Max velocity</span><strong>{clean(record.get("max_velocity_mps", ""), 40)} m/s</strong></div>'
+        f'<div class="telemetry-cell"><span>Max force</span><strong>{clean(record.get("max_force_newtons", ""), 40)} N</strong></div>'
+        f'<div class="telemetry-cell"><span>Geofence id</span><strong>{clean(record.get("geofence_id", ""), 60)}</strong></div>'
+        f'<div class="telemetry-cell"><span>Actuators</span><strong>{clean(actuator_text, 200)}</strong></div>'
+        "</div>"
     )
 
 
@@ -5069,12 +5819,74 @@ def robotics_checkpoint_page(record: dict[str, Any]) -> str:
         )
     return v2_shell(
         "Robotics safe-hold — Grant",
-        "Physical-OS bus",
+        "Robotics physical-OS safety bus",
         "Actuator paused in safe-hold.",
         "The robot met a boundary outside its signed capability envelope. Grant paused the actuator and asks for one scoped operator decision.",
-        details,
-        v2_actions(str(record.get("override_id", "")), "Approve once", "Hold"),
+        details + robotics_telemetry_html(record),
+        v2_actions(
+            str(record.get("override_id", "")),
+            "Grant Scoped Override",
+            "Hold Actuator",
+        ),
         note='<div class="safe-hold">Safe-hold is active · no physical action is allowed until you decide</div>',
+    )
+
+
+def rewind_checkpoint_page(record: dict[str, Any]) -> str:
+    diff = record.get("diff", {}) if isinstance(record.get("diff"), dict) else {}
+    compiled = record.get("repair_plan", {}) if isinstance(record.get("repair_plan"), dict) else {}
+    try:
+        preview = json.dumps(compiled.get("repair_plan", []), sort_keys=True)[:900]
+    except (TypeError, ValueError):
+        preview = "[]"
+    status = str(record.get("status", "previewed"))
+    if status == "rewound":
+        return v2_shell(
+            "Rewind complete — Grant",
+            "Grant rewind · Ctrl+Z",
+            "Compensating undo recorded.",
+            "The blast radius was reversed and a signed undo receipt now closes the loop.",
+            v2_details(
+                [
+                    ("Receipt", record.get("receipt_id", "")),
+                    ("Blast radius", record.get("blast_radius", 0)),
+                    ("Rewound at", record.get("rewound_at", "")),
+                    ("Undo receipt", str(record.get("undo_receipt", ""))[:96] + "…"),
+                ]
+            ),
+            '<div class="safe-hold">✓ Rewind complete · no raw state retained</div>',
+        )
+    timer = f'<span class="timer" data-grant-rewind-seconds="{int(record.get("seconds_remaining", 0) or 0)}">{int(record.get("seconds_remaining", 0) or 0)}s reversible</span>'
+    actions = f"""
+  <form method="post" action="/approve/{clean(str(record.get("receipt_id", "")), 120)}/decide" class="checkpoint-actions">
+    <button class="btn" name="decision" value="rewind" type="submit">1-Tap Ctrl+Z Rewind</button>
+    <button class="btn ghost" name="decision" value="repair" type="submit">Emit Auto-Repair Blueprint</button>
+  </form>
+"""
+    return v2_shell(
+        "Rewind checkpoint — Grant",
+        "Grant rewind · Ctrl+Z",
+        "Rewind this action?",
+        "Review the redacted before → after blast-radius diff. One tap emits a compensating undo; the repair blueprint gives the agent machine-readable next steps.",
+        v2_details(
+            [
+                ("Receipt", record.get("receipt_id", "")),
+                ("Service", record.get("service_type", "")),
+                ("Action", record.get("action", "")),
+                ("Blast radius", record.get("blast_radius", 0)),
+                ("Window", timer),
+            ]
+        )
+        + '<div class="diff-card">'
+        + f'<span class="hash">before · {clean(diff.get("before", ""), 64)}</span>'
+        + '<span class="arrow">→</span>'
+        + f'<span class="hash">after · {clean(diff.get("after", ""), 64)}</span>'
+        + "</div>"
+        + '<div class="zero-note"><strong>Auto-repair preview</strong><pre><code>'
+        + clean(preview, 1200)
+        + "</code></pre></div>",
+        actions,
+        note='<p class="alert">Grant stores hashes, counts, and directives only — never raw state or arguments.</p>',
     )
 
 
@@ -5183,7 +5995,7 @@ def mcp_setup_page() -> str:
   <h1>One endpoint. No wrapper.</h1>
   <p class="sub">Point any MCP client at <code>{html.escape(base, quote=True)}/api/mcp</code>. Send JSON-RPC over POST with a <code>gr_live_</code> Bearer key, or use the 20-per-hour demo mode without a key.</p>
   <pre><code>{html.escape(snippet, quote=True)}</code></pre>
-  <p class="sub">Methods: <code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>. The machine-readable contract lives at <a href="/openapi.json">/openapi.json</a>.</p>
+  <p class="sub">Methods: <code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>. Tools cover approvals, escrow, affect, robotics, deterministic <code>compile_policy</code>, and <code>preview_rewind</code> → <code>undo_rewind</code> / <code>emit_auto_repair</code>. The machine-readable contract lives at <a href="/openapi.json">/openapi.json</a>.</p>
 </section>
 <section class="section glass">
   <span class="eyebrow"><span class="dot"></span> Browser connector</span>
@@ -5375,6 +6187,11 @@ def account_page(
 @app.get("/", response_class=HTMLResponse)
 async def home() -> HTMLResponse:
     return HTMLResponse(home_page())
+
+
+@app.get("/try", response_class=HTMLResponse)
+async def try_page_route() -> HTMLResponse:
+    return HTMLResponse(try_page(), headers={"Cache-Control": "public, s-maxage=60"})
 
 
 @app.get("/start", response_class=HTMLResponse)
@@ -6333,15 +7150,22 @@ async def health_live() -> dict[str, str]:
 
 
 @app.get("/health/ready")
-async def health_ready() -> dict[str, str]:
-    init_db()
-    return {
-        "status": "ready",
-        "database": "connected",
-        "environment": APP_ENV,
-        "signing": signing_mode(),
-        "api_version": "0.1.0",
-    }
+async def health_ready() -> JSONResponse:
+    def snapshot() -> dict[str, Any]:
+        init_db()
+        return {
+            "status": "ready",
+            "database": "connected",
+            "environment": APP_ENV,
+            "signing": signing_mode(),
+            "api_version": "2.5.0",
+            "pool": dbmod.pool_stats(),
+        }
+
+    return JSONResponse(
+        cached_json("health-ready", snapshot),
+        headers={"Cache-Control": "public, s-maxage=30"},
+    )
 
 
 def stats_snapshot() -> dict[str, Any]:
@@ -6957,6 +7781,113 @@ async def demo_request(http_request: Request) -> RedirectResponse:
     if created_row:
         await blob_put_request(created_row)
     return RedirectResponse(result["url"], status_code=303)
+
+
+@app.post("/v1/try/{service}")
+async def try_service_popup(service: str, http_request: Request) -> RedirectResponse:
+    """Create a real, isolated demo checkpoint with no account or API key."""
+    name = str(service or "").strip().lower()
+    if name not in {"approval", "escrow", "affect", "robotics", "rewind"}:
+        raise HTTPException(status_code=404, detail="Unknown demo service.")
+    principal = validate_bearer_if_present(http_request)
+    if not public_call_allowed(
+        http_request, bucket=f"try-{name}", authorized=bool(principal)
+    ):
+        raise HTTPException(status_code=429, detail="Too many demos. Slow down.")
+    if name == "approval":
+        result = create_request(
+            RequestIn(
+                agent="demo-agent",
+                action="refund_order",
+                summary="Refund order ord_42 for $48.00",
+                scope={"order_id": "ord_42", "amount": 48, "expires_in": "30m"},
+                requester="Grant demo",
+                workspace="try",
+                ttl_minutes=30,
+            )
+        )
+        created_row = get_request_by_id(result["id"])
+        if created_row:
+            await blob_put_request(created_row)
+        return RedirectResponse(f"/approve/{result['id']}", status_code=303)
+    if name == "escrow":
+        bundle = stage_escrow_bundle(
+            EscrowBundleIn(
+                title="Ship release 2.5 atomically",
+                workspace="try",
+                steps=[
+                    EscrowStepIn(agent="planner", action="freeze_plan", summary="Freeze the release plan", scope_hash="plan-hash"),
+                    EscrowStepIn(agent="executor", action="deploy_release", summary="Deploy all signed artifacts", scope_hash="deploy-hash"),
+                    EscrowStepIn(agent="verifier", action="verify_release", summary="Verify checksums and health", scope_hash="verify-hash"),
+                ],
+            ),
+            "try",
+            skip_gate=True,
+        )
+        return RedirectResponse(f"/approve/{bundle['id']}", status_code=303)
+    if name == "affect":
+        _, state = grant_affect_state(
+            AffectStateIn(
+                agent="support-agent",
+                tone="urgent",
+                intensity=0.82,
+                context_summary="Customer is waiting for an urgent refund decision",
+                workspace="try",
+            ),
+            "try",
+            skip_gate=True,
+        )
+        return RedirectResponse(f"/approve/{state['id']}", status_code=303)
+    if name == "robotics":
+        envelope = mint_robotics_capability(
+            RoboticsEnvelopeIn(
+                robot_id="arm-7",
+                operator_workspace="try",
+                max_velocity_mps=0.8,
+                max_force_newtons=40,
+                geofence_id="cell-7",
+                allowed_actuators=["gripper", "wrist"],
+                ttl_minutes=30,
+            ),
+            "try",
+            skip_gate=True,
+        )
+        _, override = request_robotics_safe_hold(
+            RoboticsOverrideIn(
+                envelope_id=str(envelope["id"]),
+                reason="command_exceeds_envelope",
+                requested_velocity_mps=1.2,
+                requested_force_newtons=55,
+                requested_actuator="gripper",
+                operator_workspace="try",
+            ),
+            "try",
+            skip_gate=True,
+        )
+        return RedirectResponse(f"/approve/{override['id']}", status_code=303)
+    record = create_rewind_preview(
+        RewindPreviewIn(
+            service_type="approval",
+            source_id="req_demo",
+            action="refund_order",
+            summary="Rewind a demo refund and emit a repair blueprint",
+            workspace="try",
+            scope={"order_id": "ord_42", "amount": 48},
+            before={"status": "pending", "amount": 48},
+            after={"status": "refunded", "amount": 48},
+            tool_schema={
+                "type": "object",
+                "properties": {
+                    "amount": {"type": "number", "minimum": 0, "maximum": 60},
+                    "actions_per_hour": {"type": "integer", "minimum": 0, "maximum": 12},
+                },
+            },
+            reversibility_minutes=10,
+            ttl_minutes=30,
+            reason="demo_rewind",
+        )
+    )
+    return RedirectResponse(f"/approve/{record['id']}", status_code=303)
 
 
 @app.post("/v1/workspaces")
@@ -7603,6 +8534,179 @@ MCP_ROBOTICS_OVERRIDE_TOOL = {
     },
 }
 
+MCP_COMPILE_POLICY_TOOL = {
+    "name": "compile_policy",
+    "description": (
+        "Deterministically study a tool schema and aggregate decision counts, returning "
+        "conservative caps and a machine-readable auto-repair plan. Zero network calls "
+        "and no raw arguments."
+    ),
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "tool_schema": {
+                "type": "object",
+                "description": "JSON Schema for the tool; only numeric bounds and field names are read.",
+            },
+            "workspace": {
+                "type": "string",
+                "maxLength": 60,
+                "description": "Workspace identifier used for aggregate policy history. Max 60 characters.",
+            },
+            "reason": {
+                "type": "string",
+                "maxLength": 60,
+                "description": "Short machine-readable reason tag stored in repair directives.",
+            },
+        },
+        "required": ["tool_schema"],
+    },
+}
+
+MCP_PREVIEW_REWIND_TOOL = {
+    "name": "preview_rewind",
+    "description": (
+        "Preview one compensating Ctrl+Z undo: redacted before/after digest, blast-radius "
+        "count, reversibility timer, and deterministic repair plan. Stores hashes only."
+    ),
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "service_type": {
+                "type": "string",
+                "enum": ["approval", "escrow", "affect", "robotics"],
+                "description": "Grant service whose action is being rewound.",
+            },
+            "source_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "description": "Identifier of the original request, bundle, state, or envelope.",
+            },
+            "action": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "description": "Machine-readable action name shown on the rewind checkpoint.",
+            },
+            "summary": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500,
+                "description": "Non-sensitive sentence explaining the compensating undo.",
+            },
+            "workspace": {
+                "type": "string",
+                "maxLength": 60,
+                "description": "Workspace identifier for the rewind receipt. Max 60 characters.",
+            },
+            "scope": {
+                "type": "object",
+                "description": "Scope material that is hashed and redacted before storage.",
+            },
+            "before": {
+                "type": "object",
+                "description": "Pre-action state that is reduced to a redacted digest.",
+            },
+            "after": {
+                "type": "object",
+                "description": "Post-action state that is reduced to a redacted digest.",
+            },
+            "tool_schema": {
+                "type": "object",
+                "description": "Tool schema consumed by the deterministic policy compiler.",
+            },
+            "reversibility_minutes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10080,
+                "description": "Length of the one-tap undo window in minutes. Defaults to 60.",
+            },
+            "ttl_minutes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10080,
+                "description": "Lifetime of the rewind preview in minutes. Defaults to 30.",
+            },
+        },
+        "required": ["service_type", "source_id", "action", "summary"],
+    },
+}
+
+MCP_UNDO_REWIND_TOOL = {
+    "name": "undo_rewind",
+    "description": (
+        "Emit a signed compensating undo receipt for a previewed rewind. Idempotent when "
+        "an Idempotency-Key is supplied."
+    ),
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "receipt_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "description": "Identifier returned by preview_rewind, beginning with rwd_.",
+            },
+            "idempotency_key": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Optional client key that makes repeated undo calls return one receipt.",
+            },
+        },
+        "required": ["receipt_id"],
+    },
+}
+
+MCP_AUTO_REPAIR_TOOL = {
+    "name": "emit_auto_repair",
+    "description": (
+        "Emit the machine-readable repair blueprint and signed receipt for a rejected or "
+        "rewound call. Never includes raw arguments or PII."
+    ),
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "receipt_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "description": "Rewind receipt identifier returned by preview_rewind.",
+            },
+            "idempotency_key": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Optional client key that makes repeated blueprint calls idempotent.",
+            },
+        },
+        "required": ["receipt_id"],
+    },
+}
+
 MCP_TOOLS = (
     MCP_REQUEST_TOOL,
     MCP_STATUS_TOOL,
@@ -7612,6 +8716,10 @@ MCP_TOOLS = (
     MCP_AFFECT_TOOL,
     MCP_ROBOTICS_ENVELOPE_TOOL,
     MCP_ROBOTICS_OVERRIDE_TOOL,
+    MCP_COMPILE_POLICY_TOOL,
+    MCP_PREVIEW_REWIND_TOOL,
+    MCP_UNDO_REWIND_TOOL,
+    MCP_AUTO_REPAIR_TOOL,
 )
 
 
@@ -7623,14 +8731,28 @@ def public_openapi_document() -> dict[str, Any]:
         "content": {"application/json": {"schema": {"type": "object"}}},
     }
     error_json = {
-        "description": "Hard gate, invalid request, or demo limit.",
+        "description": "Structured, traceback-free error with a stable machine code.",
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GrantError"}}},
+    }
+    idempotency_param = {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": False,
+        "description": "Client key replayed to receive the original response for a POST.",
+        "schema": {"type": "string", "maxLength": 200},
+    }
+    receipt_id_param = {
+        "name": "receipt_id",
+        "in": "path",
+        "required": True,
+        "description": "Rewind receipt identifier beginning with rwd_.",
+        "schema": {"type": "string", "maxLength": 120},
     }
     return {
         "openapi": "3.1.0",
         "info": {
             "title": "Grant Zero-Wrapper API",
-            "version": "0.1.0",
+            "version": "2.5.0",
             "description": (
                 "Consent infrastructure for AI agents. API keys are Bearer "
                 "gr_live_... strings. Credential-less calls are limited to "
@@ -7647,6 +8769,8 @@ def public_openapi_document() -> dict[str, Any]:
             {"name": "Escrow", "description": "Atomic multi-agent intent escrow."},
             {"name": "Affect", "description": "Behavioral state engine with anti-manipulation gates."},
             {"name": "Robotics", "description": "Physical capability envelopes and safe-hold overrides."},
+            {"name": "Rewind", "description": "Ctrl+Z compensating undo receipts and deterministic auto-repair blueprints."},
+            {"name": "Policy", "description": "Deterministic, zero-network schema and decision self-study."},
         ],
         "paths": {
             "/openapi.json": {
@@ -7720,8 +8844,12 @@ def public_openapi_document() -> dict[str, Any]:
                     "responses": {
                         "201": ok_json,
                         "202": ok_json,
+                        "400": error_json,
+                        "401": error_json,
                         "402": error_json,
                         "403": error_json,
+                        "413": error_json,
+                        "422": error_json,
                         "429": error_json,
                     },
                 }
@@ -7732,6 +8860,7 @@ def public_openapi_document() -> dict[str, Any]:
                     "summary": "Unified approval checkpoint for gateways and framework adapters",
                     "operationId": "createApproval",
                     "security": [{"GrantLiveKey": []}, {}],
+                    "parameters": [idempotency_param],
                     "requestBody": {
                         "required": True,
                         "content": {
@@ -7743,8 +8872,12 @@ def public_openapi_document() -> dict[str, Any]:
                     "responses": {
                         "201": ok_json,
                         "202": ok_json,
+                        "400": error_json,
+                        "401": error_json,
                         "402": error_json,
                         "403": error_json,
+                        "413": error_json,
+                        "422": error_json,
                         "429": error_json,
                     },
                 }
@@ -7814,6 +8947,7 @@ def public_openapi_document() -> dict[str, Any]:
                     "summary": "Stage an atomic multi-agent escrow bundle",
                     "operationId": "createEscrowBundle",
                     "security": [{"GrantLiveKey": []}, {}],
+                    "parameters": [idempotency_param],
                     "requestBody": {
                         "required": True,
                         "content": {
@@ -7827,8 +8961,12 @@ def public_openapi_document() -> dict[str, Any]:
                             "description": "Bundle staged with one unified approval URL.",
                             "content": {"application/json": {"schema": {"type": "object"}}},
                         },
+                        "400": error_json,
+                        "401": error_json,
                         "402": error_json,
                         "403": error_json,
+                        "413": error_json,
+                        "422": error_json,
                         "429": error_json,
                     },
                 }
@@ -7940,6 +9078,92 @@ def public_openapi_document() -> dict[str, Any]:
                     "summary": "Expose offline capability verification parameters",
                     "operationId": "roboticsOfflineSpec",
                     "responses": {"200": ok_json},
+                }
+            },
+            "/v1/policy/compile": {
+                "post": {
+                    "tags": ["Policy"],
+                    "summary": "Deterministically compile caps and an auto-repair plan",
+                    "operationId": "compilePolicy",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/PolicyCompileRequest"}
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": ok_json,
+                        "413": error_json,
+                        "422": error_json,
+                        "429": error_json,
+                    },
+                }
+            },
+            "/v1/rewind/preview": {
+                "post": {
+                    "tags": ["Rewind"],
+                    "summary": "Preview a compensating undo with a redacted blast-radius diff",
+                    "operationId": "previewRewind",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "parameters": [idempotency_param],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/RewindPreviewRequest"}
+                            }
+                        },
+                    },
+                    "responses": {
+                        "201": ok_json,
+                        "401": error_json,
+                        "413": error_json,
+                        "422": error_json,
+                        "429": error_json,
+                    },
+                }
+            },
+            "/v1/rewind/{receipt_id}": {
+                "get": {
+                    "tags": ["Rewind"],
+                    "summary": "Read one rewind receipt and its reversibility timer",
+                    "operationId": "getRewindReceipt",
+                    "parameters": [receipt_id_param],
+                    "responses": {"200": ok_json, "404": error_json},
+                }
+            },
+            "/v1/rewind/{receipt_id}/undo": {
+                "post": {
+                    "tags": ["Rewind"],
+                    "summary": "Emit a signed one-tap compensating undo receipt",
+                    "operationId": "undoRewind",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "parameters": [receipt_id_param, idempotency_param],
+                    "responses": {
+                        "201": ok_json,
+                        "401": error_json,
+                        "409": error_json,
+                        "413": error_json,
+                        "429": error_json,
+                    },
+                }
+            },
+            "/v1/rewind/{receipt_id}/auto-repair": {
+                "post": {
+                    "tags": ["Rewind"],
+                    "summary": "Emit a machine-readable auto-repair blueprint",
+                    "operationId": "emitAutoRepair",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "parameters": [receipt_id_param, idempotency_param],
+                    "responses": {
+                        "201": ok_json,
+                        "401": error_json,
+                        "413": error_json,
+                        "429": error_json,
+                    },
                 }
             },
         },
@@ -8064,24 +9288,80 @@ def public_openapi_document() -> dict[str, Any]:
                     },
                     "required": ["envelope_id", "reason"],
                 },
-                "GrantError": {
+                "PolicyCompileRequest": {
                     "type": "object",
                     "properties": {
-                        "detail": {
+                        "tool_schema": {
                             "type": "object",
-                            "properties": {
-                                "error": {"type": "string"},
-                                "required_tier": {"type": "string"},
-                                "code": {"type": "string"},
-                            },
-                        }
+                            "description": "JSON Schema; only safe numeric bounds are inspected.",
+                        },
+                        "workspace": {"type": "string", "maxLength": 60},
+                        "reason": {"type": "string", "maxLength": 60},
+                    },
+                    "required": ["tool_schema"],
+                },
+                "RewindPreviewRequest": {
+                    "type": "object",
+                    "properties": {
+                        "service_type": {
+                            "type": "string",
+                            "enum": ["approval", "escrow", "affect", "robotics"],
+                        },
+                        "source_id": {"type": "string", "minLength": 1, "maxLength": 120},
+                        "action": {"type": "string", "minLength": 1, "maxLength": 120},
+                        "summary": {"type": "string", "minLength": 1, "maxLength": 500},
+                        "workspace": {"type": "string", "maxLength": 60},
+                        "scope": {"type": "object", "description": "Hashed and redacted before storage."},
+                        "before": {"type": "object", "description": "Reduced to a redacted digest."},
+                        "after": {"type": "object", "description": "Reduced to a redacted digest."},
+                        "tool_schema": {"type": "object"},
+                        "reversibility_minutes": {"type": "integer", "minimum": 1, "maximum": 10080},
+                        "ttl_minutes": {"type": "integer", "minimum": 1, "maximum": 10080},
+                    },
+                    "required": ["service_type", "source_id", "action", "summary"],
+                },
+                "GrantError": {
+                    "type": "object",
+                    "required": ["error", "status"],
+                    "properties": {
+                        "error": {
+                            "type": "string",
+                            "description": "Stable machine code such as validation_error or rate_limited.",
+                        },
+                        "status": {"type": "integer", "description": "HTTP status code."},
+                        "detail": {
+                            "description": "Safe message, field locations, or a machine-readable object. No submitted values.",
+                            "oneOf": [
+                                {"type": "string"},
+                                {"type": "array", "items": {"type": "object"}},
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "error": {"type": "string"},
+                                        "required_tier": {"type": "string"},
+                                        "code": {"type": "string"},
+                                    },
+                                },
+                            ],
+                        },
+                        "request_id": {"type": "string", "maxLength": 40},
                     },
                 },
             },
         },
         "x-grant": {
+            "version": "2.5.0",
             "demo_limit_per_hour": DEMO_LIMIT_PER_HOUR,
             "callback_max_retries": CALLBACK_MAX_RETRIES,
+            "max_request_bytes": MAX_REQUEST_BYTES,
+            "idempotency_paths": [
+                "/v1/approvals",
+                "/v1/escrow/bundles",
+                "/v1/rewind/preview",
+                "/v1/rewind/{receipt_id}/undo",
+                "/v1/rewind/{receipt_id}/auto-repair",
+            ],
+            "structured_errors": sorted(_ERROR_CODES.values()),
             "cors": "Public integration paths send Access-Control-Allow-Origin: *.",
             "privacy": "No credentials, payment details, raw scope values, or raw PII are returned.",
         },
@@ -8091,7 +9371,7 @@ def public_openapi_document() -> dict[str, Any]:
 @app.get("/openapi.json", include_in_schema=False)
 async def openapi_json() -> JSONResponse:
     return JSONResponse(
-        public_openapi_document(),
+        cached_json("openapi", public_openapi_document),
         headers={"Cache-Control": "public, s-maxage=300", "Access-Control-Allow-Origin": "*"},
     )
 
@@ -8148,7 +9428,7 @@ async def mcp(http_request: Request) -> Response:
                 "result": {
                     "protocolVersion": requested if requested == MCP_PROTOCOL_VERSION else MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "grant", "version": "0.1.0"},
+                    "serverInfo": {"name": "grant", "version": "2.5.0"},
                     "instructions": (
                         "Grant records one scoped human decision. It never sees credentials "
                         "or payment details."
@@ -8251,6 +9531,34 @@ async def mcp(http_request: Request) -> Response:
             if result.get("approval_url"):
                 result["approval_url"] = v2_public_url(str(result["approval_url"]))
             content = result
+        elif tool_name == "compile_policy":
+            org = principal["org_id"] if principal else safe_org_id(args.get("workspace"))
+            content = compile_workspace_policy(
+                args.get("tool_schema") if isinstance(args.get("tool_schema"), dict) else {},
+                org,
+                str(args.get("reason") or "policy_recommendation")[:60],
+            )
+        elif tool_name == "preview_rewind":
+            payload = RewindPreviewIn.model_validate(args)
+            record = create_rewind_preview(payload)
+            record["approval_url"] = v2_public_url(str(record.get("approval_url", "")))
+            content = record
+        elif tool_name == "undo_rewind":
+            receipt_id = str(args.get("receipt_id") or "").strip()[:120]
+            if not receipt_id:
+                return mcp_error(mcp_id, -32602, "receipt_id is required.")
+            result = undo_rewind_receipt(receipt_id, allow_replay=True)
+            if result is None:
+                return mcp_error(mcp_id, -32602, "Rewind receipt is not reversible.")
+            content = result
+        elif tool_name == "emit_auto_repair":
+            receipt_id = str(args.get("receipt_id") or "").strip()[:120]
+            if not receipt_id:
+                return mcp_error(mcp_id, -32602, "receipt_id is required.")
+            result = emit_auto_repair(receipt_id)
+            if result is None:
+                return mcp_error(mcp_id, -32602, "Rewind receipt not found.")
+            content = result
         else:
             return mcp_error(mcp_id, -32602, "Unknown Grant tool.")
     except HTTPException as exc:
@@ -8333,10 +9641,101 @@ async def gate_webhook(payload: GateWebhookIn, http_request: Request) -> JSONRes
     return await _create_gate_checkpoint(payload, http_request, default_channel="webhook")
 
 
+@app.post("/v1/policy/compile")
+async def policy_compile(payload: PolicyCompileIn, http_request: Request) -> JSONResponse:
+    """Deterministic policy self-study over schema bounds and aggregate history."""
+    if not resilience_rate_allowed(http_request, "policy"):
+        raise HTTPException(status_code=429, detail="Too many policy compilations. Slow down.")
+    validate_bearer_if_present(http_request)
+    result = compile_workspace_policy(payload.tool_schema, payload.workspace, payload.reason)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/rewind/preview")
+async def rewind_preview(
+    payload: RewindPreviewIn,
+    http_request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+    """Preview a compensating undo and its deterministic auto-repair blueprint."""
+    if not resilience_rate_allowed(http_request, "rewind"):
+        raise HTTPException(status_code=429, detail="Too many rewind requests. Slow down.")
+    validate_bearer_if_present(http_request)
+
+    async def produce() -> dict[str, Any]:
+        record = create_rewind_preview(payload)
+        record["approval_url"] = v2_public_url(str(record.get("approval_url", "")))
+        return record
+
+    return await idempotent_json_async(idempotency_key, produce)
+
+
+@app.get("/v1/rewind/{receipt_id}")
+async def rewind_status(receipt_id: str) -> JSONResponse:
+    record = rewind_record(get_rewind_row(receipt_id[:120]))
+    if record is None:
+        raise HTTPException(status_code=404, detail="Rewind receipt not found.")
+    record["approval_url"] = v2_public_url(str(record.get("approval_url", "")))
+    return JSONResponse(record, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/rewind/{receipt_id}/undo")
+async def rewind_undo(
+    receipt_id: str,
+    http_request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+    """Emit a one-tap compensating undo receipt."""
+    if not resilience_rate_allowed(http_request, "rewind"):
+        raise HTTPException(status_code=429, detail="Too many rewind requests. Slow down.")
+    validate_bearer_if_present(http_request)
+
+    async def produce() -> dict[str, Any]:
+        record = undo_rewind_receipt(receipt_id[:120])
+        if record is None:
+            if get_rewind_row(receipt_id[:120]) is None:
+                raise HTTPException(status_code=404, detail="Rewind receipt not found.")
+            raise HTTPException(status_code=409, detail="This rewind receipt is not reversible.")
+        record["approval_url"] = v2_public_url(str(record.get("approval_url", "")))
+        return record
+
+    return await idempotent_json_async(idempotency_key, produce)
+
+
+@app.post("/v1/rewind/{receipt_id}/auto-repair")
+async def rewind_auto_repair(
+    receipt_id: str,
+    http_request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+    """Emit the machine-readable repair_plan for a rejected or rewound call."""
+    if not resilience_rate_allowed(http_request, "rewind"):
+        raise HTTPException(status_code=429, detail="Too many rewind requests. Slow down.")
+    validate_bearer_if_present(http_request)
+
+    async def produce() -> dict[str, Any]:
+        result = emit_auto_repair(receipt_id[:120])
+        if result is None:
+            raise HTTPException(status_code=404, detail="Rewind receipt not found.")
+        return result
+
+    return await idempotent_json_async(idempotency_key, produce)
+
+
 @app.post("/v1/approvals")
-async def approvals_create(payload: GateWebhookIn, http_request: Request) -> JSONResponse:
+async def approvals_create(
+    payload: GateWebhookIn,
+    http_request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
     """Unified approval checkpoint used by gateways and framework adapters."""
-    return await _create_gate_checkpoint(payload, http_request, default_channel="openapi")
+    if not resilience_rate_allowed(http_request, "approvals"):
+        raise HTTPException(status_code=429, detail="Too many approval requests. Slow down.")
+
+    async def produce() -> JSONResponse:
+        return await _create_gate_checkpoint(payload, http_request, default_channel="openapi")
+
+    return await idempotent_json_async(idempotency_key, produce)
 
 
 @app.get("/v1/approvals/{request_id}")
@@ -8395,11 +9794,21 @@ def v2_request_org(http_request: Request, workspace: str) -> str:
 
 
 @app.post("/v1/escrow/bundles")
-async def escrow_create(payload: EscrowBundleIn, http_request: Request) -> JSONResponse:
+async def escrow_create(
+    payload: EscrowBundleIn,
+    http_request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
     """Stage linked agent actions behind one atomic human checkpoint."""
-    result = stage_escrow_bundle(payload, v2_request_org(http_request, payload.workspace))
-    result["approval_url"] = v2_public_url(str(result["approval_url"]))
-    return JSONResponse(status_code=201, content=result, headers={"Cache-Control": "no-store"})
+    if not resilience_rate_allowed(http_request, "escrow"):
+        raise HTTPException(status_code=429, detail="Too many escrow requests. Slow down.")
+
+    async def produce() -> dict[str, Any]:
+        result = stage_escrow_bundle(payload, v2_request_org(http_request, payload.workspace))
+        result["approval_url"] = v2_public_url(str(result["approval_url"]))
+        return result
+
+    return await idempotent_json_async(idempotency_key, produce)
 
 
 @app.post("/v1/escrow/bundles/{bundle_id}/join")
@@ -8477,7 +9886,10 @@ async def robotics_record_status(record_id: str) -> JSONResponse:
 @app.post("/v1/robotics/verify-offline-spec")
 async def robotics_verify_spec() -> JSONResponse:
     """Publish public verification parameters for local, cloud-free checks."""
-    return JSONResponse(content=robotics_offline_spec(), headers={"Cache-Control": "public, s-maxage=300"})
+    return JSONResponse(
+        content=cached_json("robotics-spec", robotics_offline_spec),
+        headers={"Cache-Control": "public, s-maxage=300"},
+    )
 
 
 @app.get("/receipt/{req_id}", response_class=HTMLResponse)
@@ -8516,6 +9928,11 @@ async def checkpoint(http_request: Request, req_id: str) -> HTMLResponse:
                 affect_checkpoint_page(get_affect_state(str(row["id"])) or {}),
                 headers={"Cache-Control": "no-store"},
             )
+        if kind == "rewind":
+            return HTMLResponse(
+                rewind_checkpoint_page(rewind_record(row) or {}),
+                headers={"Cache-Control": "no-store"},
+            )
         return HTMLResponse(
             robotics_checkpoint_page(get_robotics_record(str(row["id"])) or {}),
             headers={"Cache-Control": "no-store"},
@@ -8541,11 +9958,24 @@ async def checkpoint_decide(
     http_request: Request, req_id: str, decision: str = Form("")
 ) -> RedirectResponse:
     choice = str(decision or "").strip().lower()
-    if choice not in {"approve", "always", "reject"}:
+    if choice not in {"approve", "always", "reject", "rewind", "repair"}:
         raise HTTPException(status_code=400, detail="Invalid decision.")
     v2 = v2_checkpoint_record(req_id)
     if v2:
         kind, row = v2
+        if kind == "rewind":
+            if choice == "rewind":
+                result = undo_rewind_receipt(str(row["id"]), allow_replay=True)
+            elif choice == "repair":
+                result = emit_auto_repair(str(row["id"]))
+            else:
+                raise HTTPException(status_code=400, detail="Invalid rewind decision.")
+            if result is None:
+                raise HTTPException(status_code=404, detail="Rewind receipt not found.")
+            telemetry.mark_decision(str(row["id"]), choice, http_request)
+            return RedirectResponse(f"/approve/{row['id']}", status_code=303)
+        if choice not in {"approve", "always", "reject"}:
+            raise HTTPException(status_code=400, detail="Invalid decision.")
         if kind == "bundle":
             result = decide_escrow_bundle(str(row["id"]), choice)
             if result is None:

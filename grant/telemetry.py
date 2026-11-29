@@ -8,8 +8,10 @@ to callers are aggregate counts plus coarse device labels only.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -452,3 +454,121 @@ def overview() -> dict[str, Any]:
             for row in breakdown
         ],
     }
+
+
+def _safe_workspace(workspace: str) -> str:
+    candidate = re.sub(r"[^a-z0-9_-]+", "_", str(workspace or "").strip().lower())
+    return candidate[:60] or "private"
+
+
+def workspace_policy_history(workspace: str) -> dict[str, int]:
+    """Aggregate approval/rejection counts for one operator workspace.
+
+    Only a sanitized workspace slug reaches the query; no agent names, tool
+    arguments, emails, or request identifiers are read or returned.
+    """
+    main = _main()
+    org = _safe_workspace(workspace)
+    try:
+        with closing(main.db()) as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN decision IN ('approve','always','auto_rule') "
+                "THEN 1 ELSE 0 END), 0) AS approvals, "
+                "COALESCE(SUM(CASE WHEN decision = 'reject' THEN 1 ELSE 0 END), 0) AS rejections "
+                "FROM approval_requests WHERE org_id = ?",
+                (org,),
+            ).fetchone()
+        if row is None:
+            return {"approvals": 0, "rejections": 0}
+        return {
+            "approvals": int(row["approvals"] or 0),
+            "rejections": int(row["rejections"] or 0),
+        }
+    except Exception:
+        return {"approvals": 0, "rejections": 0}
+
+
+def record_policy_decision(
+    policy_id: str,
+    workspace: str,
+    schema_fingerprint: str,
+    caps: dict[str, Any],
+    decision: str,
+) -> str:
+    """Persist a redacted policy study; never store schemas or raw arguments."""
+    main = _main()
+    event_id = "pol_" + hashlib.sha256(
+        f"{policy_id}|{time.time_ns()}".encode("utf-8")
+    ).hexdigest()[:16]
+    try:
+        with main.transaction() as conn:
+            conn.execute(
+                "INSERT INTO policy_decisions "
+                "(id, workspace_hash, schema_fingerprint, caps_json, decision, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    event_id,
+                    user_hash(_safe_workspace(workspace)),
+                    str(schema_fingerprint)[:64],
+                    json.dumps(caps, sort_keys=True, separators=(",", ":"))[:2000],
+                    str(decision)[:40],
+                    main.iso(),
+                ),
+            )
+        return event_id
+    except Exception:
+        return ""
+
+
+def resilience_rate_allowed(
+    identity_hash: str,
+    bucket: str,
+    limit: int,
+    *,
+    window_seconds: int = 60,
+) -> bool:
+    """Durable fallback limiter, keyed by a hash rather than a raw client IP."""
+    main = _main()
+    if limit <= 0:
+        return True
+    window = int(time.time() // max(1, window_seconds))
+    key = f"{bucket}:{window}"
+    started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(window * max(1, window_seconds)))
+    try:
+        with main.transaction() as conn:
+            row = conn.execute(
+                "SELECT used, window_started_at FROM resilience_rate_limits "
+                "WHERE identity_hash = ? AND bucket = ?",
+                (identity_hash, key),
+            ).fetchone()
+            used = int(row["used"]) if row else 0
+            stale = bool(row and str(row["window_started_at"]) != started)
+            if stale:
+                used = 0
+            if used >= limit:
+                return False
+            if row and not stale:
+                conn.execute(
+                    "UPDATE resilience_rate_limits SET used = used + 1 "
+                    "WHERE identity_hash = ? AND bucket = ?",
+                    (identity_hash, key),
+                )
+            elif row:
+                conn.execute(
+                    "UPDATE resilience_rate_limits SET used = 1, window_started_at = ? "
+                    "WHERE identity_hash = ? AND bucket = ?",
+                    (started, identity_hash, key),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO resilience_rate_limits "
+                    "(identity_hash, bucket, window_started_at, used) VALUES (?, ?, ?, 1)",
+                    (identity_hash, key, started),
+                )
+            conn.execute(
+                "DELETE FROM resilience_rate_limits WHERE bucket LIKE ? AND bucket <> ?",
+                (f"{bucket}:%", key),
+            )
+        return True
+    except Exception:
+        return True

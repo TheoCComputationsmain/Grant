@@ -241,6 +241,22 @@ This converts static “connected once” access into per-action human approval 
 
 ---
 
+## Upstream gateway adapters (v2.5)
+
+The native LiteLLM [#54800](https://github.com/BerriAI/litellm/pull/54800) and Portkey [#1922](https://github.com/Portkey-AI/gateway/pull/1922) adapters, plus the examples in `integrations/starter-kits/`, are **strict opt-in**:
+
+- No request is sent unless `GRANT_API_KEY` is set or an explicit `GRANT_BASE_URL` is provided.
+- Only HTTPS base URLs are allowed, except the exact `http://localhost[:port]` development exception.
+- Redirects are refused (`_RefuseRedirects` in Python; `redirect: "manual"` in TypeScript).
+- Response reads are capped at `64 * 1024` **before** JSON parsing, including declared-length short-circuits.
+- A broad `Exception` catch keeps adapter failures from crashing the host.
+- Payloads contain only key names, counts, and keyed HMAC digests — never raw argument values, credentials, keys, or PII.
+- Integer `0` (for example `output_index: 0`) is preserved via `is not None` checks.
+
+Auto-repair is opt-in. When enabled, the adapter calls `POST /v1/rewind/{receipt_id}/auto-repair` and attaches only the sanitized repair plan returned by Grant. Rewind receipts store hashes and compact summaries only.
+
+---
+
 ## Policy reference
 
 | Field | Meaning |
@@ -289,7 +305,7 @@ Upgrade nudges are contextual drawers inside the card, never a full pricing tabl
 
 - Fast-path pending snapshots are in-process; durable cross-instance state is mirrored to a private Vercel Blob store with separate immutable paths for pending and decided states.
 - Hosted waiting is capped at 45 seconds because of serverless function limits. The 202 + retry flow handles longer approvals.
-- SQLite audit history is instance-local on serverless. Durable Neon/Postgres schema is prepared in `migrations/001_neon_schema.sql` and activates automatically when a `DATABASE_URL` is configured; it is not applied until credentials are provisioned.
+- SQLite audit history is instance-local on serverless. Durable Neon/Postgres schemas in `migrations/001_neon_schema.sql`, `002_grant_v2_pillars.sql`, and `003_rewind_resilience.sql` activate automatically when a `DATABASE_URL` is configured; they are not applied until credentials are provisioned.
 - No browser extension package is published; the injectable `/grant-inject.js` route and the local daemon cover the same interception paths.
 - The builder CTA on the Magic Receipt starts at `/start?from=receipt` and lands on the workspace dashboard, where `POST /api/keys` mints a real `gr_live_…` key.
 - OAuth provider partnerships are not implemented; policy templates are the safe MVP.

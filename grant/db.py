@@ -13,6 +13,8 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import time
+from collections import deque
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Lock
@@ -30,6 +32,12 @@ _DSN = (
     or ""
 ).strip()
 _DB_LOCK = Lock()
+_POOL_LOCK = Lock()
+_POOL: deque[Any] = deque()
+_POOL_MAX = max(0, min(32, int(os.environ.get("GRANT_DB_POOL_SIZE", "4") or "4")))
+_RETRY_ATTEMPTS = max(1, min(6, int(os.environ.get("GRANT_DB_RETRIES", "3") or "3")))
+_RETRY_BASE_DELAY = max(0.01, min(0.5, float(os.environ.get("GRANT_DB_RETRY_DELAY", "0.05") or "0.05")))
+_CONNECT_TIMEOUT = max(1, min(30, int(os.environ.get("GRANT_DB_CONNECT_TIMEOUT", "5") or "5")))
 _APP_ENV = os.environ.get("GRANT_APP_ENV", "development").strip().lower()
 # Vercel sets VERCEL=1 automatically; never depend on a manually configured
 # GRANT_APP_ENV to keep the ephemeral SQLite fallback out of production.
@@ -107,11 +115,63 @@ class Cursor:
         return self._cursor.description
 
 
+def _is_transient(exc: Exception) -> bool:
+    """Neon cold starts surface as OperationalError / InterfaceError."""
+    name = type(exc).__name__
+    return name in {"OperationalError", "InterfaceError"}
+
+
+def _pool_get() -> Any | None:
+    with _POOL_LOCK:
+        if not _POOL:
+            return None
+        raw = _POOL.popleft()
+    try:
+        if bool(getattr(raw, "closed", False)) or bool(getattr(raw, "broken", False)):
+            try:
+                raw.close()
+            except Exception:
+                pass
+            return None
+    except Exception:
+        return None
+    return raw
+
+
+def _pool_put(raw: Any) -> bool:
+    try:
+        if bool(getattr(raw, "closed", False)) or bool(getattr(raw, "broken", False)):
+            return False
+    except Exception:
+        return False
+    with _POOL_LOCK:
+        if len(_POOL) >= _POOL_MAX:
+            return False
+        _POOL.append(raw)
+    return True
+
+
+def _connect_postgres(psycopg: Any, dict_row: Any) -> Any:
+    """Connect with bounded exponential backoff for transient Neon wake-ups."""
+    last: Exception | None = None
+    for attempt in range(_RETRY_ATTEMPTS):
+        try:
+            return psycopg.connect(_DSN, row_factory=dict_row, connect_timeout=_CONNECT_TIMEOUT)
+        except Exception as exc:
+            last = exc
+            if not _is_transient(exc) or attempt == _RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(_RETRY_BASE_DELAY * (2 ** attempt))
+    assert last is not None  # pragma: no cover - loop always raises or returns
+    raise last
+
+
 class Connection:
     """psycopg connection adapter exposing ``conn.execute`` like sqlite3."""
 
-    def __init__(self, connection: Any) -> None:
+    def __init__(self, connection: Any, *, pooled: bool = False) -> None:
         self._connection = connection
+        self._pooled = pooled
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Cursor:
         return Cursor(self._connection.cursor()).execute(sql, params)
@@ -126,7 +186,12 @@ class Connection:
         self._connection.rollback()
 
     def close(self) -> None:
-        self._connection.close()
+        if self._pooled and _pool_put(self._connection):
+            return
+        try:
+            self._connection.close()
+        except Exception:
+            pass
 
     def __enter__(self) -> "Connection":
         return self
@@ -146,7 +211,11 @@ def connection():
             from psycopg.rows import dict_row
         except ImportError as exc:  # pragma: no cover - dependency declared in requirements
             raise RuntimeError("psycopg is required when a Neon DATABASE_URL is configured") from exc
-        return Connection(psycopg.connect(_DSN, row_factory=dict_row))
+        raw = _pool_get()
+        if raw is None:
+            raw = _connect_postgres(psycopg, dict_row)
+            return Connection(raw)
+        return Connection(raw, pooled=True)
     SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(SQLITE_PATH), timeout=10)
     conn.row_factory = sqlite3.Row
@@ -173,6 +242,13 @@ def transaction() -> Iterator[Any]:
         except Exception:
             conn.rollback()
             raise
+
+
+def pool_stats() -> dict[str, int]:
+    """Pool health for /health/ready; never exposes the DSN or credentials."""
+    with _POOL_LOCK:
+        idle = len(_POOL)
+    return {"max": _POOL_MAX, "idle": idle, "retries": _RETRY_ATTEMPTS}
 
 
 def ensure_column(conn: Any, table: str, column: str, declaration: str) -> None:

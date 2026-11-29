@@ -435,7 +435,7 @@ def test_gateway_receipt_is_scope_and_gateway_bound(api, fake_upstream):
 def test_sdk_imports_without_third_party_dependencies():
     import grant
 
-    assert grant.__version__ == "0.1.0"
+    assert grant.__version__ == "2.5.0"
     assert callable(grant.Grant)
     assert callable(grant.Grant().request)
 
@@ -1966,6 +1966,10 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         "request_affect_state",
         "mint_robotics_envelope",
         "request_robotics_override",
+        "compile_policy",
+        "preview_rewind",
+        "undo_rewind",
+        "emit_auto_repair",
     }
 
     for tool in listing["result"]["tools"]:
@@ -1985,9 +1989,13 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
             "request_affect_state",
             "mint_robotics_envelope",
             "request_robotics_override",
+            "preview_rewind",
         }:
             assert annotations["readOnlyHint"] is False
             assert annotations["openWorldHint"] is True
+            assert annotations["destructiveHint"] in {True, False}
+        elif tool["name"] in {"compile_policy", "undo_rewind", "emit_auto_repair"}:
+            assert annotations["idempotentHint"] is True
             assert annotations["destructiveHint"] in {True, False}
         else:
             assert annotations["readOnlyHint"] is True
