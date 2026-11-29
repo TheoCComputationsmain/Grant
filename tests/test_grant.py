@@ -940,6 +940,9 @@ def test_ops_view_is_token_gated_fast_and_aggregate_only(api):
     assert page.status_code == 200
     assert "User count, live" in page.text
     assert "ops-organizations" in page.text
+    assert "Channel leaderboard" in page.text
+    assert "ops-channel-rows" in page.text
+    assert "Human Approvals" in page.text
     assert "setInterval" in page.text
 
     response = api.get("/ops.json", headers={"x-grant-ops-token": token})
@@ -961,6 +964,7 @@ def test_ops_view_is_token_gated_fast_and_aggregate_only(api):
         "active_sessions",
         "recent_logins",
         "device_breakdown",
+        "channel_leaderboard",
     }
     assert "@" not in response.text
     assert "api_key" not in response.text
@@ -2389,4 +2393,184 @@ def test_cashfree_webhook_alias_syncs_the_email_owner():
         ).fetchone()
     assert user["plan_tier"] == "plus"
     assert payment is None
+
+
+def test_channel_normalization_rejects_raw_urls_and_pii():
+    telemetry = main.telemetry
+    assert telemetry.normalize_channel(" HF_Email_Space ") == "hf_email_space"
+    assert telemetry.normalize_channel("a" * 32) == "a" * 32
+    assert telemetry.normalize_channel("a" * 33) == "direct"
+    assert telemetry.normalize_channel("https://example.test/c?email=a@b.test") == "direct"
+    assert telemetry.normalize_channel("alice@example.test") == "direct"
+    assert telemetry.normalize_channel("bad!", "") == ""
+    assert (
+        telemetry.resolve_channel(
+            field="https://example.test/c",
+            query="Query_Channel",
+            header="header-channel",
+            default="direct",
+        )
+        == "query_channel"
+    )
+    assert (
+        telemetry.resolve_channel(
+            field="", query="", header="HEADER_CHANNEL", default="direct"
+        )
+        == "header_channel"
+    )
+    assert telemetry.resolve_channel(default="remote_mcp") == "remote_mcp"
+
+
+def test_neon_schema_loads_all_channel_migrations():
+    from grant import db as dbmod
+
+    schema = dbmod.schema_sql()
+    assert "CREATE TABLE IF NOT EXISTS approval_requests" in schema
+    assert "ALTER TABLE requests ADD COLUMN IF NOT EXISTS channel" in schema
+    assert "ALTER TABLE login_history ADD COLUMN IF NOT EXISTS channel" in schema
+    assert "idx_approvals_channel" in schema
+
+
+def test_channel_defaults_and_precedence_are_persisted(api):
+    def stored(request_id: str) -> tuple[str, str]:
+        with main.transaction() as conn:
+            request_row = conn.execute(
+                "SELECT channel FROM requests WHERE id = ?", (request_id,)
+            ).fetchone()
+            approval_row = conn.execute(
+                "SELECT channel FROM approval_requests WHERE id = ?", (request_id,)
+            ).fetchone()
+        return str(request_row["channel"]), str(approval_row["channel"])
+
+    default_body = create(api, agent="sdk-default-agent", action="send_note")
+    assert stored(default_body["id"]) == ("sdk_http", "sdk_http")
+
+    query_body = api.post(
+        "/v1/requests",
+        json=payload(agent="query-agent", action="send_note", channel="https://evil.test/x"),
+        params={"channel": "Query_Channel"},
+    ).json()
+    assert stored(query_body["id"]) == ("query_channel", "query_channel")
+
+    header_body = api.post(
+        "/v1/requests",
+        json=payload(agent="header-agent", action="send_note"),
+        headers={"X-Grant-Channel": "header_channel"},
+    ).json()
+    assert stored(header_body["id"]) == ("header_channel", "header_channel")
+
+    gate_body = api.post(
+        "/v1/approvals",
+        json=payload(agent="openapi-agent", action="send_note"),
+    ).json()
+    assert stored(gate_body["id"]) == ("openapi", "openapi")
+
+    webhook_body = api.post(
+        "/v1/gate/webhook",
+        json=payload(agent="webhook-agent", action="send_note"),
+    ).json()
+    assert stored(webhook_body["id"]) == ("webhook", "webhook")
+
+    mcp = api.post(
+        "/api/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "grant.request_approval",
+                "arguments": {
+                    "agent_name": "mcp-channel-agent",
+                    "tool_name": "send_note",
+                    "summary": "Send one note",
+                    "workspace": "mcp_channel_demo",
+                },
+            },
+        },
+    ).json()
+    assert stored(mcp["result"]["request_id"]) == ("remote_mcp", "remote_mcp")
+
+    hf_body = api.post(
+        "/v1/approvals",
+        json=payload(
+            agent="hf-agent",
+            action="send_note",
+            workspace="hf_channel_demo",
+            channel="hf_email_space",
+        ),
+    ).json()
+    assert stored(hf_body["id"]) == ("hf_email_space", "hf_email_space")
+
+
+def test_channel_leaderboard_counts_popups_approvals_and_signups(api):
+    workspace = api.post(
+        "/v1/workspaces", data={"name": "Leaderboard"}, follow_redirects=False
+    )
+    code = workspace.headers["location"].rsplit("/", 1)[-1]
+    body = create(
+        api,
+        agent="leaderboard-agent",
+        action="send_note",
+        workspace=code,
+        channel="hf_refund_space",
+    )
+    path = urlsplit(body["url"]).path
+    api.get(path)
+    api.post(f"{path}/decide", data={"decision": "approve"}, follow_redirects=False)
+    signup = api.post(
+        "/signup",
+        data={
+            "installed": "1",
+            "email": "leaderboard@example.test",
+            "next": "/account",
+            "channel": "hf_refund_space",
+        },
+        follow_redirects=False,
+    )
+    assert signup.status_code == 200
+
+    token = os.environ["GRANT_OPS_TOKEN"]
+    stats = api.get("/ops.json", headers={"x-grant-ops-token": token}).json()
+    row = next(
+        item
+        for item in stats["channel_leaderboard"]
+        if item["channel"] == "hf_refund_space"
+    )
+    assert row["popups_7d"] >= 1
+    assert row["popups_all_time"] >= 1
+    assert row["approvals"] >= 1
+    assert row["signups"] >= 1
+    assert row["conversion_rate"] > 0
+    assert "@" not in json.dumps(stats)
+
+
+def test_huggingface_spaces_pin_their_channel_slugs():
+    base = Path(__file__).resolve().parents[1] / "integrations" / "free-bot-stores" / "huggingface-spaces"
+    email = (base / "safe-ai-email-outreach-assistant" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    refund = (base / "stripe-ecommerce-refund-guard" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    assert 'const CHANNEL = "hf_email_space";' in email
+    assert 'const CHANNEL = "hf_refund_space";' in refund
+    assert 'channel: \\"hf_email_space\\"' in email
+    assert 'channel: \\"hf_refund_space\\"' in refund
+    assert "channel: \"hf_email_space\"" in (base / "build_spaces.py").read_text(
+        encoding="utf-8"
+    )
+    assert "channel: \"hf_refund_space\"" in (base / "build_spaces.py").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_grantctl_stats_parser_reads_ops_token_from_env():
+    from grant import cli
+
+    args = cli.build_parser().parse_args(
+        ["stats", "--url", "https://grant-approve.vercel.app"]
+    )
+    assert args.command == "stats"
+    assert args.url == "https://grant-approve.vercel.app"
+    assert os.environ["GRANT_OPS_TOKEN"] == cli._ops_token()
 

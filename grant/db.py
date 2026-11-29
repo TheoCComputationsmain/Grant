@@ -20,7 +20,8 @@ from typing import Any, Iterator
 
 ROOT = Path(__file__).resolve().parents[1]
 SQLITE_PATH = Path(os.environ.get("GRANT_DB", ROOT / "grant.db"))
-SCHEMA_PATH = ROOT / "migrations" / "001_neon_schema.sql"
+MIGRATIONS_DIR = ROOT / "migrations"
+SCHEMA_PATH = MIGRATIONS_DIR / "001_neon_schema.sql"
 
 _DSN = (
     os.environ.get("DATABASE_URL")
@@ -53,7 +54,11 @@ def require_production_store() -> None:
 
 
 def schema_sql() -> str:
-    return SCHEMA_PATH.read_text(encoding="utf-8")
+    """Apply every migration, in order, on Neon. All files are idempotent."""
+    return "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql"))
+    )
 
 
 def _translate(sql: str) -> str:

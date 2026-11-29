@@ -9,6 +9,7 @@ Before you call any email-sending tool, any CRM "send" tool, or any tool that co
 
 1. Call Grant createApproval (POST /v1/approvals) with:
    - agent_name: "safe-email-outreach-assistant"
+   - channel: "hf_email_space"
    - tool_name: the exact sending tool you intend to call (for example "send_email")
    - summary: one plain sentence naming the recipient domain and what will be sent. Never include the email body, addresses, or personal data.
    - scope: only non-sensitive metadata such as {"recipient_count": 1, "channel": "email"}. Never include email addresses, message bodies, attachment names, API keys, or tokens.
@@ -35,6 +36,7 @@ Before you call any tool that issues a refund, creates a charge, captures a paym
 
 1. Call Grant createApproval (POST /v1/approvals) with:
    - agent_name: "refund-guard-assistant"
+   - channel: "hf_refund_space"
    - tool_name: the exact tool you intend to call (for example "issue_refund")
    - summary: one plain sentence with the order reference and amount only. Never include card numbers, emails, addresses, or customer names.
    - scope: only non-sensitive metadata such as {"order_ref": "ORD-4821", "amount": 48, "currency": "USD"}. Never include Stripe keys, tokens, card data, or full customer records.
@@ -276,6 +278,7 @@ HTML_TEMPLATE = r"""<!doctype html>
     const SYSTEM_PROMPT = __SYSTEM_JS__;
     const AGENT = __AGENT_JS__;
     const KIND = __KIND_JS__;
+    const CHANNEL = __CHANNEL_JS__;
     const OPENAPI = "https://grant-approve.vercel.app/openapi.json";
     const GRANT = "https://grant-approve.vercel.app";
     const ROUTER = "https://router.huggingface.co/v1/chat/completions";
@@ -408,7 +411,10 @@ HTML_TEMPLATE = r"""<!doctype html>
     }
 
     async function callCreateApproval(payload) {
-      return grantFetch("/v1/approvals", { method: "POST", body: JSON.stringify(payload) });
+      return grantFetch("/v1/approvals", {
+        method: "POST",
+        body: JSON.stringify({ ...payload, channel: CHANNEL })
+      });
     }
 
     async function callGetApproval(requestId) {
@@ -568,6 +574,7 @@ ASSISTANTS = [
         "system": EMAIL_SYSTEM_PROMPT,
         "agent": "safe-email-outreach-assistant",
         "kind": "email",
+        "channel": "hf_email_space",
         "prompt_placeholder": "Draft a friendly follow-up to a lead who went quiet after our intro call.",
         "gate_note": "Enter a recipient domain only. No email addresses, bodies, or personal data are ever sent to Grant.",
         "emoji": "✉️",
@@ -581,6 +588,7 @@ ASSISTANTS = [
         "system": REFUND_SYSTEM_PROMPT,
         "agent": "refund-guard-assistant",
         "kind": "refund",
+        "channel": "hf_refund_space",
         "prompt_placeholder": "A customer says their order arrived damaged. Draft the reply and ask me before refunding.",
         "gate_note": "Enter an order reference and amount only. No card numbers, emails, names, or Stripe keys are ever sent to Grant.",
         "emoji": "🛡️",
@@ -631,6 +639,7 @@ for a in ASSISTANTS:
             .replace("__SYSTEM_JS__", js_string(a["system"]))
             .replace("__AGENT_JS__", js_string(a["agent"]))
             .replace("__KIND_JS__", js_string(a["kind"]))
+            .replace("__CHANNEL_JS__", js_string(a["channel"]))
             .replace("__NAME__", a["name"])
             .replace("__DESCRIPTION__", a["description"])
             .replace("__PROMPT_PLACEHOLDER__", a["prompt_placeholder"])

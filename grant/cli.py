@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import urllib.error
+import urllib.request
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any, Sequence
 
 from . import DEFAULT_BASE_URL, Grant
@@ -19,12 +23,95 @@ def _print(data: Any) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
+def _ops_token() -> str:
+    """Read GRANT_OPS_TOKEN from the environment, .env, or .env.local."""
+    configured = os.environ.get("GRANT_OPS_TOKEN", "").strip()
+    if configured:
+        return configured
+    here = Path.cwd()
+    root = Path(__file__).resolve().parents[1]
+    for path in (here / ".env", here / ".env.local", root / ".env", root / ".env.local"):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            if key.strip().removeprefix("export ") == "GRANT_OPS_TOKEN":
+                return value.strip().strip('"').strip("'")
+    return ""
+
+
+def fetch_ops_stats(url: str, token: str, timeout: float) -> dict[str, Any]:
+    endpoint = url.rstrip("/") + "/ops.json"
+    request = urllib.request.Request(
+        endpoint,
+        headers={"X-Grant-Ops-Token": token, "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in {401, 403}:
+            raise SystemExit("Grant ops token was rejected. Check GRANT_OPS_TOKEN.") from None
+        raise SystemExit(f"Grant ops endpoint returned HTTP {exc.code}.") from None
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        raise SystemExit("Could not read Grant ops stats from that URL.") from exc
+    if not isinstance(payload, dict):
+        raise SystemExit("Grant ops stats response was not an object.")
+    return payload
+
+
+def _print_stats(stats: dict[str, Any]) -> None:
+    rows = stats.get("channel_leaderboard") or []
+    headers = (
+        "Channel Name",
+        "Pop-Ups (7d)",
+        "Pop-Ups (all)",
+        "Approvals",
+        "Sign-ups",
+        "Conversion",
+    )
+    data = [
+        (
+            str(row.get("channel", "direct")),
+            str(row.get("popups_7d", 0)),
+            str(row.get("popups_all_time", 0)),
+            str(row.get("approvals", 0)),
+            str(row.get("signups", 0)),
+            f"{float(row.get('conversion_rate', 0)):.1f}%",
+        )
+        for row in rows
+        if isinstance(row, dict)
+    ]
+    widths = [len(header) for header in headers]
+    for row in data:
+        widths = [max(width, len(cell)) for width, cell in zip(widths, row)]
+    def line(cells: Sequence[str]) -> str:
+        return "  ".join(cell.ljust(width) for cell, width in zip(cells, widths)).rstrip()
+    print(f"Grant channels · generated {stats.get('generated_at', 'unknown')}")
+    print(line(headers))
+    print(line(tuple("-" * width for width in widths)))
+    if data:
+        for row in data:
+            print(line(row))
+    else:
+        print("No channel events yet.")
+    print("Conversion = human approvals / all-time pop-ups.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="grantctl", description="Grant consent control")
     sub = parser.add_subparsers(dest="command", required=True)
 
     doctor = sub.add_parser("doctor", help="check a Grant service")
     _common(doctor)
+
+    stats = sub.add_parser("stats", help="show the channel leaderboard")
+    _common(stats)
 
     req = sub.add_parser("request", help="create an approval request")
     _common(req)
@@ -83,6 +170,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "stats":
+        token = _ops_token()
+        if not token:
+            raise SystemExit("Set GRANT_OPS_TOKEN in the environment or .env to use grantctl stats.")
+        _print_stats(fetch_ops_stats(args.url, token, args.timeout))
+        return 0
+
     client = Grant(args.url, timeout=args.timeout)
 
     if args.command == "doctor":

@@ -14,10 +14,8 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-CHANNELS = frozenset(
-    {"mcp_gateway", "browser_popup", "browser_inject", "a2a", "email", "slack", "console"}
-)
-DEFAULT_CHANNEL = "browser_popup"
+CHANNEL_PATTERN = re.compile(r"^[a-z0-9_-]{1,32}$")
+DEFAULT_CHANNEL = "direct"
 
 
 def _main():  # pragma: no cover - trivial indirection
@@ -38,9 +36,36 @@ def hash_value(value: str) -> str:
     return hashlib.sha256((_salt() + "|" + str(value or "")).encode("utf-8")).hexdigest()
 
 
-def normalize_channel(value: str | None) -> str:
+def normalize_channel(value: str | None, default: str = DEFAULT_CHANNEL) -> str:
+    """Return a privacy-safe slug; reject anything that is not one.
+
+    Channel tags are distribution labels, not free text. A raw URL, email, or
+    other PII-looking value is discarded rather than rewritten into a slug so
+    it can never be stored as attribution data.
+    """
     candidate = str(value or "").strip().lower()
-    return candidate if candidate in CHANNELS else DEFAULT_CHANNEL
+    if CHANNEL_PATTERN.fullmatch(candidate):
+        return candidate
+    return str(default or "")
+
+
+def resolve_channel(
+    *,
+    field: str | None = None,
+    query: str | None = None,
+    header: str | None = None,
+    default: str = DEFAULT_CHANNEL,
+) -> str:
+    """Resolve a channel from explicit field, query, header, then default.
+
+    An invalid (non-slug) candidate is ignored, so a hostile field cannot
+    suppress a valid header or force raw text into storage.
+    """
+    for candidate in (field, query, header):
+        normalized = normalize_channel(candidate, "")
+        if normalized:
+            return normalized
+    return normalize_channel(default, DEFAULT_CHANNEL)
 
 
 def _header(request: Any, name: str) -> str:
@@ -134,6 +159,7 @@ def ensure_sqlite_tables(conn: Any) -> None:
             user_agent TEXT,
             session_id TEXT NOT NULL,
             source TEXT NOT NULL DEFAULT 'workspace',
+            channel TEXT NOT NULL DEFAULT 'direct',
             created_at TEXT NOT NULL
         )
         """
@@ -155,9 +181,11 @@ def ensure_sqlite_tables(conn: Any) -> None:
     )
     for statement in (
         "CREATE INDEX IF NOT EXISTS idx_login_created ON login_history(created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_login_channel ON login_history(channel, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_login_user ON login_history(user_id, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_login_session ON login_history(session_id, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_popup_opened ON popup_impressions(opened_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_popup_channel ON popup_impressions(channel, opened_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_popup_request ON popup_impressions(request_id)",
         "CREATE INDEX IF NOT EXISTS idx_popup_device ON popup_impressions(device_hash)",
     ):
@@ -170,6 +198,7 @@ def record_login(
     subject: str,
     email: str = "",
     source: str = "workspace",
+    channel: str = DEFAULT_CHANNEL,
 ) -> str:
     """Record a silent workspace session. Returns only an internal row id."""
     main = _main()
@@ -182,8 +211,8 @@ def record_login(
                 """
                 INSERT INTO login_history
                     (id, user_id, email, ip_hash, device_hash, user_agent,
-                     session_id, source, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     session_id, source, channel, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event_id,
@@ -194,6 +223,40 @@ def record_login(
                     user_agent(request),
                     session_hash(subject, device),
                     str(source or "workspace")[:40],
+                    normalize_channel(channel, DEFAULT_CHANNEL),
+                    main.iso(),
+                ),
+            )
+        return event_id
+    except Exception:
+        return ""
+
+
+def record_signup(request: Any, *, channel: str = DEFAULT_CHANNEL) -> str:
+    """Record one sign-up start with its channel slug, never its email.
+
+    The row uses an empty user_id so it is not counted as a workspace user or
+    verified human; it exists only for channel attribution.
+    """
+    main = _main()
+    try:
+        event_id = "signup_" + main.new_code(9)
+        device = device_hash(request)
+        with main.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO login_history
+                    (id, user_id, email, ip_hash, device_hash, user_agent,
+                     session_id, source, channel, created_at)
+                VALUES (?, '', NULL, ?, ?, ?, ?, 'signup', ?, ?)
+                """,
+                (
+                    event_id,
+                    ip_hash(request),
+                    device,
+                    user_agent(request),
+                    session_hash("signup", device),
+                    normalize_channel(channel, DEFAULT_CHANNEL),
                     main.iso(),
                 ),
             )
@@ -255,6 +318,68 @@ def mark_decision(request_id: str, decision: str, request: Any = None) -> bool:
         return bool(cursor.rowcount)
     except Exception:
         return False
+
+
+def channel_leaderboard() -> list[dict[str, Any]]:
+    """Aggregate privacy-safe channel performance; no raw identifiers leave."""
+    main = _main()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(
+        timespec="seconds"
+    ).replace("+00:00", "Z")
+    by_channel: dict[str, dict[str, Any]] = {}
+
+    def bucket(channel: str) -> dict[str, Any]:
+        slug = normalize_channel(channel, DEFAULT_CHANNEL)
+        return by_channel.setdefault(
+            slug,
+            {
+                "channel": slug,
+                "popups_7d": 0,
+                "popups_all_time": 0,
+                "approvals": 0,
+                "signups": 0,
+                "conversion_rate": 0.0,
+            },
+        )
+
+    with closing(main.db()) as conn:
+        for row in conn.execute(
+            """
+            SELECT channel,
+                   COUNT(*) AS popups_all_time,
+                   COALESCE(SUM(CASE WHEN opened_at >= ? THEN 1 ELSE 0 END), 0) AS popups_7d
+            FROM popup_impressions
+            GROUP BY channel
+            """,
+            (cutoff,),
+        ).fetchall():
+            item = bucket(str(row["channel"] or ""))
+            item["popups_all_time"] = int(row["popups_all_time"])
+            item["popups_7d"] = int(row["popups_7d"])
+        for row in conn.execute(
+            "SELECT channel, COUNT(*) AS approvals FROM approval_requests "
+            "WHERE decision IN ('approve', 'always') GROUP BY channel"
+        ).fetchall():
+            bucket(str(row["channel"] or ""))["approvals"] = int(row["approvals"])
+        for row in conn.execute(
+            "SELECT channel, COUNT(*) AS signups FROM login_history "
+            "WHERE source = 'signup' GROUP BY channel"
+        ).fetchall():
+            bucket(str(row["channel"] or ""))["signups"] = int(row["signups"])
+
+    for item in by_channel.values():
+        popups = item["popups_all_time"]
+        item["conversion_rate"] = round(100.0 * item["approvals"] / popups, 1) if popups else 0.0
+    return sorted(
+        by_channel.values(),
+        key=lambda item: (
+            -int(item["popups_7d"]),
+            -int(item["popups_all_time"]),
+            -int(item["approvals"]),
+            -int(item["signups"]),
+            str(item["channel"]),
+        ),
+    )
 
 
 def _count(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> int:

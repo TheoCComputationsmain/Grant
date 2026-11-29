@@ -563,6 +563,7 @@ def init_db() -> None:
             conn.execute(statement)
         _ensure_signing_secret(conn)
         telemetry.ensure_sqlite_tables(conn)
+        _ensure_column(conn, "login_history", "channel", "TEXT NOT NULL DEFAULT 'direct'")
 
 
 @asynccontextmanager
@@ -673,7 +674,7 @@ class RequestIn(BaseModel):
     owner_user_id: str = Field(default="", max_length=120)
     ttl_minutes: int = Field(default=30, ge=1, le=10_080)
     parent_origin: str = Field(default="", max_length=200)
-    channel: str = Field(default="browser_popup", max_length=40)
+    channel: str = Field(default="direct", max_length=40)
 
     @model_validator(mode="before")
     @classmethod
@@ -1203,6 +1204,17 @@ def approval_path(
         params["channel"] = telemetry.normalize_channel(channel)
     suffix = "?" + urlencode(params) if params else ""
     return f"/a/{token}{suffix}"
+
+
+def resolve_request_channel(payload: Any, http_request: Request, default: str) -> str:
+    """Resolve the channel for an inbound request without storing raw text."""
+    field = payload.channel if "channel" in getattr(payload, "model_fields_set", set()) else None
+    return telemetry.resolve_channel(
+        field=field,
+        query=http_request.query_params.get("channel"),
+        header=http_request.headers.get("X-Grant-Channel"),
+        default=default,
+    )
 
 
 PLAN_FIELDS = (
@@ -2084,6 +2096,7 @@ def a2a_needs_approval(task: str, payload: dict[str, Any]) -> bool:
 
 
 def create_request(payload: RequestIn, *, gateway_hash: str = "") -> dict[str, str]:
+    payload.channel = telemetry.normalize_channel(payload.channel, "direct")
     enforce_request_gates(payload)
     scope_json, scope_hash = canonical_scope(payload.scope)
     request_id = "req_" + new_code(9)
@@ -3586,6 +3599,35 @@ OPS_PAGE_SCRIPT = """
     }
     list('ops-recent-logins', body.recent_logins, 'created_at');
     list('ops-device-breakdown', body.device_breakdown, 'count');
+    var tbody = document.getElementById('ops-channel-rows');
+    if(tbody){
+      tbody.textContent = '';
+      var channels = Array.isArray(body.channel_leaderboard) ? body.channel_leaderboard : [];
+      if(!channels.length){
+        var emptyRow = document.createElement('tr');
+        var emptyCell = document.createElement('td');
+        emptyCell.colSpan = 5;
+        emptyCell.textContent = 'No channel events yet.';
+        emptyRow.appendChild(emptyCell);
+        tbody.appendChild(emptyRow);
+      }
+      channels.forEach(function(item){
+        var tr = document.createElement('tr');
+        var values = [
+          item.channel || 'direct',
+          (Number(item.popups_7d) || 0).toLocaleString() + ' / ' + (Number(item.popups_all_time) || 0).toLocaleString(),
+          (Number(item.approvals) || 0).toLocaleString(),
+          (Number(item.signups) || 0).toLocaleString(),
+          (Number(item.conversion_rate) || 0).toFixed(1) + '%'
+        ];
+        values.forEach(function(value){
+          var cell = document.createElement('td');
+          cell.textContent = value;
+          tr.appendChild(cell);
+        });
+        tbody.appendChild(tr);
+      });
+    }
     if(stamp){stamp.textContent = new Date(body.generated_at).toLocaleTimeString();}
     if(dot){dot.classList.remove('error');}
     if(error){error.hidden = true;}
@@ -3628,6 +3670,15 @@ def ops_page() -> str:
   <div class="op-grid" style="margin-top:14px">
     <div class="op-card"><div class="label">Recent logins</div><ul id="ops-recent-logins" class="device-list"><li>connecting…</li></ul></div>
     <div class="op-card"><div class="label">Device breakdown</div><ul id="ops-device-breakdown" class="device-list"><li>connecting…</li></ul></div>
+  </div>
+  <div class="op-card" style="margin-top:14px">
+    <div class="label">Channel leaderboard · ranked by pop-ups in the last 7 days</div>
+    <style>.ops-event-table{width:100%;border-collapse:collapse;margin-top:10px;font-size:.9rem}.ops-event-table th,.ops-event-table td{text-align:left;padding:9px 10px;border-bottom:1px solid rgba(109,32,56,.12)}.ops-event-table th{text-transform:uppercase;letter-spacing:.08em;font-size:.68rem;color:var(--muted)}.ops-event-table td{color:var(--ink)}</style>
+    <table class="ops-event-table">
+      <thead><tr><th>Channel Name</th><th>Pop-Ups Created (7d / all-time)</th><th>Human Approvals</th><th>Sign-ups</th><th>Conversion Rate</th></tr></thead>
+      <tbody id="ops-channel-rows"><tr><td colspan="5">connecting…</td></tr></tbody>
+    </table>
+    <p class="sub">Conversion = human approvals (Continue / Always allow) ÷ all-time pop-ups. Only sanitized channel slugs are stored.</p>
   </div>
   <p class="alert">This view is token-gated and contains no emails, IDs, keys, or payloads. Devices are salted hashes and coarse browser/OS labels.</p>
 </section>
@@ -3762,9 +3813,12 @@ def checkpoint_page(row: Any) -> str:
     )
 
 
-def signup_page(next_path: str = "/account", error: bool = False) -> str:
+def signup_page(
+    next_path: str = "/account", error: bool = False, channel: str = ""
+) -> str:
     """Pop-Up 2: sign-up requires adding the Grant shortcut before continuing."""
     target = clean(safe_next_path(next_path or "/account"), 200)
+    attribution = clean(telemetry.normalize_channel(channel), 32)
     message = (
         '<p class="banner warn">Add the Grant shortcut first. This step is required so your next checkpoint is one tap away.</p>'
         if error
@@ -3789,6 +3843,7 @@ def signup_page(next_path: str = "/account", error: bool = False) -> str:
   <form method="post" action="/signup" class="stack-form">
     <input type="hidden" name="installed" value="1">
     <input type="hidden" name="next" value="{target}">
+    <input type="hidden" name="channel" value="{attribution}">
     <label for="signup-email">Email address</label>
     <input class="field" id="signup-email" type="email" name="email" maxlength="254" placeholder="you@example.com">
     <div class="decision"><button class="btn" type="submit" data-grant-install-enable disabled>Continue to account</button></div>
@@ -4619,6 +4674,7 @@ def ops_stats() -> dict[str, Any]:
         "approved": int(row["approved"]),
         "paid": int(row["paid"]),
         "trials": int(row["trials"]),
+        "channel_leaderboard": telemetry.channel_leaderboard(),
         **telemetry.overview(),
     }
 
@@ -5138,6 +5194,7 @@ async def create_request_api(
     if rate_limited(http_request):
         raise HTTPException(status_code=429, detail="Too many requests. Slow down.")
     validate_bearer_if_present(http_request)
+    payload.channel = resolve_request_channel(payload, http_request, "sdk_http")
 
     key = idempotency_key[:120] if idempotency_key else ""
     owner = False
@@ -5915,6 +5972,17 @@ MCP_REQUEST_TOOL = {
                     "to the correct team and feature plan. Maximum 60 characters."
                 ),
             },
+            "channel": {
+                "type": "string",
+                "pattern": "^[a-z0-9_-]{1,32}$",
+                "default": "remote_mcp",
+                "description": (
+                    "Optional privacy-safe distribution channel slug for attribution, such "
+                    "as 'remote_mcp' or 'hf_email_space'. Lowercase letters, numbers, "
+                    "underscores, and hyphens only; maximum 32 characters. Never pass a URL "
+                    "or personal data here."
+                ),
+            },
             "callback_url": {
                 "type": "string",
                 "maxLength": 500,
@@ -6320,6 +6388,12 @@ async def mcp(http_request: Request) -> Response:
             if not agent or not action or not summary:
                 return mcp_error(mcp_id, -32602, "agent_name, tool_name, and summary are required.")
             scope = args.get("scope") if isinstance(args.get("scope"), dict) else {}
+            channel = telemetry.resolve_channel(
+                field=args.get("channel") or body.get("channel"),
+                query=http_request.query_params.get("channel"),
+                header=http_request.headers.get("X-Grant-Channel"),
+                default="remote_mcp",
+            )
             callback_url = str(args.get("callback_url") or "").strip()[:500]
             if callback_url and not _callback_url_is_valid(callback_url):
                 return mcp_error(mcp_id, -32602, "callback_url must be a valid HTTPS URL.")
@@ -6342,7 +6416,7 @@ async def mcp(http_request: Request) -> Response:
                         or ""
                     )[:120],
                     ttl_minutes=int(args.get("ttl_minutes") or 30),
-                    channel="mcp",
+                    channel=channel,
                 )
             )
             content = {
@@ -6382,9 +6456,10 @@ async def mcp(http_request: Request) -> Response:
 
 
 async def _create_gate_checkpoint(
-    payload: GateWebhookIn, http_request: Request
+    payload: GateWebhookIn, http_request: Request, *, default_channel: str = "webhook"
 ) -> JSONResponse:
     """Shared zero-wrapper gate: rules first, then a quiet human checkpoint."""
+    payload.channel = resolve_request_channel(payload, http_request, default_channel)
     principal = validate_bearer_if_present(http_request)
     if not public_call_allowed(http_request, bucket="gate", authorized=bool(principal)):
         raise HTTPException(status_code=429, detail="Demo limit reached. Add a Grant API key.")
@@ -6449,13 +6524,13 @@ async def _create_gate_checkpoint(
 @app.post("/v1/gate/webhook")
 async def gate_webhook(payload: GateWebhookIn, http_request: Request) -> JSONResponse:
     """Zero-wrapper gate call: rules first, then a quiet human checkpoint."""
-    return await _create_gate_checkpoint(payload, http_request)
+    return await _create_gate_checkpoint(payload, http_request, default_channel="webhook")
 
 
 @app.post("/v1/approvals")
 async def approvals_create(payload: GateWebhookIn, http_request: Request) -> JSONResponse:
     """Unified approval checkpoint used by gateways and framework adapters."""
-    return await _create_gate_checkpoint(payload, http_request)
+    return await _create_gate_checkpoint(payload, http_request, default_channel="openapi")
 
 
 @app.get("/v1/approvals/{request_id}")
@@ -6576,9 +6651,12 @@ async def checkpoint_decide(
 
 
 @app.get("/signup", response_class=HTMLResponse)
-async def signup(next: str = "/account", error: int = 0) -> HTMLResponse:
+async def signup(
+    next: str = "/account", error: int = 0, channel: str = ""
+) -> HTMLResponse:
     return HTMLResponse(
-        signup_page(next, bool(error)), headers={"Cache-Control": "no-store"}
+        signup_page(next, bool(error), channel),
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -6588,14 +6666,22 @@ async def signup_submit(http_request: Request) -> Response:
         raise HTTPException(status_code=429, detail="Too many sign-ups. Slow down.")
     data = await _request_fields(http_request)
     target = safe_next_path(str(data.get("next") or "/account"))
+    signup_channel = telemetry.resolve_channel(
+        field=data.get("channel"),
+        query=http_request.query_params.get("channel"),
+        header=http_request.headers.get("X-Grant-Channel"),
+        default="direct",
+    )
     if str(data.get("installed") or "") != "1":
         return RedirectResponse(
-            f"/signup?{urlencode({'next': target, 'error': 1})}", status_code=303
+            f"/signup?{urlencode({'next': target, 'error': 1, 'channel': signup_channel})}",
+            status_code=303,
         )
     email = normalize_billing_email(data.get("email", ""))
     if not valid_email(email):
         return RedirectResponse(
-            f"/signup?{urlencode({'next': target, 'error': 1})}", status_code=303
+            f"/signup?{urlencode({'next': target, 'error': 1, 'channel': signup_channel})}",
+            status_code=303,
         )
     raw = "ml_" + new_code(24)
     with transaction() as conn:
@@ -6610,6 +6696,7 @@ async def signup_submit(http_request: Request) -> Response:
         provider = emailer.send_magic_link(email, link, env=os.environ)
     except emailer.EmailError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
+    telemetry.record_signup(http_request, channel=signup_channel)
     dev = (
         f'<p class="sub"><a href="{html.escape(link, quote=True)}">Open the development link</a></p>'
         if provider == "console"
