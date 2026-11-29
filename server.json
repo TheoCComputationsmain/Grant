@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.TheoCComputationsmain/grant-consent",
   "title": "Grant · Human-in-the-loop approvals",
-  "description": "Zero-custody human approval checkpoints for AI agents.",
+  "description": "Zero-custody human-in-the-loop approvals for AI agents, including Atomic Multi-Agent Escrow, Affect Engine, and Robotics Physical-OS Safety Bus.",
   "websiteUrl": "https://grant-approve.vercel.app",
   "icons": [
     {
@@ -15,7 +15,7 @@
     "url": "https://github.com/TheoCComputationsmain/Grant",
     "source": "github"
   },
-  "version": "1.0.0",
+  "version": "2.0.0",
   "remotes": [
     {
       "type": "streamable-http",
