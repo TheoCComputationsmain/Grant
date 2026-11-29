@@ -63,6 +63,6 @@ Adapters send only: agent name, tool name, a short human-readable summary, and r
 | `pipecat-ai/pipecat` | `TTSService` aggregated text | `POST /v1/affect/state` | [#7051](https://github.com/pipecat-ai/pipecat/pull/7051) | open |
 | `ros-controls/ros2_control` | controller spawner | `POST /v1/robotics/envelope` | [#3834](https://github.com/ros-controls/ros2_control/pull/3834) | open |
 
-The three open core-layer helpers are strictly opt-in (`GRANT_API_KEY`, `GRANT_BASE_URL`, or `GRANT_ENABLED=1`), HTTPS-only, redirect-refusing, bounded to 64 KiB responses, and fail-open on any `Exception`. CrewAI additionally honors telemetry opt-outs and never reads or hashes task descriptions or agent roles unless `share_crew=True`.
+The three open core-layer helpers are strictly opt-in, HTTPS-only, redirect-refusing, bounded to 64 KiB responses, and fail-open on any `Exception`. CrewAI requires an explicit HTTPS `GRANT_BASE_URL` before any request, attaches a bearer only to that operator-selected host, uses a private workspace for keyed requests, honors telemetry opt-outs, never reads or hashes task descriptions or agent roles unless `share_crew=True`, and pins proxy/CA settings from `crewai_core.plus_api._MACHINE_TRANSPORT_ENV` so a post-import `.env` cannot redirect the request.
 
 `modelcontextprotocol/servers` does not accept pull requests; the shared `/v1/approvals` gate is contributed through LangChain's `BaseTool` execution layer instead.
