@@ -1,0 +1,41 @@
+{
+  "name": "n8n-nodes-grant",
+  "version": "1.0.0",
+  "description": "Native n8n community node for Grant human approvals, atomic multi-agent escrow, affect anti-manipulation checks, and robotics safety envelopes.",
+  "keywords": [
+    "n8n-community-node-package",
+    "n8n",
+    "grant",
+    "human-in-the-loop",
+    "approval",
+    "escrow",
+    "robotics"
+  ],
+  "license": "MIT",
+  "main": "dist/nodes/Grant/Grant.node.js",
+  "types": "dist/nodes/Grant/Grant.node.d.ts",
+  "engines": {
+    "node": ">=20.15"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "n8n": {
+    "n8nNodesApiVersion": 1,
+    "nodes": [
+      "dist/nodes/Grant/Grant.node.js"
+    ]
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json --watch",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "n8n-workflow": "^2.49.6",
+    "typescript": "^5.9.3"
+  }
+}

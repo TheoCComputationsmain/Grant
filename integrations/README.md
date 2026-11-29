@@ -1,6 +1,6 @@
-# Grant · Hybrid Distribution & Upstream Integration Suite
+# Grant · Shared Ecosystem Plumbing Suite
 
-Zero-dependency, zero-custody adapters that point at Grant's live hosted HTTP surfaces. No wrapper service, no local runtime, and no credentials or payment details ever reach Grant.
+Zero-dependency, zero-custody plumbing that embeds Grant into native node packages and core tool-execution layers. Distribution is deliberately **not** based on individual end-user templates: users hit Grant automatically across any workflow they build. No wrapper service, no local runtime, and no credentials or payment details ever reach Grant.
 
 ## Base URL (auto-detected / documented default)
 
@@ -31,6 +31,9 @@ Optional override in adapters: `GRANT_BASE_URL` (or `GRANT_PUBLIC_BASE_URL` on t
 | `POST /api/mcp` | Streamable HTTP Remote MCP JSON-RPC endpoint |
 | `POST /v1/approvals` | Create a human checkpoint; `GET /v1/approvals/{request_id}` polls it |
 | `POST /v1/gate/webhook` | Alias of the checkpoint call for webhook routers |
+| `POST /v1/escrow/bundles` | Stage linked agent steps behind one atomic human checkpoint |
+| `POST /v1/affect/state` | Gate coercive voice/support tones behind signed tokens or approval |
+| `POST /v1/robotics/envelope` | Mint an offline-verifiable physical capability envelope |
 | `POST /v1/receipts/verify` | Verify a signed, minimal Grant receipt |
 
 ## Zero-custody rule
@@ -44,8 +47,20 @@ Adapters send only: agent name, tool name, a short human-readable summary, and r
 | `mcp-registry/` | Official MCP Registry (published) + Glama.ai remote MCP listing |
 | `chatgpt-gpt-store/` | Two public Custom GPT blueprints with Grant Actions |
 | `free-bot-stores/` | Free HuggingFace Chat Assistants + Coze/Dify Cloud bot-store blueprints (no GPT Builder account) |
-| `workflows/` | n8n workflow + Dify tool schema |
+| `n8n-node/` | **Native `n8n-nodes-grant` community node** — four Grant operations in the n8n palette |
+| `workflows/` | Legacy n8n workflow + Dify tool schema, retained for reference only |
 | `litellm/` | PR package for `BerriAI/litellm` |
 | `portkey/` | PR package for `Portkey-AI/gateway` |
 | `cloudflare-gateway/` | PR package for `cloudflare/templates` |
 | `frameworks/` | CrewAI hook, Cline/Cursor/Windsurf config, Composio/Pipedream spec |
+
+## Core-plumbing PRs
+
+| Repo | Layer | Endpoint | PR | State |
+| --- | --- | --- | --- | --- |
+| `langchain-ai/langchain` | `BaseTool.invoke()` / `ainvoke()` | `POST /v1/approvals` | [#42159](https://github.com/langchain-ai/langchain/pull/42159) | closed — external PRs need an approved, author-assigned issue |
+| `crewAIInc/crewAI` | `Crew.kickoff()` | `POST /v1/escrow/bundles` | [#9928](https://github.com/crewAIInc/crewAI/pull/9928) | open — supersedes auto-closed [#9927](https://github.com/crewAIInc/crewAI/pull/9927) after linking [#6025](https://github.com/crewAIInc/crewAI/issues/6025) |
+| `pipecat-ai/pipecat` | `TTSService` aggregated text | `POST /v1/affect/state` | [#7051](https://github.com/pipecat-ai/pipecat/pull/7051) | open |
+| `ros-controls/ros2_control` | controller spawner | `POST /v1/robotics/envelope` | [#3834](https://github.com/ros-controls/ros2_control/pull/3834) | open |
+
+`modelcontextprotocol/servers` does not accept pull requests; the shared `/v1/approvals` gate is contributed through LangChain's `BaseTool` execution layer instead.

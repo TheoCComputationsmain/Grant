@@ -205,6 +205,16 @@ No SDK is required for these surfaces, and they send permissive CORS headers:
 
 Without an `Authorization` header these integration endpoints run in demo mode: **20 requests/hour per hashed IP** (`GRANT_DEMO_LIMIT_PER_HOUR`). A valid `Authorization: Bearer gr_live_…` key is exempt from the demo limiter. Raw IPs and callback secrets are never exposed in public docs or logs.
 
+### Native ecosystem plumbing
+
+Distribution is shared plumbing, not individual end-user templates:
+
+- `integrations/n8n-node/` is the zero-runtime-dependency `n8n-nodes-grant` community node. It exposes Human Approval Checkpoint, Atomic Multi-Agent Escrow, Affect Anti-Manipulation Check, and Robotics Safety Envelope directly in the native n8n palette. `npm run build` passes cleanly.
+- Upstream core-layer PRs wire exactly one relevant endpoint each: `/v1/approvals` into LangChain `BaseTool.invoke()`/`ainvoke()`, `/v1/escrow/bundles` into CrewAI `Crew.kickoff()`, `/v1/affect/state` into Pipecat's shared TTS service, and `/v1/robotics/envelope` into the ROS 2 controller spawner.
+- `modelcontextprotocol/servers` does not accept pull requests, so the shared tool-approval gate is contributed through LangChain's `BaseTool` execution layer instead.
+
+All four patches are zero-dependency, send redacted hashes instead of values, and work in demo mode with no API key. At this commit, CrewAI [#9928](https://github.com/crewAIInc/crewAI/pull/9928), Pipecat [#7051](https://github.com/pipecat-ai/pipecat/pull/7051), and ROS 2 [#3834](https://github.com/ros-controls/ros2_control/pull/3834) are open. LangChain [#42159](https://github.com/langchain-ai/langchain/pull/42159) was auto-closed by the repository's approved-issue assignment gate and can be reopened once a maintainer assigns an approved issue.
+
 ---
 
 ## CLI
