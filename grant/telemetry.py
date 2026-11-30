@@ -392,6 +392,114 @@ def _count(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> int:
     return int(value or 0)
 
 
+SERVICE_LABELS = {
+    "approval": "Approvals",
+    "escrow": "Escrow",
+    "affect": "Affect",
+    "delegation": "Delegation",
+    "rewind": "Rewind Ctrl+Z",
+}
+
+
+def _table_count(conn: Any, table: str) -> int:
+    """Count one known table, tolerating an older database without it."""
+    try:
+        return _count(conn, f"SELECT COUNT(*) FROM {table}")
+    except Exception:
+        return 0
+
+
+def service_totals() -> dict[str, Any]:
+    """Real-time, all-time cumulative counts for all five Grant services.
+
+    Every count comes directly from the durable service tables, so a committed
+    write is visible on the next ``/stats.json`` or ``/ops.json`` read. There is
+    no time window, response cache, or synthetic traffic in these totals.
+    """
+    main = _main()
+    with closing(main.db()) as conn:
+        approvals = _table_count(conn, "approval_requests")
+        bundles = _table_count(conn, "escrow_bundles")
+        steps = _table_count(conn, "escrow_steps")
+        affect = _table_count(conn, "affect_states")
+        delegation = _table_count(conn, "delegation_tokens")
+        ledgers = _table_count(conn, "rewind_ledgers")
+        events = _table_count(conn, "rewind_events")
+        receipts = _table_count(conn, "rewind_receipts")
+
+    # Backwards compatibility: an older database may still have receipts only.
+    # The migration backfills ledgers/events; this keeps historical totals
+    # visible until that migration has run.
+    if ledgers == 0 and receipts:
+        ledgers = receipts
+    if events == 0 and receipts:
+        events = receipts
+
+    escrow = bundles + steps
+    rewind = ledgers + events
+    combined = approvals + escrow + affect + delegation + rewind
+    counts = {
+        "approval": approvals,
+        "escrow": escrow,
+        "affect": affect,
+        "delegation": delegation,
+        "rewind": rewind,
+    }
+    services: dict[str, dict[str, Any]] = {
+        "approval": {
+            "label": SERVICE_LABELS["approval"],
+            "count": approvals,
+            "approvals": approvals,
+            "source_tables": ["approval_requests"],
+        },
+        "escrow": {
+            "label": SERVICE_LABELS["escrow"],
+            "count": escrow,
+            "bundles": bundles,
+            "steps": steps,
+            "source_tables": ["escrow_bundles", "escrow_steps"],
+        },
+        "affect": {
+            "label": SERVICE_LABELS["affect"],
+            "count": affect,
+            "states": affect,
+            "source_tables": ["affect_states"],
+        },
+        "delegation": {
+            "label": SERVICE_LABELS["delegation"],
+            "count": delegation,
+            "tokens": delegation,
+            "source_tables": ["delegation_tokens"],
+        },
+        "rewind": {
+            "label": SERVICE_LABELS["rewind"],
+            "count": rewind,
+            "ledgers": ledgers,
+            "events": events,
+            "source_tables": ["rewind_ledgers", "rewind_events"],
+        },
+    }
+    return {
+        "all_time": True,
+        "window": "all_time",
+        "realtime": True,
+        "combined_total": combined,
+        "total_all_time": combined,
+        "all_time_total": combined,
+        "total": combined,
+        "approvals": approvals,
+        "escrow": escrow,
+        "affect": affect,
+        "delegation": delegation,
+        "rewind": rewind,
+        "rewind_ctrl_z": rewind,
+        "services": services,
+        "service_breakdown": services,
+        "service_counts": dict(counts),
+        "service_totals": dict(counts),
+    }
+
+
 def overview() -> dict[str, Any]:
     """Live reach metrics. Publicly safe: counts and coarse device labels only."""
     main = _main()

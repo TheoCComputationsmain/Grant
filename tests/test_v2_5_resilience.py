@@ -11,6 +11,7 @@ os.environ.setdefault("GRANT_RATE_LIMIT_PER_MIN", "0")
 os.environ.setdefault("GRANT_SIGNING_SECRET", "v25-test-signing-secret-not-for-production")
 os.environ.setdefault("GRANT_PUBLIC_BASE_URL", "https://grant.test")
 os.environ.setdefault("GRANT_GATEWAY_WAIT_SECONDS", "0")
+os.environ.setdefault("GRANT_OPS_TOKEN", "v25-telemetry-test-token-not-for-production")
 
 import pytest
 from fastapi.testclient import TestClient
@@ -447,3 +448,122 @@ def test_mcp_can_emit_auto_repair_blueprint(api, anonymous_ip):
     assert "error" not in repair, repair
     assert repair["result"]["repair_plan"]["repair_plan"]
     assert repair["result"]["signed_receipt"]
+
+
+def test_all_time_service_totals_update_immediately_with_no_store(
+    api, anonymous_ip, monkeypatch
+):
+    token = "v25-telemetry-" + uuid.uuid4().hex
+    monkeypatch.setattr(main, "OPS_TOKEN", token)
+    ops_headers = {"x-grant-ops-token": token}
+
+    before_stats = api.get("/stats.json")
+    before_ops = api.get("/ops.json", headers=ops_headers)
+    assert before_stats.status_code == 200
+    assert before_ops.status_code == 200
+    assert before_stats.headers["cache-control"] == main.NO_STORE_CACHE_CONTROL
+    assert before_ops.headers["cache-control"] == main.NO_STORE_CACHE_CONTROL
+    stats_before = before_stats.json()
+    ops_before = before_ops.json()
+
+    org = "v25_" + uuid.uuid4().hex[:8]
+    auth = bearer(org, "pro")
+
+    approval = api.post(
+        "/v1/approvals",
+        json={
+            "agent": "telemetry-agent",
+            "action": "send_note",
+            "summary": "All-time telemetry approval",
+            "scope": {"note": "summary"},
+            "workspace": org,
+        },
+    )
+    assert approval.status_code in {201, 202}, approval.text
+
+    escrow = api.post(
+        "/v1/escrow/bundles",
+        json={
+            "title": "Telemetry escrow",
+            "workspace": org,
+            "steps": [
+                {
+                    "agent": "planner",
+                    "action": "freeze_plan",
+                    "summary": "Freeze one plan",
+                    "scope_hash": "telemetry-plan",
+                }
+            ],
+        },
+        headers=auth,
+    )
+    assert escrow.status_code == 201, escrow.text
+
+    affect = api.post(
+        "/v1/affect/state",
+        json={
+            "agent": "support-agent",
+            "tone": "de-escalating",
+            "intensity": 0.4,
+            "context_summary": "Telemetry affect state",
+            "workspace": org,
+        },
+        headers=auth,
+    )
+    assert affect.status_code == 200, affect.text
+
+    delegation = api.post(
+        "/v1/delegation/mint",
+        json={
+            "parent_agent": "planner-agent",
+            "child_agent": "research-subagent",
+            "allowed_actions": ["search_docs"],
+            "max_spend_usd": 2.0,
+            "max_depth": 1,
+            "ttl_minutes": 30,
+            "workspace": org,
+        },
+        headers=auth,
+    )
+    assert delegation.status_code == 201, delegation.text
+
+    rewind_body = rewind_payload("All-time telemetry rewind")
+    rewind_body["workspace"] = org
+    rewind = api.post(
+        "/v1/rewind/preview", json=rewind_body, headers=auth
+    )
+    assert rewind.status_code == 201, rewind.text
+
+    after_stats = api.get("/stats.json")
+    after_ops = api.get("/ops.json", headers=ops_headers)
+    assert after_stats.headers["cache-control"] == main.NO_STORE_CACHE_CONTROL
+    assert after_ops.headers["cache-control"] == main.NO_STORE_CACHE_CONTROL
+    stats_after = after_stats.json()
+    ops_after = after_ops.json()
+
+    # One approval row, one bundle + one step, one affect row, one delegation
+    # row, and one rewind ledger + preview event: no synthetic traffic.
+    expected_delta = {
+        "approvals": 1,
+        "escrow": 2,
+        "affect": 1,
+        "delegation": 1,
+        "rewind": 2,
+    }
+    for body_before, body_after in ((stats_before, stats_after), (ops_before, ops_after)):
+        assert body_after["all_time"] is True
+        assert body_after["window"] == "all_time"
+        for key, delta in expected_delta.items():
+            assert body_after[key] == body_before[key] + delta, key
+        assert body_after["combined_total"] == (
+            body_before["combined_total"] + sum(expected_delta.values())
+        )
+        assert body_after["total_all_time"] == body_after["combined_total"]
+        assert body_after["services"]["escrow"]["source_tables"] == [
+            "escrow_bundles",
+            "escrow_steps",
+        ]
+        assert body_after["services"]["rewind"]["source_tables"] == [
+            "rewind_ledgers",
+            "rewind_events",
+        ]

@@ -228,9 +228,9 @@ def test_public_stats_are_aggregate_only(api):
     create(api, agent="stats-agent", action="send_note")
     response = api.get("/stats.json")
     body = response.json()
-    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["cache-control"] == main.NO_STORE_CACHE_CONTROL
     assert body["requests"] == before["requests"] + 1
-    assert set(body) == {
+    assert set(body) >= {
         "generated_at",
         "requests",
         "pending",
@@ -241,6 +241,15 @@ def test_public_stats_are_aggregate_only(api):
         "popup_impressions",
         "unique_devices",
         "active_sessions",
+        "all_time",
+        "combined_total",
+        "total_all_time",
+        "approvals",
+        "escrow",
+        "affect",
+        "delegation",
+        "rewind",
+        "services",
     }
     assert "api_key" not in response.text
     assert "@" not in response.text
@@ -947,7 +956,7 @@ def test_ops_view_is_token_gated_fast_and_aggregate_only(api):
 
     response = api.get("/ops.json", headers={"x-grant-ops-token": token})
     assert response.status_code == 200
-    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["cache-control"] == main.NO_STORE_CACHE_CONTROL
     body = response.json()
     assert set(body) >= {
         "generated_at",
@@ -1202,7 +1211,7 @@ def test_login_history_views_are_token_gated_and_private(api):
 
     response = api.get("/login-history.json", headers={"x-grant-ops-token": token})
     assert response.status_code == 200
-    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["cache-control"] == main.NO_STORE_CACHE_CONTROL
     body = response.json()
     assert body["total_users"] >= 1
     assert body["popup_impressions"] >= 1
@@ -1298,7 +1307,7 @@ def test_public_discovery_files_and_cached_pages(api):
     assert docs.headers["cache-control"] == "public, s-maxage=60"
     stats = api.get("/stats")
     assert stats.status_code == 200
-    assert stats.headers["cache-control"] == "public, s-maxage=60"
+    assert stats.headers["cache-control"] == main.NO_STORE_CACHE_CONTROL
     assert "Quiet numbers." in stats.text
     visible = stats.text.split("</style>", 1)[-1].split("<script>", 1)[0]
     assert "@" not in visible

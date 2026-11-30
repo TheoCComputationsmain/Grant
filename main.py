@@ -243,6 +243,37 @@ _V2_SQLITE_SCHEMA = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS rewind_ledgers (
+        id TEXT PRIMARY KEY,
+        receipt_id TEXT NOT NULL UNIQUE,
+        workspace TEXT NOT NULL,
+        service_type TEXT NOT NULL,
+        action TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS rewind_events (
+        id TEXT PRIMARY KEY,
+        receipt_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        workspace TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_rewind_ledger_receipt ON rewind_ledgers(receipt_id)",
+    "CREATE INDEX IF NOT EXISTS idx_rewind_ledger_workspace ON rewind_ledgers(workspace, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_rewind_events_receipt ON rewind_events(receipt_id)",
+    "CREATE INDEX IF NOT EXISTS idx_rewind_events_type ON rewind_events(event_type, created_at DESC)",
+    "INSERT OR IGNORE INTO rewind_ledgers (id, receipt_id, workspace, service_type, action, status, created_at, updated_at) "
+    "SELECT id, id, workspace, service_type, action, status, created_at, created_at "
+    "FROM rewind_receipts",
+    "INSERT OR IGNORE INTO rewind_events (id, receipt_id, event_type, workspace, created_at) "
+    "SELECT 'rwd_ledger_' || id, id, 'preview', workspace, created_at "
+    "FROM rewind_receipts",
+    """
     CREATE TABLE IF NOT EXISTS resilience_rate_limits (
         identity_hash TEXT NOT NULL,
         bucket TEXT NOT NULL,
@@ -750,6 +781,19 @@ app = FastAPI(
 )
 
 
+NO_STORE_CACHE_CONTROL = "no-store, no-cache, must-revalidate, max-age=0"
+NO_STORE_EXACT_PATHS = frozenset(
+    {
+        "/stats",
+        "/stats.json",
+        "/ops",
+        "/ops.json",
+        "/login-history",
+        "/login-history.json",
+    }
+)
+
+
 CORS_PUBLIC_PATHS = (
     "/v1/requests",
     "/v1/rewind/preview",
@@ -814,7 +858,10 @@ async def polish_headers(request: Request, call_next):
             "Content-Type, Authorization, Idempotency-Key, X-Grant-Request-Id"
         )
         response.headers["access-control-max-age"] = "600"
-    if "cache-control" not in response.headers:
+    if request.url.path in NO_STORE_EXACT_PATHS:
+        # Stats, ops, and login history must always come straight from Postgres.
+        response.headers["cache-control"] = NO_STORE_CACHE_CONTROL
+    elif "cache-control" not in response.headers:
         response.headers["cache-control"] = "no-store"
     response.headers["content-security-policy"] = (
         "default-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -2534,6 +2581,65 @@ def _minutes_after(stamp: Any, minutes: int) -> str:
         return iso_plus(minutes)
 
 
+def _upsert_rewind_ledger(
+    conn: Any,
+    *,
+    receipt_id: str,
+    workspace: str,
+    service_type: str,
+    action: str,
+    status: str,
+    created_at: str,
+) -> None:
+    """Mirror a receipt into the countable, all-time rewind ledger."""
+    safe_id = str(receipt_id)[:120]
+    conn.execute(
+        "INSERT INTO rewind_ledgers "
+        "(id, receipt_id, workspace, service_type, action, status, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+        (
+            safe_id,
+            safe_id,
+            safe_org_id(workspace),
+            str(service_type)[:40],
+            safe_identifier(action, 120),
+            str(status)[:40],
+            created_at,
+            created_at,
+        ),
+    )
+
+
+def _record_rewind_event(
+    conn: Any,
+    *,
+    receipt_id: str,
+    event_type: str,
+    workspace: str,
+    status: str = "",
+    created_at: str = "",
+) -> None:
+    """Record one observable rewind action; event ids make retries idempotent."""
+    safe_id = str(receipt_id)[:120]
+    stamp = str(created_at or iso())[:40]
+    conn.execute(
+        "INSERT INTO rewind_events (id, receipt_id, event_type, workspace, created_at) "
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+        (
+            f"rwd_event_{safe_id}_{str(event_type)[:24]}"[:200],
+            safe_id,
+            str(event_type)[:24],
+            safe_org_id(workspace),
+            stamp,
+        ),
+    )
+    if status:
+        conn.execute(
+            "UPDATE rewind_ledgers SET status = ?, updated_at = ? WHERE receipt_id = ?",
+            (str(status)[:40], stamp, safe_id),
+        )
+
+
 def expire_rewind_if_needed(row: Any) -> Any:
     if row and row["status"] == "previewed" and past_expiry(row["expires_at"]):
         with transaction() as conn:
@@ -2541,6 +2647,13 @@ def expire_rewind_if_needed(row: Any) -> Any:
                 "UPDATE rewind_receipts SET status = 'expired' "
                 "WHERE id = ? AND status = 'previewed'",
                 (row["id"],),
+            )
+            _record_rewind_event(
+                conn,
+                receipt_id=str(row["id"]),
+                event_type="expired",
+                workspace=str(row["workspace"]),
+                status="expired",
             )
         row = get_rewind_row(str(row["id"]))
     return row
@@ -2596,6 +2709,22 @@ def create_rewind_preview(payload: RewindPreviewIn) -> dict[str, Any]:
                 expires,
                 canonical_json(compiled),
             ),
+        )
+        _upsert_rewind_ledger(
+            conn,
+            receipt_id=receipt_id,
+            workspace=owner,
+            service_type=payload.service_type,
+            action=payload.action,
+            status="previewed",
+            created_at=created,
+        )
+        _record_rewind_event(
+            conn,
+            receipt_id=receipt_id,
+            event_type="preview",
+            workspace=owner,
+            created_at=created,
         )
     return rewind_record(get_rewind_row(receipt_id)) or {}
 
@@ -2666,6 +2795,13 @@ def undo_rewind_receipt(receipt_id: str, *, allow_replay: bool = False) -> dict[
                 "UPDATE rewind_receipts SET status = 'expired' WHERE id = ? AND status = 'previewed'",
                 (row["id"],),
             )
+            _record_rewind_event(
+                conn,
+                receipt_id=str(row["id"]),
+                event_type="expired",
+                workspace=str(row["workspace"]),
+                status="expired",
+            )
         return rewind_record(get_rewind_row(receipt_id))
     signed = make_signed_receipt(
         {
@@ -2683,6 +2819,13 @@ def undo_rewind_receipt(receipt_id: str, *, allow_replay: bool = False) -> dict[
             "UPDATE rewind_receipts SET status = 'rewound', rewound_at = ?, undo_receipt = ? "
             "WHERE id = ? AND status = 'previewed'",
             (iso(), signed, row["id"]),
+        )
+        _record_rewind_event(
+            conn,
+            receipt_id=str(row["id"]),
+            event_type="undo",
+            workspace=str(row["workspace"]),
+            status="rewound",
         )
     return rewind_record(get_rewind_row(receipt_id))
 
@@ -2705,6 +2848,13 @@ def emit_auto_repair(receipt_id: str) -> dict[str, Any] | None:
             "algorithm": "HMAC-SHA256",
         }
     )
+    with transaction() as conn:
+        _record_rewind_event(
+            conn,
+            receipt_id=str(row["id"]),
+            event_type="repair",
+            workspace=str(row["workspace"]),
+        )
     return {
         "status": "repair_plan_emitted",
         "receipt_id": str(row["id"]),
@@ -4581,6 +4731,42 @@ def home_page() -> str:
   <p class="lede">When an agent acts on someone’s behalf, Grant appears with one calm question: allow this, or not? No signup to approve. No secrets to install. No friction to trust.</p>
   <div class="cta"><a class="btn" href="/try">Test all five pop-ups</a><a class="btn ghost" href="/docs">Read the 30-second guide</a></div>
 </section>
+<section class="section glass" id="activity">
+  <span class="eyebrow"><span class="dot"></span> Live usage</span>
+  <h2>Real-time, all-time usage.</h2>
+  <p class="sub"><span class="live-dot" id="home-live-dot"></span> Combined service records · no cache · <span id="home-live-stamp">connecting…</span></p>
+  <div class="op-grid">
+    <div class="op-card"><div class="num" id="home-total_all_time">—</div><div class="label">Combined total</div></div>
+    <div class="op-card"><div class="num" id="home-approvals">—</div><div class="label">Approvals</div></div>
+    <div class="op-card"><div class="num" id="home-escrow">—</div><div class="label">Escrow</div></div>
+    <div class="op-card"><div class="num" id="home-affect">—</div><div class="label">Affect</div></div>
+    <div class="op-card"><div class="num" id="home-delegation">—</div><div class="label">Delegation</div></div>
+    <div class="op-card"><div class="num" id="home-rewind">—</div><div class="label">Rewind Ctrl+Z</div></div>
+  </div>
+  <script>
+  (function(){
+    var dot = document.getElementById('home-live-dot');
+    var stamp = document.getElementById('home-live-stamp');
+    function render(body){
+      ['total_all_time','approvals','escrow','affect','delegation','rewind'].forEach(function(key){
+        var node = document.getElementById('home-' + key);
+        if(node && typeof body[key] === 'number'){node.textContent = body[key].toLocaleString();}
+      });
+      if(stamp){stamp.textContent = new Date(body.generated_at).toLocaleTimeString();}
+      if(dot){dot.classList.remove('error');}
+    }
+    function load(){
+      fetch('/stats.json', {cache:'no-store'})
+        .then(function(response){if(!response.ok){throw new Error('stats unavailable');}return response.json();})
+        .then(render)
+        .catch(function(){if(dot){dot.classList.add('error');}if(stamp){stamp.textContent='feed paused';}});
+    }
+    load();
+    setInterval(function(){if(document.visibilityState === 'visible'){load();}}, 15000);
+    document.addEventListener('visibilitychange', function(){if(document.visibilityState === 'visible'){load();}});
+  })();
+  </script>
+</section>
 <section class="section glass" id="services">
   <h2>Five core infrastructure services.</h2>
   <p class="sub">Each service has its own pop-up, its own scope layout, and its own signed receipt. Open any live demo without an account.</p>
@@ -4613,7 +4799,7 @@ Approve once · Always allow · Reject. No account needed.</p>
   <h2>Connect in seconds. Zero install.</h2>
   <p class="sub">Grant is a remote MCP server and a plain OpenAPI 3.1 service. There is no package to install, no SDK to keep in sync, and no credential in your agent’s prompt.</p>
   <div class="connect-grid">
-    <div class="connect-card"><span class="eyebrow">ZERO-INSTALL REMOTE MCP</span><h3>POST /api/mcp</h3><p>Call <span class="mono">tools/list</span> from any MCP client, then invoke approval, escrow, affect, robotics, and rewind tools directly.</p></div>
+    <div class="connect-card"><span class="eyebrow">ZERO-INSTALL REMOTE MCP</span><h3>POST /api/mcp</h3><p>Call <span class="mono">tools/list</span> from any MCP client, then invoke approval, escrow, affect, delegation, and rewind tools directly.</p></div>
     <div class="connect-card"><span class="eyebrow">OPENAPI 3.1</span><h3>GET /openapi.json</h3><p>A hand-written public contract with only consent surfaces, structured errors, and idempotent operations.</p></div>
   </div>
   <pre><code>curl -s __GRANT_BASE__/api/mcp \\
@@ -4638,7 +4824,7 @@ curl -s __GRANT_BASE__/openapi.json</code></pre>
     return page(
         "Grant — consent infrastructure for AI agents",
         body,
-        "Five consent services: approvals, atomic escrow, affect guardrails, robotics safety, and Ctrl+Z rewind.",
+        "Five consent services: approvals, atomic escrow, affect guardrails, sub-agent delegation, and Ctrl+Z rewind.",
     )
 
 
@@ -5760,8 +5946,16 @@ def ops_page() -> str:
 <section class="section glass">
   <span class="eyebrow"><span class="dot"></span> Grant operations</span>
   <h1>User count, live.</h1>
-  <p class="sub"><span class="live-dot" id="ops-dot"></span> Aggregate counts only · updates every 15 seconds · <span id="ops-stamp">connecting…</span> · <a href="/login-history">Login history</a></p>
+  <p class="sub"><span class="live-dot" id="ops-dot"></span> Real-time all-time service records · no cache · updates every 15 seconds · <span id="ops-stamp">connecting…</span> · <a href="/login-history">Login history</a></p>
   <p class="banner warn" id="ops-error" hidden></p>
+  <div class="op-grid">
+    <div class="op-card"><div class="num" id="ops-total_all_time">—</div><div class="label">Combined all-time records</div></div>
+    <div class="op-card"><div class="num" id="ops-approvals">—</div><div class="label">Approvals</div></div>
+    <div class="op-card"><div class="num" id="ops-escrow">—</div><div class="label">Escrow</div></div>
+    <div class="op-card"><div class="num" id="ops-affect">—</div><div class="label">Affect</div></div>
+    <div class="op-card"><div class="num" id="ops-delegation">—</div><div class="label">Delegation</div></div>
+    <div class="op-card"><div class="num" id="ops-rewind">—</div><div class="label">Rewind Ctrl+Z</div></div>
+  </div>
   <div class="op-grid">
     <div class="op-card"><div class="num" id="ops-workspaces">—</div><div class="label">Workspaces</div></div>
     <div class="op-card"><div class="num" id="ops-total_users">—</div><div class="label">Total users</div></div>
@@ -5780,7 +5974,7 @@ def ops_page() -> str:
     <div class="op-card"><div class="label">Device breakdown</div><ul id="ops-device-breakdown" class="device-list"><li>connecting…</li></ul></div>
   </div>
   <div class="op-card" style="margin-top:14px">
-    <div class="label">Channel leaderboard · ranked by pop-ups in the last 7 days</div>
+    <div class="label">Channel leaderboard · 7-day ranking only; service totals above are all-time</div>
     <style>.ops-event-table{width:100%;border-collapse:collapse;margin-top:10px;font-size:.9rem}.ops-event-table th,.ops-event-table td{text-align:left;padding:9px 10px;border-bottom:1px solid rgba(109,32,56,.12)}.ops-event-table th{text-transform:uppercase;letter-spacing:.08em;font-size:.68rem;color:var(--muted)}.ops-event-table td{color:var(--ink)}</style>
     <table class="ops-event-table">
       <thead><tr><th>Channel Name</th><th>Pop-Ups Created (7d / all-time)</th><th>Human Approvals</th><th>Sign-ups</th><th>Conversion Rate</th></tr></thead>
@@ -6404,7 +6598,7 @@ def mcp_setup_page() -> str:
   <h1>One endpoint. No wrapper.</h1>
   <p class="sub">Point any MCP client at <code>{html.escape(base, quote=True)}/api/mcp</code>. Send JSON-RPC over POST with a <code>gr_live_</code> Bearer key, or use the 20-per-hour demo mode without a key.</p>
   <pre><code>{html.escape(snippet, quote=True)}</code></pre>
-  <p class="sub">Methods: <code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>. Tools cover approvals, escrow, affect, robotics, deterministic <code>compile_policy</code>, and <code>preview_rewind</code> → <code>undo_rewind</code> / <code>emit_auto_repair</code>. The machine-readable contract lives at <a href="/openapi.json">/openapi.json</a>.</p>
+  <p class="sub">Methods: <code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>. Tools cover approvals, escrow, affect, sub-agent delegation, deterministic <code>compile_policy</code>, and <code>preview_rewind</code> → <code>undo_rewind</code> / <code>emit_auto_repair</code>. The machine-readable contract lives at <a href="/openapi.json">/openapi.json</a>.</p>
 </section>
 <section class="section glass">
   <span class="eyebrow"><span class="dot"></span> Browser connector</span>
@@ -7157,6 +7351,7 @@ def ops_stats() -> dict[str, Any]:
             "(SELECT COUNT(*) FROM plans WHERE status='trial' AND trial_ends_at >= ?) AS trials",
             (iso(),),
         ).fetchone()
+    service_totals = telemetry.service_totals()
     return {
         "generated_at": iso(),
         "workspaces": int(row["workspaces"]),
@@ -7166,6 +7361,7 @@ def ops_stats() -> dict[str, Any]:
         "paid": int(row["paid"]),
         "trials": int(row["trials"]),
         "channel_leaderboard": telemetry.channel_leaderboard(),
+        **service_totals,
         **telemetry.overview(),
     }
 
@@ -7180,7 +7376,7 @@ async def ops(http_request: Request, token: str = "") -> Response:
             status_code=401,
             headers={"WWW-Authenticate": 'Basic realm="Grant Ops"'},
         )
-    return HTMLResponse(ops_page())
+    return HTMLResponse(ops_page(), headers={"Cache-Control": NO_STORE_CACHE_CONTROL})
 
 
 @app.get("/ops.json")
@@ -7191,7 +7387,7 @@ async def ops_json(http_request: Request, token: str = "") -> JSONResponse:
             detail="Unauthorized.",
             headers={"WWW-Authenticate": 'Basic realm="Grant Ops"'},
         )
-    return JSONResponse(content=ops_stats(), headers={"Cache-Control": "no-store"})
+    return JSONResponse(content=ops_stats(), headers={"Cache-Control": NO_STORE_CACHE_CONTROL})
 
 
 @app.get("/login-history", response_class=HTMLResponse)
@@ -7206,7 +7402,7 @@ async def login_history_view(http_request: Request, token: str = "") -> Response
             status_code=401,
             headers={"WWW-Authenticate": 'Basic realm="Grant Ops"'},
         )
-    return HTMLResponse(login_history_page())
+    return HTMLResponse(login_history_page(), headers={"Cache-Control": NO_STORE_CACHE_CONTROL})
 
 
 @app.get("/login-history.json")
@@ -7220,7 +7416,8 @@ async def login_history_json(
             headers={"WWW-Authenticate": 'Basic realm="Grant Ops"'},
         )
     return JSONResponse(
-        content=login_library.report(limit=limit), headers={"Cache-Control": "no-store"}
+        content=login_library.report(limit=limit),
+        headers={"Cache-Control": NO_STORE_CACHE_CONTROL},
     )
 
 
@@ -7587,12 +7784,14 @@ def stats_snapshot() -> dict[str, Any]:
             "(SELECT COUNT(*) FROM permissions) AS permissions"
         ).fetchone()
     reach = telemetry.overview()
+    services = telemetry.service_totals()
     return {
         "generated_at": iso(),
         "requests": int(row["requests"]),
         "pending": int(row["pending"]),
         "decided": int(row["decided"]),
         "permissions": int(row["permissions"]),
+        **services,
         "total_users": reach["total_users"],
         "unique_humans_reached": reach["unique_humans_reached"],
         "popup_impressions": reach["popup_impressions"],
@@ -7604,25 +7803,34 @@ def stats_snapshot() -> dict[str, Any]:
 def stats_page() -> str:
     data = stats_snapshot()
     cards = (
-        ("total_users", "Workspaces"),
-        ("requests", "Approval requests"),
-        ("decided", "Decisions made"),
-        ("popup_impressions", "Approval windows opened"),
-        ("unique_devices", "Different computers"),
-        ("active_sessions", "Active in the last day"),
+        ("total_all_time", "Combined all-time records"),
+        ("approvals", "Approvals"),
+        ("escrow", "Escrow"),
+        ("affect", "Affect"),
+        ("delegation", "Delegation"),
+        ("rewind", "Rewind Ctrl+Z"),
     )
     cards_html = "".join(
         f'<div class="op-card"><div class="num">{int(data[key])}</div>'
         f'<div class="label">{label}</div></div>'
         for key, label in cards
     )
+    breakdown_html = "".join(
+        "<li><strong>{}</strong> · {} records · <code>{}</code></li>".format(
+            clean(item["label"], 40),
+            int(item["count"]),
+            clean(", ".join(item["source_tables"]), 160),
+        )
+        for item in data["services"].values()
+    )
     body = header() + f"""
 <section class="section glass">
   <span class="eyebrow"><span class="dot"></span> Grant activity</span>
   <h1>Quiet numbers.</h1>
-  <p class="sub">Only totals. No names, emails, or approval details are ever published. Updated {clean(data['generated_at'], 40)}.</p>
+  <p class="sub">Real-time, all-time cumulative records across all five services. No names, emails, or approval details are ever published. Updated {clean(data['generated_at'], 40)}.</p>
   <div class="op-grid">{cards_html}</div>
-  <p class="alert">Counts refresh at most once a minute. For the raw totals, use <a href="/stats.json">the numbers feed</a>.</p>
+  <ul class="device-list" style="margin-top:16px">{breakdown_html}</ul>
+  <p class="alert">No cache and no 7-day window: every read goes straight to the durable record tables. For the raw totals, use <a href="/stats.json">the numbers feed</a>.</p>
 </section>
 """
     return page("Grant activity", body, "Public aggregate activity totals for Grant.")
@@ -7630,12 +7838,12 @@ def stats_page() -> str:
 
 @app.get("/stats", response_class=HTMLResponse)
 async def stats() -> HTMLResponse:
-    return HTMLResponse(stats_page(), headers={"Cache-Control": "public, s-maxage=60"})
+    return HTMLResponse(stats_page(), headers={"Cache-Control": NO_STORE_CACHE_CONTROL})
 
 
 @app.get("/stats.json")
 async def stats_json() -> JSONResponse:
-    return JSONResponse(content=stats_snapshot(), headers={"Cache-Control": "no-store"})
+    return JSONResponse(content=stats_snapshot(), headers={"Cache-Control": NO_STORE_CACHE_CONTROL})
 
 
 @app.post("/v1/a2a/gate")
