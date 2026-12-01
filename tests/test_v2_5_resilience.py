@@ -418,8 +418,9 @@ def test_v25_metadata_and_mcp_tools_are_published(api):
 
     root = Path(__file__).resolve().parents[1]
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "2.5.1"
+    assert server["version"] == "2.5.2"
     assert len(server["description"]) <= 100
+    # Registry-only bump: app/package metadata stays on 2.5.1 until the next release.
     assert 'version = "2.5.1"' in (root / "pyproject.toml").read_text(encoding="utf-8")
 
     listing = api.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})

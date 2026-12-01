@@ -2219,6 +2219,8 @@ def test_checkpoint_and_public_receipt_are_signed_and_private(api):
     assert receipt.status_code == 200
     assert "Signature verified" in receipt.text
     assert "Get Your Free API Key →" in receipt.text
+    assert "Meet Mira" in receipt.text
+    assert "https://mira-worker.vercel.app" in receipt.text
     assert WATERMARK in receipt.text
     assert PRIVACY_LINE in receipt.text
     assert "hidden@example.test" not in receipt.text

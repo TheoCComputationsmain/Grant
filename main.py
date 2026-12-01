@@ -6580,6 +6580,13 @@ def receipt_page(row: Any, verified: bool, payload: dict[str, Any] | None) -> st
   </div>
   <p class="watermark">● Protected by Grant · Zero-custody consent infrastructure</p>
 </section>
+<section class="receipt-cta" aria-label="Meet Mira">
+  <span class="eyebrow"><span class="dot"></span> Meet Mira</span>
+  <h2 style="margin:.45rem 0 .5rem">An always-on worker behind the same quiet gate.</h2>
+  <p class="sub">Mira is a calm digital worker that watches, replies, and follows up while your device is off. Every sensitive action comes back to Grant for your approval — and leaves a signed receipt like this one.</p>
+  <p><a class="btn" href="https://mira-worker.vercel.app?from=grant-receipt">Meet Mira →</a> <a class="btn ghost" href="https://mira-worker.vercel.app/pricing?from=grant-receipt">See Mira plans</a></p>
+  <p class="watermark">Mira never holds card data, passwords, or secrets.</p>
+</section>
 """
     return page("Grant receipt", body, "A signed, privacy-preserving receipt for one agent decision.", private=True)
 
