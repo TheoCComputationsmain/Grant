@@ -444,7 +444,7 @@ def test_gateway_receipt_is_scope_and_gateway_bound(api, fake_upstream):
 def test_sdk_imports_without_third_party_dependencies():
     import grant
 
-    assert grant.__version__ == "2.5.1"
+    assert grant.__version__ == "2.5.3"
     assert callable(grant.Grant)
     assert callable(grant.Grant().request)
 
@@ -1975,6 +1975,8 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         "request_affect_state",
         "mint_subagent_delegation",
         "verify_subagent_delegation",
+        "sign_agent_handoff",
+        "verify_agent_handoff",
         "compile_policy",
         "preview_rewind",
         "undo_rewind",
@@ -1998,6 +2000,7 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
             "request_affect_state",
             "mint_subagent_delegation",
             "verify_subagent_delegation",
+            "sign_agent_handoff",
             "preview_rewind",
         }:
             assert annotations["readOnlyHint"] is False

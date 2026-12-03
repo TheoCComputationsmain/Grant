@@ -321,6 +321,27 @@ _V2_SQLITE_SCHEMA = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_delegation_workspace ON delegation_tokens(workspace, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_delegation_parent ON delegation_tokens(parent_id, record_type)",
+    """
+    CREATE TABLE IF NOT EXISTS agent_handoffs (
+        id TEXT PRIMARY KEY,
+        workspace TEXT NOT NULL,
+        agent_identity_id TEXT NOT NULL,
+        from_agent TEXT NOT NULL,
+        to_agent TEXT NOT NULL,
+        scope_digest TEXT NOT NULL,
+        hmac_signature TEXT NOT NULL,
+        receipt_token TEXT NOT NULL,
+        parent_handoff_id TEXT NOT NULL,
+        allowed_actions_json TEXT NOT NULL,
+        max_spend_usd REAL NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_agent_handoffs_workspace ON agent_handoffs(workspace, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_agent_handoffs_parent ON agent_handoffs(parent_handoff_id)",
+    "CREATE INDEX IF NOT EXISTS idx_agent_handoffs_identity ON agent_handoffs(agent_identity_id, created_at DESC)",
 )
 
 
@@ -772,7 +793,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Grant",
-    version="2.5.1",
+    version="2.5.3",
     description="Consent infrastructure for AI agents. One link. One decision. Full audit.",
     lifespan=lifespan,
     docs_url=None,
@@ -1256,6 +1277,35 @@ class DelegationVerifyIn(BaseModel):
     spend_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
     depth: int = Field(default=0, ge=0, le=64)
     workspace: str = Field(default="public", max_length=60)
+
+
+class AgentHandoffSignIn(BaseModel):
+    """Sign an agent identity and a tamper-proof handoff receipt for one transfer of work."""
+
+    from_agent: str = Field(min_length=1, max_length=120)
+    to_agent: str = Field(min_length=1, max_length=120)
+    allowed_actions: list[str] = Field(default_factory=list, max_length=32)
+    max_spend_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
+    ttl_minutes: int = Field(default=30, ge=1, le=10_080)
+    workspace: str = Field(default="public", max_length=60)
+    scope: dict[str, Any] = Field(default_factory=dict)
+    scope_digest: str = Field(default="", max_length=128)
+    parent_handoff_id: str = Field(default="", max_length=120)
+    parent_token: str = Field(default="", max_length=8192)
+
+
+class AgentHandoffVerifyIn(BaseModel):
+    """Verify a signed handoff receipt without revealing raw scope values."""
+
+    handoff_receipt: str = Field(
+        min_length=1,
+        max_length=8192,
+        validation_alias=AliasChoices("handoff_receipt", "receipt", "handoff_token"),
+    )
+    to_agent: str = Field(default="", max_length=120)
+    action: str = Field(default="", max_length=120)
+    spend_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
+    workspace: str = Field(default="", max_length=60)
 
 
 class RewindPreviewIn(BaseModel):
@@ -2503,6 +2553,226 @@ def decide_delegation_escalation(escalation_id: str, decision: str) -> dict[str,
             ("approved" if approved else "held", "approve" if approved else "reject", decided, escalation_id),
         )
     return get_delegation_record(escalation_id)
+
+
+def get_handoff_row(record_id: str) -> Any:
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT * FROM agent_handoffs WHERE id = ?", (str(record_id)[:120],)
+        ).fetchone()
+
+
+def get_handoff_record(record_id: str) -> dict[str, Any] | None:
+    row = get_handoff_row(record_id)
+    if row is None:
+        return None
+    if str(row["status"]) == "active" and past_expiry(row["expires_at"]):
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE agent_handoffs SET status = 'expired' WHERE id = ? AND status = 'active'",
+                (row["id"],),
+            )
+        row = get_handoff_row(record_id)
+    try:
+        actions = json.loads(str(row["allowed_actions_json"] or "[]"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        actions = []
+    return {
+        "agent_identity_id": str(row["agent_identity_id"]),
+        "handoff_receipt_id": str(row["id"]),
+        "from_agent": str(row["from_agent"]),
+        "to_agent": str(row["to_agent"]),
+        "scope_digest": str(row["scope_digest"]),
+        "hmac_signature": str(row["hmac_signature"]),
+        "handoff_receipt": str(row["receipt_token"]),
+        "parent_handoff_id": str(row["parent_handoff_id"]),
+        "allowed_actions": actions if isinstance(actions, list) else [],
+        "max_spend_usd": float(row["max_spend_usd"]),
+        "workspace": str(row["workspace"]),
+        "status": str(row["status"]),
+        "created_at": str(row["created_at"]),
+        "expires_at": str(row["expires_at"]),
+        "verification_endpoint": "/v1/handoffs/verify",
+    }
+
+
+def _handoff_parent_claims(parent_token: str) -> dict[str, Any] | None:
+    token = str(parent_token or "").strip()
+    if not token:
+        return None
+    valid, claims = verify_capability_token(token, expected_kid=_CAPABILITY_KEY_ID)
+    if not valid or str(claims.get("typ", "")) != "grant.handoff.v1":
+        raise HTTPException(status_code=400, detail="Invalid parent handoff receipt.")
+    if past_expiry(claims.get("expires_at")):
+        raise HTTPException(status_code=410, detail="Parent handoff receipt has expired.")
+    if str(claims.get("status", "active")) != "active":
+        raise HTTPException(status_code=409, detail="Parent handoff receipt is not active.")
+    return claims
+
+
+def sign_agent_handoff(
+    payload: AgentHandoffSignIn, org: str | None, *, skip_gate: bool = False
+) -> dict[str, Any]:
+    """Issue a signed agent identity plus a portable, tamper-proof handoff receipt."""
+    owner = safe_org_id(org or payload.workspace)
+    if not skip_gate:
+        require_feature(owner, "autonomous_agents")
+    actions = _delegation_actions(payload.allowed_actions)
+    if not actions:
+        raise HTTPException(status_code=400, detail="At least one allowed action is required.")
+    from_agent = safe_identifier(payload.from_agent, 120)
+    to_agent = safe_identifier(payload.to_agent, 120)
+    max_spend = float(payload.max_spend_usd)
+    expires = iso_plus(payload.ttl_minutes)
+    parent_id = safe_identifier(payload.parent_handoff_id, 120) if payload.parent_handoff_id else ""
+
+    parent_claims = _handoff_parent_claims(payload.parent_token)
+    if parent_claims:
+        parent_id = str(parent_claims.get("handoff_receipt_id", ""))[:120]
+        parent_actions = set(_delegation_actions(parent_claims.get("allowed_actions")))
+        if not set(actions).issubset(parent_actions):
+            raise HTTPException(status_code=400, detail="Child allowed_actions must be a subset of the parent handoff scope.")
+        parent_spend = float(parent_claims.get("max_spend_usd", 0.0))
+        if max_spend > parent_spend:
+            raise HTTPException(status_code=400, detail="Child max_spend_usd must be <= parent max_spend_usd.")
+        parent_expiry = str(parent_claims.get("expires_at", ""))
+        if parent_expiry and (not expires or parent_expiry < expires):
+            expires = parent_expiry
+        owner = safe_org_id(parent_claims.get("workspace", owner))
+    elif parent_id:
+        parent_record = get_handoff_record(parent_id)
+        if parent_record is None:
+            raise HTTPException(status_code=404, detail="Parent handoff receipt not found.")
+        if owner != parent_record["workspace"]:
+            raise HTTPException(status_code=404, detail="Parent handoff receipt not found.")
+
+    agent_identity_id = "agi_" + fingerprint(
+        {"workspace": owner, "agent": from_agent}
+    )[:24]
+    handoff_receipt_id = "hnd_" + new_code(12)
+    created = iso()
+    scope_material = {
+        "allowed_actions": actions,
+        "max_spend_usd": max_spend,
+        "workspace": owner,
+        "parent_handoff_id": parent_id,
+        "scope": payload.scope if isinstance(payload.scope, dict) else {},
+    }
+    supplied_digest = str(payload.scope_digest or "").strip()
+    scope_digest = (
+        supplied_digest.lower()
+        if re.fullmatch(r"[a-fA-F0-9]{64}", supplied_digest)
+        else fingerprint(scope_material)
+    )
+    claims = {
+        "kid": _CAPABILITY_KEY_ID,
+        "alg": "HS256",
+        "typ": "grant.handoff.v1",
+        "agent_identity_id": agent_identity_id,
+        "handoff_receipt_id": handoff_receipt_id,
+        "from_agent": from_agent,
+        "to_agent": to_agent,
+        "scope_digest": scope_digest,
+        "allowed_actions": actions,
+        "max_spend_usd": max_spend,
+        "workspace": owner,
+        "parent_handoff_id": parent_id,
+        "status": "active",
+        "issued_at": created,
+        "expires_at": expires,
+    }
+    receipt_token = encode_capability_token(claims)
+    hmac_signature = receipt_token.split(".", 1)[1]
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO agent_handoffs (id, workspace, agent_identity_id, from_agent, to_agent, "
+            "scope_digest, hmac_signature, receipt_token, parent_handoff_id, allowed_actions_json, "
+            "max_spend_usd, status, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+            (
+                handoff_receipt_id,
+                owner,
+                agent_identity_id,
+                from_agent,
+                to_agent,
+                scope_digest,
+                hmac_signature,
+                receipt_token,
+                parent_id,
+                json.dumps(actions, sort_keys=True),
+                max_spend,
+                created,
+                expires,
+            ),
+        )
+    return get_handoff_record(handoff_receipt_id) or {}
+
+
+def verify_agent_handoff(
+    payload: AgentHandoffVerifyIn, org: str | None, *, skip_gate: bool = False
+) -> tuple[int, dict[str, Any]]:
+    """Verify a handoff receipt's HMAC, identity, and scope bounds without exposing scope."""
+    valid, claims = verify_capability_token(
+        payload.handoff_receipt, expected_kid=_CAPABILITY_KEY_ID
+    )
+    if not valid or str(claims.get("typ", "")) != "grant.handoff.v1":
+        raise HTTPException(status_code=400, detail="Invalid handoff receipt.")
+    handoff_id = str(claims.get("handoff_receipt_id", ""))[:120]
+    record = get_handoff_record(handoff_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Handoff receipt not found.")
+    owner = safe_org_id(str(record.get("workspace", "")) or org or payload.workspace)
+    if owner != str(record.get("workspace", owner)):
+        raise HTTPException(status_code=404, detail="Handoff receipt not found.")
+    if payload.workspace and safe_org_id(payload.workspace) != str(record.get("workspace", "")):
+        raise HTTPException(status_code=404, detail="Handoff receipt not found.")
+
+    reasons: list[str] = []
+    if past_expiry(claims.get("expires_at")) or str(record.get("status")) == "expired":
+        reasons.append("receipt_expired")
+    supplied_signature = payload.handoff_receipt.split(".", 1)[1]
+    if not hmac.compare_digest(
+        supplied_signature, str(record.get("hmac_signature", ""))
+    ):
+        reasons.append("signature_mismatch")
+    if payload.to_agent and safe_identifier(payload.to_agent, 120) != str(
+        claims.get("to_agent", "")
+    ):
+        reasons.append("to_agent_mismatch")
+    allowed = set(_delegation_actions(claims.get("allowed_actions")))
+    action = safe_identifier(payload.action, 120) if payload.action else ""
+    if action and action not in allowed:
+        reasons.append("action_not_allowed")
+    if float(payload.spend_usd) > float(claims.get("max_spend_usd", 0.0)):
+        reasons.append("spend_exceeds_bound")
+
+    base = {
+        "agent_identity_id": str(claims.get("agent_identity_id", "")),
+        "handoff_receipt_id": handoff_id,
+        "from_agent": str(claims.get("from_agent", "")),
+        "to_agent": str(claims.get("to_agent", "")),
+        "scope_digest": str(claims.get("scope_digest", "")),
+        "hmac_signature": str(record.get("hmac_signature", "")),
+        "allowed_actions": sorted(allowed),
+        "max_spend_usd": float(claims.get("max_spend_usd", 0.0)),
+        "expires_at": str(claims.get("expires_at", "")),
+    }
+    if reasons:
+        return 403, {
+            **base,
+            "verified": False,
+            "decision": "deny",
+            "reasons": reasons,
+            "status": "rejected",
+            "message": "Handoff receipt failed verification. Do not continue the handoff.",
+        }
+    return 200, {
+        **base,
+        "verified": True,
+        "decision": "allow",
+        "status": "verified",
+        "message": "Signed agent identity and handoff scope are intact.",
+    }
 
 
 def robotics_offline_spec() -> dict[str, Any]:
@@ -4774,7 +5044,7 @@ def home_page() -> str:
     <article class="service-card"><div class="num">01 / HUMAN IN THE LOOP</div><h3>Human-in-the-Loop Approvals</h3><p>Zero-custody 2FA checkpoints for emails, payments, and database mutations.</p><div class="endpoint mono">/v1/approvals</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=approval">Test This Pop-Up</a></div></article>
     <article class="service-card"><div class="num">02 / ATOMIC ESCROW</div><h3>Atomic Multi-Agent Escrow</h3><p>All-or-nothing multi-agent transaction commits: BEGIN → APPROVE → COMMIT / ROLLBACK.</p><div class="endpoint mono">/v1/escrow/bundles</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=escrow">Test This Pop-Up</a></div></article>
     <article class="service-card"><div class="num">03 / AFFECT GUARDRAILS</div><h3>Affect &amp; Anti-Manipulation Guardrails</h3><p>Dynamic behavioral steering plus automatic escalation for high-pressure urgency or coercion.</p><div class="endpoint mono">/v1/affect/state</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=affect">Test This Pop-Up</a></div></article>
-    <article class="service-card"><div class="num">04 / DELEGATION</div><h3>Scoped Sub-Agent Delegation Chains</h3><p>Monotonically attenuated, time-boxed capability tokens for child sub-agents, with escalation when bounds are exceeded.</p><div class="endpoint mono">/v1/delegation/mint</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=delegation">Test This Pop-Up</a></div></article>
+    <article class="service-card"><div class="num">04 / DELEGATION &amp; HANDOFFS</div><h3>Scoped Sub-Agent Delegation Chains</h3><p>Signed Agent Identity &amp; Handoff Receipts (formerly AgentGrid), with monotonically attenuated, time-boxed capability tokens for child sub-agents and escalation when bounds are exceeded.</p><div class="endpoint mono">/v1/handoffs/sign</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=delegation">Test This Pop-Up</a></div></article>
     <article class="service-card"><div class="num">05 / CTRL+Z</div><h3>Grant Rewind &amp; Autonomous Self-Correction</h3><p>Blast-radius preview, one-tap compensating undo receipts, and machine-readable repair plans.</p><div class="endpoint mono">/v1/rewind/*</div><div class="card-foot"><span class="badge ok">Live pop-up</span><a class="btn mini" href="/try?service=rewind">Test This Pop-Up</a></div></article>
   </div>
 </section>
@@ -4799,7 +5069,7 @@ Approve once · Always allow · Reject. No account needed.</p>
   <h2>Connect in seconds. Zero install.</h2>
   <p class="sub">Grant is a remote MCP server and a plain OpenAPI 3.1 service. There is no package to install, no SDK to keep in sync, and no credential in your agent’s prompt.</p>
   <div class="connect-grid">
-    <div class="connect-card"><span class="eyebrow">ZERO-INSTALL REMOTE MCP</span><h3>POST /api/mcp</h3><p>Call <span class="mono">tools/list</span> from any MCP client, then invoke approval, escrow, affect, delegation, and rewind tools directly.</p></div>
+    <div class="connect-card"><span class="eyebrow">ZERO-INSTALL REMOTE MCP</span><h3>POST /api/mcp</h3><p>Call <span class="mono">tools/list</span> from any MCP client, then invoke approval, escrow, affect, signed agent handoffs, delegation, and rewind tools directly.</p></div>
     <div class="connect-card"><span class="eyebrow">OPENAPI 3.1</span><h3>GET /openapi.json</h3><p>A hand-written public contract with only consent surfaces, structured errors, and idempotent operations.</p></div>
   </div>
   <pre><code>curl -s __GRANT_BASE__/api/mcp \\
@@ -4824,7 +5094,7 @@ curl -s __GRANT_BASE__/openapi.json</code></pre>
     return page(
         "Grant — consent infrastructure for AI agents",
         body,
-        "Five consent services: approvals, atomic escrow, affect guardrails, sub-agent delegation, and Ctrl+Z rewind.",
+        "Five consent services: approvals, atomic escrow, affect guardrails, signed agent identity and handoff receipts, and Ctrl+Z rewind.",
     )
 
 
@@ -4888,7 +5158,7 @@ def try_page() -> str:
       tab.addEventListener('click', function(){selectGrantTryTab(tab.getAttribute('data-try-tab'));});
     });
     var initial = new URLSearchParams(location.search).get('service') || 'approval';
-    if(!['approval','escrow','affect','robotics','rewind'].includes(initial)){initial='approval';}
+    if(!['approval','escrow','affect','delegation','rewind'].includes(initial)){initial='approval';}
     selectGrantTryTab(initial);
   })();
   </script>
@@ -4897,7 +5167,7 @@ def try_page() -> str:
     return page(
         "Grant · Try all five pop-ups",
         body,
-        "Trigger approval, escrow, affect, robotics, and rewind pop-ups without an account.",
+        "Trigger approval, escrow, affect, delegation, and rewind pop-ups without an account.",
     )
 
 
@@ -5698,6 +5968,9 @@ GET  /v1/escrow/bundles/{id}   read status and committed signed receipts
 POST /v1/affect/state          request a signed or human-gated affect state
 POST /v1/delegation/mint       mint a monotonically attenuated child-agent token
 POST /v1/delegation/verify     verify a child action; escalate on bound violations
+POST /v1/handoffs/sign         sign an agent identity and tamper-proof handoff receipt
+POST /v1/handoffs/verify       verify a handoff receipt without revealing raw scope
+GET  /v1/handoffs/records/{id} read a signed handoff receipt
 POST /v1/robotics/envelope     mint an offline-verifiable capability token (compat)
 POST /v1/robotics/override     pause in safe-hold and request scoped approval (compat)
 POST /g/mcp/{token}            approval-gated MCP JSON-RPC proxy
@@ -6605,7 +6878,7 @@ def mcp_setup_page() -> str:
   <h1>One endpoint. No wrapper.</h1>
   <p class="sub">Point any MCP client at <code>{html.escape(base, quote=True)}/api/mcp</code>. Send JSON-RPC over POST with a <code>gr_live_</code> Bearer key, or use the 20-per-hour demo mode without a key.</p>
   <pre><code>{html.escape(snippet, quote=True)}</code></pre>
-  <p class="sub">Methods: <code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>. Tools cover approvals, escrow, affect, sub-agent delegation, deterministic <code>compile_policy</code>, and <code>preview_rewind</code> → <code>undo_rewind</code> / <code>emit_auto_repair</code>. The machine-readable contract lives at <a href="/openapi.json">/openapi.json</a>.</p>
+  <p class="sub">Methods: <code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>. Tools cover approvals, escrow, affect, signed agent identity and handoff receipts, sub-agent delegation, deterministic <code>compile_policy</code>, and <code>preview_rewind</code> → <code>undo_rewind</code> / <code>emit_auto_repair</code>. The machine-readable contract lives at <a href="/openapi.json">/openapi.json</a>.</p>
 </section>
 <section class="section glass">
   <span class="eyebrow"><span class="dot"></span> Browser connector</span>
@@ -7771,7 +8044,7 @@ async def health_ready() -> JSONResponse:
             "database": "connected",
             "environment": APP_ENV,
             "signing": signing_mode(),
-            "api_version": "2.5.1",
+            "api_version": "2.5.3",
             "pool": dbmod.pool_stats(),
         }
 
@@ -9149,6 +9422,129 @@ MCP_DELEGATION_VERIFY_TOOL = {
     },
 }
 
+MCP_SIGN_HANDOFF_TOOL = {
+    "name": "sign_agent_handoff",
+    "description": (
+        "Sign an agent identity and a portable handoff receipt for a transfer of work "
+        "between agents. Returns agent_identity_id, handoff_receipt_id, from_agent, "
+        "to_agent, scope_digest, and hmac_signature so the receiver can verify the "
+        "handoff end-to-end without sharing raw scope values."
+    ),
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "from_agent": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "description": "Identifier of the agent handing off the work.",
+            },
+            "to_agent": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "description": "Identifier of the receiving agent that will continue the task.",
+            },
+            "allowed_actions": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Action identifiers the receiving agent may perform under this handoff. Must be a subset of parent scope when chained.",
+            },
+            "max_spend_usd": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1000000,
+                "description": "Maximum spend in USD the receiving agent may authorize. Must be <= parent bound when chained.",
+            },
+            "ttl_minutes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10080,
+                "description": "Receipt lifetime in minutes. Child receipts cannot outlive the parent.",
+            },
+            "workspace": {
+                "type": "string",
+                "maxLength": 60,
+                "description": "Workspace used for plan gating and audit routing. Bearer API keys override this value.",
+            },
+            "scope": {
+                "type": "object",
+                "description": "Optional raw scope object. It is hashed into scope_digest and never stored or returned.",
+            },
+            "scope_digest": {
+                "type": "string",
+                "maxLength": 128,
+                "description": "Optional precomputed 64-hex scope fingerprint. Otherwise Grant derives it from scope.",
+            },
+            "parent_handoff_id": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Optional parent handoff_receipt_id for a chained, attenuated handoff.",
+            },
+            "parent_token": {
+                "type": "string",
+                "maxLength": 8192,
+                "description": "Optional parent handoff receipt. When present, the child scope is monotonically attenuated from it.",
+            },
+        },
+        "required": ["from_agent", "to_agent", "allowed_actions", "max_spend_usd"],
+    },
+}
+
+MCP_VERIFY_HANDOFF_TOOL = {
+    "name": "verify_agent_handoff",
+    "description": (
+        "Verify a signed handoff receipt's HMAC signature, agent identity, expiry, "
+        "and scope bounds. Returns verified true/false plus scope_digest and "
+        "hmac_signature, never raw scope values. Safe to call without a workspace."
+    ),
+    "annotations": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "handoff_receipt": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8192,
+                "description": "The signed handoff receipt returned by sign_agent_handoff.",
+            },
+            "to_agent": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Optional receiving agent; when provided it must match the receipt's to_agent.",
+            },
+            "action": {
+                "type": "string",
+                "maxLength": 120,
+                "description": "Optional action the receiving agent wants to perform; must be inside the receipt scope.",
+            },
+            "spend_usd": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1000000,
+                "description": "Optional requested spend; values above the receipt bound fail verification.",
+            },
+            "workspace": {
+                "type": "string",
+                "maxLength": 60,
+                "description": "Optional workspace hint. Verification derives the workspace from the signed receipt.",
+            },
+        },
+        "required": ["handoff_receipt"],
+    },
+}
+
 MCP_COMPILE_POLICY_TOOL = {
     "name": "compile_policy",
     "description": (
@@ -9331,6 +9727,8 @@ MCP_TOOLS = (
     MCP_AFFECT_TOOL,
     MCP_DELEGATION_MINT_TOOL,
     MCP_DELEGATION_VERIFY_TOOL,
+    MCP_SIGN_HANDOFF_TOOL,
+    MCP_VERIFY_HANDOFF_TOOL,
     MCP_COMPILE_POLICY_TOOL,
     MCP_PREVIEW_REWIND_TOOL,
     MCP_UNDO_REWIND_TOOL,
@@ -9367,7 +9765,7 @@ def public_openapi_document() -> dict[str, Any]:
         "openapi": "3.1.0",
         "info": {
             "title": "Grant Zero-Wrapper API",
-            "version": "2.5.1",
+            "version": "2.5.3",
             "description": (
                 "Consent infrastructure for AI agents. API keys are Bearer "
                 "gr_live_... strings. Credential-less calls are limited to "
@@ -9384,6 +9782,7 @@ def public_openapi_document() -> dict[str, Any]:
             {"name": "Escrow", "description": "Atomic multi-agent intent escrow."},
             {"name": "Affect", "description": "Behavioral state engine with anti-manipulation gates."},
             {"name": "Delegation", "description": "Scoped sub-agent delegation minting, verification, and escalation."},
+            {"name": "Handoffs", "description": "Signed agent identities and tamper-proof handoff receipts (formerly AgentGrid)."},
             {"name": "Robotics", "description": "Physical capability envelopes and safe-hold overrides (compatibility)."},
             {"name": "Rewind", "description": "Ctrl+Z compensating undo receipts and deterministic auto-repair blueprints."},
             {"name": "Policy", "description": "Deterministic, zero-network schema and decision self-study."},
@@ -9688,6 +10087,56 @@ def public_openapi_document() -> dict[str, Any]:
                     "responses": {"200": ok_json, "403": error_json, "404": error_json},
                 }
             },
+            "/v1/handoffs/sign": {
+                "post": {
+                    "tags": ["Handoffs"],
+                    "summary": "Sign an agent identity and a tamper-proof handoff receipt",
+                    "operationId": "signAgentHandoff",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/AgentHandoffSignRequest"}
+                            }
+                        },
+                    },
+                    "responses": {"201": ok_json, "400": error_json, "403": error_json},
+                }
+            },
+            "/v1/handoffs/verify": {
+                "post": {
+                    "tags": ["Handoffs"],
+                    "summary": "Verify a signed handoff receipt without revealing raw scope",
+                    "operationId": "verifyAgentHandoff",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/AgentHandoffVerifyRequest"}
+                            }
+                        },
+                    },
+                    "responses": {"200": ok_json, "400": error_json, "403": error_json, "404": error_json},
+                }
+            },
+            "/v1/handoffs/records/{record_id}": {
+                "get": {
+                    "tags": ["Handoffs"],
+                    "summary": "Read a signed handoff receipt by id",
+                    "operationId": "getAgentHandoffRecord",
+                    "parameters": [
+                        {
+                            "name": "record_id",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "string", "maxLength": 120},
+                        }
+                    ],
+                    "responses": {"200": ok_json, "404": error_json},
+                }
+            },
             "/v1/robotics/envelope": {
                 "post": {
                     "tags": ["Robotics"],
@@ -9936,6 +10385,33 @@ def public_openapi_document() -> dict[str, Any]:
                     },
                     "required": ["delegation_token", "child_agent", "action"],
                 },
+                "AgentHandoffSignRequest": {
+                    "type": "object",
+                    "properties": {
+                        "from_agent": {"type": "string", "description": "Agent handing off the work."},
+                        "to_agent": {"type": "string", "description": "Agent receiving the work."},
+                        "allowed_actions": {"type": "array", "items": {"type": "string"}},
+                        "max_spend_usd": {"type": "number", "minimum": 0},
+                        "ttl_minutes": {"type": "integer", "minimum": 1, "maximum": 10080},
+                        "workspace": {"type": "string", "maxLength": 60},
+                        "scope": {"type": "object", "description": "Hashed into scope_digest and never stored."},
+                        "scope_digest": {"type": "string", "description": "Optional precomputed 64-hex scope fingerprint."},
+                        "parent_handoff_id": {"type": "string", "maxLength": 120},
+                        "parent_token": {"type": "string", "maxLength": 8192},
+                    },
+                    "required": ["from_agent", "to_agent", "allowed_actions", "max_spend_usd"],
+                },
+                "AgentHandoffVerifyRequest": {
+                    "type": "object",
+                    "properties": {
+                        "handoff_receipt": {"type": "string", "description": "Signed receipt from /v1/handoffs/sign."},
+                        "to_agent": {"type": "string"},
+                        "action": {"type": "string"},
+                        "spend_usd": {"type": "number", "minimum": 0},
+                        "workspace": {"type": "string", "maxLength": 60},
+                    },
+                    "required": ["handoff_receipt"],
+                },
                 "RoboticsEnvelopeRequest": {
                     "type": "object",
                     "properties": {
@@ -10026,7 +10502,7 @@ def public_openapi_document() -> dict[str, Any]:
             },
         },
         "x-grant": {
-            "version": "2.5.1",
+            "version": "2.5.3",
             "demo_limit_per_hour": DEMO_LIMIT_PER_HOUR,
             "callback_max_retries": CALLBACK_MAX_RETRIES,
             "max_request_bytes": MAX_REQUEST_BYTES,
@@ -10104,7 +10580,7 @@ async def mcp(http_request: Request) -> Response:
                 "result": {
                     "protocolVersion": requested if requested == MCP_PROTOCOL_VERSION else MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "grant", "version": "2.5.1"},
+                    "serverInfo": {"name": "grant", "version": "2.5.3"},
                     "instructions": (
                         "Grant records one scoped human decision. It never sees credentials "
                         "or payment details."
@@ -10208,6 +10684,14 @@ async def mcp(http_request: Request) -> Response:
             if result.get("approval_url"):
                 result["approval_url"] = v2_public_url(str(result["approval_url"]))
             content = result
+        elif tool_name == "sign_agent_handoff":
+            org = principal["org_id"] if principal else safe_org_id(args.get("workspace"))
+            content = sign_agent_handoff(AgentHandoffSignIn.model_validate(args), org)
+        elif tool_name == "verify_agent_handoff":
+            org = principal["org_id"] if principal else None
+            _, content = verify_agent_handoff(
+                AgentHandoffVerifyIn.model_validate(args), org
+            )
         elif tool_name == "mint_robotics_envelope":
             org = principal["org_id"] if principal else safe_org_id(args.get("operator_workspace"))
             result = mint_robotics_capability(RoboticsEnvelopeIn.model_validate(args), org)
@@ -10607,6 +11091,32 @@ async def delegation_record_status(record_id: str) -> JSONResponse:
         raise HTTPException(status_code=404, detail="Delegation record not found.")
     if result.get("approval_url"):
         result["approval_url"] = v2_public_url(str(result["approval_url"]))
+    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/handoffs/sign")
+async def handoff_sign(payload: AgentHandoffSignIn, http_request: Request) -> JSONResponse:
+    """Sign an agent identity and a portable handoff receipt for a multi-agent transfer."""
+    result = sign_agent_handoff(
+        payload, v2_request_org(http_request, payload.workspace)
+    )
+    return JSONResponse(status_code=201, content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/handoffs/verify")
+async def handoff_verify(payload: AgentHandoffVerifyIn, http_request: Request) -> JSONResponse:
+    """Verify a signed handoff receipt and its scope bounds without exposing raw scope values."""
+    status, result = verify_agent_handoff(
+        payload, v2_request_org(http_request, payload.workspace or "public")
+    )
+    return JSONResponse(status_code=status, content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/v1/handoffs/records/{record_id}")
+async def handoff_record_status(record_id: str) -> JSONResponse:
+    result = get_handoff_record(record_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Handoff receipt not found.")
     return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
 

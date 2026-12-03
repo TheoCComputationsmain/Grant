@@ -8,9 +8,9 @@ When an agent acts on someone’s behalf — sends a message, refunds an order, 
 
 The human gets one link. The agent gets a signed permission. Grant keeps the audit trail.
 
-Grant v2.5.1 unifies five services behind that one checkpoint: approvals, atomic escrow, affect guardrails, scoped sub-agent delegation chains, and **Ctrl+Z rewind with autonomous self-correction**. Try all five without an account at [`https://grant-approve.vercel.app/try`](https://grant-approve.vercel.app/try).
+Grant v2.5.3 unifies five services behind that one checkpoint: approvals, atomic escrow, affect guardrails, **signed agent identity & handoff receipts (formerly AgentGrid)** with scoped sub-agent delegation, and **Ctrl+Z rewind with autonomous self-correction**. Try all five without an account at [`https://grant-approve.vercel.app/try`](https://grant-approve.vercel.app/try).
 
-This is a new product with its own brand, repository, database, and deployment. It is not a feature of AgentGrid or TraceLock.
+Signed agent identity and tamper-proof handoff receipts are now built directly into Grant. AgentGrid is not a separate product or a required dependency; its identity and handoff primitives live inside Grant's consent, delegation, and audit layer.
 
 ---
 
@@ -52,7 +52,7 @@ The optional Python SDK and `grantctl` are available from this repository only; 
 cd Grant
 pip install -e .
 
-python -c "import grant; print(grant.__version__)"  # 2.5.1
+python -c "import grant; print(grant.__version__)"  # 2.5.3
 grantctl doctor --url https://grant-approve.vercel.app
 ```
 
@@ -97,6 +97,9 @@ The approval URL is a capability link. No account is required to approve.
 | `grant/policies/oauth_scopes.json` | Zero-custody OAuth scope → gateway rule templates |
 | `migrations/001_neon_schema.sql` | Durable Neon schema, applied automatically when `DATABASE_URL` is set |
 | `migrations/003_rewind_resilience.sql` | Rewind receipts, resilience counters, and policy decisions (hashes/counts only) |
+| `migrations/004_delegation.sql` | Scoped sub-agent delegation tokens (compatibility + attenuation) |
+| `migrations/006_handoffs.sql` | Signed agent identities and tamper-proof handoff receipts |
+| `integrations/agensi-skill/SKILL.md` | Zero-setup Agensi.io skill for Claude Code, Cursor, Copilot, and MCP |
 | `grant/emailer.py` | Resend / SMTP / dev-console magic-link delivery with no third-party SDK |
 | `scripts/verify_cashfree.py` | Checkout, simulated webhook, and tier-activation verification CLI |
 | `tests/test_v2_5_resilience.py` | Five live pop-ups, idempotency, payload cap, Neon retry, deterministic compiler, and structured errors |
@@ -143,6 +146,9 @@ Grant covers four interception choke points: (1) the MCP/API tool gateway, (2) t
 | `POST` | `/v1/affect/state` | Request a signed or human-gated behavioral state |
 | `POST` | `/v1/delegation/mint` | Mint a monotonically attenuated, time-boxed child-agent delegation token |
 | `POST` | `/v1/delegation/verify` | Verify a child action; escalate to a human checkpoint on bound violations |
+| `POST` | `/v1/handoffs/sign` | Sign an agent identity and a tamper-proof handoff receipt |
+| `POST` | `/v1/handoffs/verify` | Verify a signed handoff receipt without revealing raw scope |
+| `GET` | `/v1/handoffs/records/{id}` | Read a signed handoff receipt by id |
 | `POST` | `/v1/robotics/envelope` | Mint an offline-verifiable physical capability envelope (compatibility) |
 | `POST` | `/v1/robotics/override` | Safe-hold an actuator and request a scoped override (compatibility) |
 | `POST` | `/v1/robotics/verify-offline-spec` | Publish public offline verification parameters (cached, compatibility) |
@@ -211,6 +217,15 @@ curl -X POST https://grant-approve.vercel.app/v1/delegation/verify \
   -H "Content-Type: application/json" \
   -d '{"delegation_token":"<token>","child_agent":"researcher","action":"purchase_api","spend_usd":5.0,"depth":2,"workspace":"ops"}'
 
+# Pillar 3b — signed agent identity and tamper-proof handoff receipt (formerly AgentGrid)
+curl -X POST https://grant-approve.vercel.app/v1/handoffs/sign \
+  -H "Content-Type: application/json" \
+  -d '{"from_agent":"planner","to_agent":"researcher","allowed_actions":["search_docs","summarize"],"max_spend_usd":2.0,"ttl_minutes":30,"scope":{"ticket":"ops_42"},"workspace":"ops"}'
+
+curl -X POST https://grant-approve.vercel.app/v1/handoffs/verify \
+  -H "Content-Type: application/json" \
+  -d '{"handoff_receipt":"<receipt>","to_agent":"researcher","action":"summarize","spend_usd":0}'
+
 # Service 4 — deterministic self-study, under 5 ms and no network calls
 curl -X POST https://grant-approve.vercel.app/v1/policy/compile \
   -H "Content-Type: application/json" \
@@ -225,7 +240,7 @@ curl -X POST https://grant-approve.vercel.app/v1/rewind/preview \
 
 The unified `/approve/{bundle_or_req_id}` pop-up adapts by `service_type`. Approvals show **Approve once / Always allow / Reject**; escrow renders a numbered pipeline with **Commit All Atomically / Roll Back Bundle**; affect shows a tone/intensity meter with **Authorize Tone / Cap Intensity**; delegation shows parent/child bounds with **Grant Scoped Exception / Hold Sub-Agent** on a Delegation Escalation; rewind shows the before→after digest, reversibility timer, **1-Tap Ctrl+Z Rewind**, and **Emit Auto-Repair Blueprint**.
 
-MCP exposes `create_escrow_bundle`, `request_affect_state`, `mint_subagent_delegation`, `verify_subagent_delegation`, `compile_policy`, `preview_rewind`, `undo_rewind`, and `emit_auto_repair` at `/api/mcp` with explicit annotations and no raw arguments.
+MCP exposes `create_escrow_bundle`, `request_affect_state`, `mint_subagent_delegation`, `verify_subagent_delegation`, `sign_agent_handoff`, `verify_agent_handoff`, `compile_policy`, `preview_rewind`, `undo_rewind`, and `emit_auto_repair` at `/api/mcp` with explicit annotations and no raw arguments.
 
 ---
 
@@ -415,6 +430,6 @@ uvicorn main:app --reload
 python -m pytest tests -q
 ```
 
-Current status: **101 passed**.
+Current status: **208 passed**.
 
 Before public launch, set `GRANT_PUBLIC_BASE_URL` and `GRANT_SIGNING_SECRET`, and provision a Neon DSN (`DATABASE_URL` / `NEON_DATABASE_URL` / `GRANT_NEON_DATABASE_URL`) for durable storage — the schema in `migrations/001_neon_schema.sql` then applies automatically on boot. None of these deployments or schema applications happen without explicit authorization. See `docs/DEPLOYMENT.md`.

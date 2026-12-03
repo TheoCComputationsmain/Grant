@@ -389,12 +389,12 @@ def test_public_read_endpoints_are_cached(api):
     openapi = api.get("/openapi.json")
     assert openapi.status_code == 200
     assert openapi.headers["cache-control"].startswith("public")
-    assert openapi.json()["info"]["version"] == "2.5.1"
+    assert openapi.json()["info"]["version"] == "2.5.3"
 
     ready = api.get("/health/ready")
     assert ready.status_code == 200
     assert ready.headers["cache-control"].startswith("public")
-    assert ready.json()["api_version"] == "2.5.1"
+    assert ready.json()["api_version"] == "2.5.3"
     assert ready.json()["pool"]["max"] >= 0
 
     spec = api.post("/v1/robotics/verify-offline-spec")
@@ -410,6 +410,9 @@ def test_v25_metadata_and_mcp_tools_are_published(api):
         "/v1/rewind/{receipt_id}",
         "/v1/rewind/{receipt_id}/undo",
         "/v1/rewind/{receipt_id}/auto-repair",
+        "/v1/handoffs/sign",
+        "/v1/handoffs/verify",
+        "/v1/handoffs/records/{record_id}",
     ):
         assert path in paths
     document = api.get("/openapi.json").json()
@@ -418,14 +421,143 @@ def test_v25_metadata_and_mcp_tools_are_published(api):
 
     root = Path(__file__).resolve().parents[1]
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "2.5.2"
+    assert server["version"] == "2.5.3"
     assert len(server["description"]) <= 100
-    # Registry-only bump: app/package metadata stays on 2.5.1 until the next release.
-    assert 'version = "2.5.1"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "2.5.3"' in (root / "pyproject.toml").read_text(encoding="utf-8")
 
     listing = api.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     tools = {tool["name"] for tool in listing.json()["result"]["tools"]}
-    assert {"compile_policy", "preview_rewind", "undo_rewind", "emit_auto_repair"} <= tools
+    assert {
+        "compile_policy",
+        "preview_rewind",
+        "undo_rewind",
+        "emit_auto_repair",
+        "sign_agent_handoff",
+        "verify_agent_handoff",
+    } <= tools
+
+
+def test_signed_agent_identity_and_handoff_receipts_round_trip(api):
+    org = "v25h_" + uuid.uuid4().hex[:8]
+    auth = bearer(org, "pro")
+    signed = api.post(
+        "/v1/handoffs/sign",
+        json={
+            "from_agent": "planner-agent",
+            "to_agent": "research-subagent",
+            "allowed_actions": ["search_docs", "summarize"],
+            "max_spend_usd": 2.0,
+            "ttl_minutes": 30,
+            "scope": {"ticket": "SECRET-HANDOFF-SCOPE", "amount": 2},
+            "workspace": org,
+        },
+        headers=auth,
+    )
+    assert signed.status_code == 201, signed.text
+    receipt = signed.json()
+    for required in (
+        "agent_identity_id",
+        "handoff_receipt_id",
+        "from_agent",
+        "to_agent",
+        "scope_digest",
+        "hmac_signature",
+        "handoff_receipt",
+    ):
+        assert receipt.get(required), required
+    assert receipt["agent_identity_id"].startswith("agi_")
+    assert receipt["handoff_receipt_id"].startswith("hnd_")
+    assert len(receipt["scope_digest"]) == 64
+    assert "SECRET-HANDOFF-SCOPE" not in signed.text
+
+    verified = api.post(
+        "/v1/handoffs/verify",
+        json={
+            "handoff_receipt": receipt["handoff_receipt"],
+            "to_agent": "research-subagent",
+            "action": "summarize",
+            "spend_usd": 1.0,
+        },
+    )
+    assert verified.status_code == 200, verified.text
+    proof = verified.json()
+    assert proof["verified"] is True
+    assert proof["decision"] == "allow"
+    assert proof["agent_identity_id"] == receipt["agent_identity_id"]
+    assert proof["handoff_receipt_id"] == receipt["handoff_receipt_id"]
+    assert proof["scope_digest"] == receipt["scope_digest"]
+    assert proof["hmac_signature"] == receipt["hmac_signature"]
+    assert "SECRET-HANDOFF-SCOPE" not in verified.text
+
+    denied = api.post(
+        "/v1/handoffs/verify",
+        json={
+            "handoff_receipt": receipt["handoff_receipt"],
+            "to_agent": "research-subagent",
+            "action": "wire_transfer",
+            "spend_usd": 1.0,
+        },
+    )
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["verified"] is False
+    assert "action_not_allowed" in denied.json()["reasons"]
+
+    tampered = api.post(
+        "/v1/handoffs/verify",
+        json={"handoff_receipt": receipt["handoff_receipt"] + "x"},
+    )
+    assert tampered.status_code == 400
+
+
+def test_mcp_signs_and_verifies_handoff_receipts(api, anonymous_ip):
+    org = "v25hm_" + uuid.uuid4().hex[:8]
+    auth = bearer(org, "pro")
+
+    def call(name: str, arguments: dict, rpc_id: int) -> dict:
+        response = api.post(
+            "/api/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            },
+            headers=auth,
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    signed = call(
+        "sign_agent_handoff",
+        {
+            "from_agent": "triage-agent",
+            "to_agent": "billing-agent",
+            "allowed_actions": ["issue_credit"],
+            "max_spend_usd": 25.0,
+            "ttl_minutes": 15,
+            "scope": {"customer": "cus_42"},
+            "workspace": org,
+        },
+        1,
+    )
+    assert "error" not in signed, signed
+    receipt = signed["result"]
+    assert receipt["handoff_receipt_id"].startswith("hnd_")
+    assert receipt["hmac_signature"]
+
+    verified = call(
+        "verify_agent_handoff",
+        {
+            "handoff_receipt": receipt["handoff_receipt"],
+            "to_agent": "billing-agent",
+            "action": "issue_credit",
+            "spend_usd": 10.0,
+        },
+        2,
+    )
+    assert "error" not in verified, verified
+    assert verified["result"]["verified"] is True
+    assert verified["result"]["scope_digest"] == receipt["scope_digest"]
 
 
 def test_mcp_can_emit_auto_repair_blueprint(api, anonymous_ip):
