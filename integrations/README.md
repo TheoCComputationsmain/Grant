@@ -34,6 +34,11 @@ Optional override in adapters: `GRANT_BASE_URL` (or `GRANT_PUBLIC_BASE_URL` on t
 | `POST /v1/escrow/bundles` | Stage linked agent steps behind one atomic human checkpoint |
 | `POST /v1/affect/state` | Gate coercive voice/support tones behind signed tokens or approval |
 | `POST /v1/robotics/envelope` | Mint an offline-verifiable physical capability envelope |
+| `POST /v1/delegation/mint` | Mint an attenuated child-agent delegation token |
+| `POST /v1/handoffs/sign` | Sign an agent identity and portable handoff receipt |
+| `POST /v1/handoffs/verify` | Public handoff verification without raw scope |
+| `POST /v1/rewind/preview` | Preview a redacted Ctrl+Z undo and repair plan |
+| `POST /v1/rewind/{receipt_id}/undo` | Emit the signed compensating undo receipt |
 | `POST /v1/receipts/verify` | Verify a signed, minimal Grant receipt |
 
 ## Zero-custody rule
@@ -52,6 +57,10 @@ Adapters send only: agent name, tool name, a short human-readable summary, and r
 | `litellm/` | PR package for `BerriAI/litellm` |
 | `portkey/` | PR package for `Portkey-AI/gateway` |
 | `cloudflare-gateway/` | PR package for `cloudflare/templates` |
+| `cloudflare-agents/` | Stateful Cloudflare Agent + `agents-starter` Remote MCP bundle |
+| `composio/` | Drop-in approval, handoff, and rewind gate for Composio tool actions |
+| `huggingface-space/` | Self-contained Gradio Space for all five live Grant services |
+| `aws-strands-bedrock/` | AWS Strands Agents `MCPClient` + Bedrock AgentCore Gateway bundle |
 | `frameworks/` | CrewAI hook, Cline/Cursor/Windsurf config, Composio/Pipedream spec |
 
 ## Core-plumbing PRs

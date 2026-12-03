@@ -1,0 +1,4 @@
+# Optional: only needed for --list-tools and --strands.
+# The --demo walkthrough uses the Python standard library alone.
+strands-agents[mcp]>=0.1.0
+mcp>=1.0.0

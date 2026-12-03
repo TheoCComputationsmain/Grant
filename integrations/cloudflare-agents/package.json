@@ -1,0 +1,20 @@
+{
+  "name": "grant-cloudflare-agent",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Stateful Cloudflare Agent with Grant human approvals, signed handoffs, and Ctrl+Z rewind.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "agents": "^0.34.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.170.0"
+  }
+}
