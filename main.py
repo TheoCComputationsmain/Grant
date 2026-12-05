@@ -345,7 +345,7 @@ _V2_SQLITE_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_agent_handoffs_parent ON agent_handoffs(parent_handoff_id)",
     "CREATE INDEX IF NOT EXISTS idx_agent_handoffs_identity ON agent_handoffs(agent_identity_id, created_at DESC)",
     """
-    CREATE TABLE IF NOT EXISTS mira_tasks (
+    CREATE TABLE IF NOT EXISTS grant_mira_tasks (
         id TEXT PRIMARY KEY,
         org_id TEXT NOT NULL,
         template TEXT NOT NULL,
@@ -363,11 +363,11 @@ _V2_SQLITE_SCHEMA = (
         updated_at TEXT NOT NULL
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_mira_tasks_org ON mira_tasks(org_id, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_mira_tasks_due ON mira_tasks(status, due_at)",
-    "CREATE INDEX IF NOT EXISTS idx_mira_tasks_template ON mira_tasks(template, status)",
+    "CREATE INDEX IF NOT EXISTS idx_grant_mira_tasks_org ON grant_mira_tasks(org_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_grant_mira_tasks_due ON grant_mira_tasks(status, due_at)",
+    "CREATE INDEX IF NOT EXISTS idx_grant_mira_tasks_template ON grant_mira_tasks(template, status)",
     """
-    CREATE TABLE IF NOT EXISTS mira_task_runs (
+    CREATE TABLE IF NOT EXISTS grant_mira_task_runs (
         id TEXT PRIMARY KEY,
         task_id TEXT NOT NULL,
         org_id TEXT NOT NULL,
@@ -376,17 +376,17 @@ _V2_SQLITE_SCHEMA = (
         created_at TEXT NOT NULL
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_mira_task_runs_task ON mira_task_runs(task_id, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_mira_task_runs_org ON mira_task_runs(org_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_grant_mira_task_runs_task ON grant_mira_task_runs(task_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_grant_mira_task_runs_org ON grant_mira_task_runs(org_id, created_at DESC)",
     """
-    CREATE TABLE IF NOT EXISTS mira_referral_codes (
+    CREATE TABLE IF NOT EXISTS grant_mira_referral_codes (
         org_id TEXT PRIMARY KEY,
         code TEXT UNIQUE NOT NULL,
         created_at TEXT NOT NULL
     )
     """,
     """
-    CREATE TABLE IF NOT EXISTS mira_referrals (
+    CREATE TABLE IF NOT EXISTS grant_mira_referrals (
         id TEXT PRIMARY KEY,
         referrer_org_id TEXT NOT NULL,
         invitee_org_id TEXT NOT NULL UNIQUE,
@@ -397,10 +397,10 @@ _V2_SQLITE_SCHEMA = (
         verified_at TEXT
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_mira_referrals_referrer ON mira_referrals(referrer_org_id, status)",
-    "CREATE INDEX IF NOT EXISTS idx_mira_referrals_device ON mira_referrals(device_hash, status)",
+    "CREATE INDEX IF NOT EXISTS idx_grant_mira_referrals_referrer ON grant_mira_referrals(referrer_org_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_grant_mira_referrals_device ON grant_mira_referrals(device_hash, status)",
     """
-    CREATE TABLE IF NOT EXISTS mira_referral_milestones (
+    CREATE TABLE IF NOT EXISTS grant_mira_referral_milestones (
         id TEXT PRIMARY KEY,
         org_id TEXT NOT NULL,
         milestone INTEGER NOT NULL,
@@ -411,7 +411,7 @@ _V2_SQLITE_SCHEMA = (
         UNIQUE (org_id, milestone)
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_mira_referral_milestones_org ON mira_referral_milestones(org_id, milestone)",
+    "CREATE INDEX IF NOT EXISTS idx_grant_mira_referral_milestones_org ON grant_mira_referral_milestones(org_id, milestone)",
 )
 
 

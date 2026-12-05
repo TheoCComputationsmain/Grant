@@ -53,7 +53,7 @@ def code_for_org(org_id: str) -> str:
         return ""
     with dbmod.transaction() as conn:
         row = conn.execute(
-            "SELECT code FROM mira_referral_codes WHERE org_id = ?", (owner,)
+            "SELECT code FROM grant_mira_referral_codes WHERE org_id = ?", (owner,)
         ).fetchone()
     return str((dict(row) if row else {}).get("code") or "")
 
@@ -70,12 +70,12 @@ def ensure_code(org_id: str) -> str:
         try:
             with dbmod.transaction() as conn:
                 clash = conn.execute(
-                    "SELECT org_id FROM mira_referral_codes WHERE code = ?", (code,)
+                    "SELECT org_id FROM grant_mira_referral_codes WHERE code = ?", (code,)
                 ).fetchone()
                 if clash:
                     continue
                 conn.execute(
-                    "INSERT INTO mira_referral_codes (org_id, code, created_at) VALUES (?, ?, ?)",
+                    "INSERT INTO grant_mira_referral_codes (org_id, code, created_at) VALUES (?, ?, ?)",
                     (owner, code, iso()),
                 )
             return code
@@ -90,7 +90,7 @@ def org_for_code(code: str) -> str:
         return ""
     with dbmod.transaction() as conn:
         row = conn.execute(
-            "SELECT org_id FROM mira_referral_codes WHERE code = ?", (normalized,)
+            "SELECT org_id FROM grant_mira_referral_codes WHERE code = ?", (normalized,)
         ).fetchone()
     return str((dict(row) if row else {}).get("org_id") or "")
 
@@ -119,25 +119,25 @@ def register_referral(
     device = str(device_hash or "").strip()[:120]
     with dbmod.transaction() as conn:
         existing = conn.execute(
-            "SELECT * FROM mira_referrals WHERE invitee_org_id = ?", (invitee,)
+            "SELECT * FROM grant_mira_referrals WHERE invitee_org_id = ?", (invitee,)
         ).fetchone()
         if existing:
             return _public_referral(existing)
         if device:
             reused = conn.execute(
-                "SELECT 1 FROM mira_referrals WHERE device_hash = ? "
+                "SELECT 1 FROM grant_mira_referrals WHERE device_hash = ? "
                 "AND status IN ('pending', 'verified') AND invitee_org_id <> ? LIMIT 1",
                 (device, invitee),
             ).fetchone()
             if reused:
                 raise ReferralError("This device has already been referred.", "device_reuse")
         conn.execute(
-            "INSERT INTO mira_referrals (id, referrer_org_id, invitee_org_id, code, status, "
+            "INSERT INTO grant_mira_referrals (id, referrer_org_id, invitee_org_id, code, status, "
             "device_hash, created_at, verified_at) VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL)",
             ("ref_" + uuid.uuid4().hex[:14], referrer, invitee, normalized, device, iso()),
         )
         row = conn.execute(
-            "SELECT * FROM mira_referrals WHERE invitee_org_id = ?", (invitee,)
+            "SELECT * FROM grant_mira_referrals WHERE invitee_org_id = ?", (invitee,)
         ).fetchone()
     return _public_referral(row)
 
@@ -157,7 +157,7 @@ def _public_referral(row: Any) -> dict[str, Any]:
 
 def _has_real_activity(conn: Any, org_id: str) -> bool:
     completed = conn.execute(
-        "SELECT COUNT(*) AS total FROM mira_tasks WHERE org_id = ? AND status = 'completed'",
+        "SELECT COUNT(*) AS total FROM grant_mira_tasks WHERE org_id = ? AND status = 'completed'",
         (org_id,),
     ).fetchone()
     if int((dict(completed) if completed else {}).get("total") or 0) > 0:
@@ -178,7 +178,7 @@ def verify_referral(invitee_org_id: str, *, device_hash: str = "") -> dict[str, 
     device = str(device_hash or "").strip()[:120]
     with dbmod.transaction() as conn:
         row = conn.execute(
-            "SELECT * FROM mira_referrals WHERE invitee_org_id = ?", (invitee,)
+            "SELECT * FROM grant_mira_referrals WHERE invitee_org_id = ?", (invitee,)
         ).fetchone()
         if not row:
             return {"ok": False, "reason": "not_referred"}
@@ -190,20 +190,20 @@ def verify_referral(invitee_org_id: str, *, device_hash: str = "") -> dict[str, 
             return {"ok": False, "reason": "self_referral"}
         if device and device != str(referral.get("device_hash") or ""):
             reused = conn.execute(
-                "SELECT 1 FROM mira_referrals WHERE device_hash = ? "
+                "SELECT 1 FROM grant_mira_referrals WHERE device_hash = ? "
                 "AND status = 'verified' AND invitee_org_id <> ? LIMIT 1",
                 (device, invitee),
             ).fetchone()
             if reused:
                 conn.execute(
-                    "UPDATE mira_referrals SET status = 'fraud' WHERE invitee_org_id = ?",
+                    "UPDATE grant_mira_referrals SET status = 'fraud' WHERE invitee_org_id = ?",
                     (invitee,),
                 )
                 return {"ok": False, "reason": "device_reuse"}
         if not _has_real_activity(conn, invitee):
             return {"ok": False, "reason": "no_real_activity"}
         conn.execute(
-            "UPDATE mira_referrals SET status = 'verified', verified_at = ?, device_hash = ? "
+            "UPDATE grant_mira_referrals SET status = 'verified', verified_at = ?, device_hash = ? "
             "WHERE invitee_org_id = ?",
             (iso(), device or str(referral.get("device_hash") or ""), invitee),
         )
@@ -220,13 +220,13 @@ def verify_referral(invitee_org_id: str, *, device_hash: str = "") -> dict[str, 
 
 def _milestone_counts(conn: Any, org_id: str) -> dict[str, Any]:
     row = conn.execute(
-        "SELECT COUNT(*) AS total FROM mira_referrals "
+        "SELECT COUNT(*) AS total FROM grant_mira_referrals "
         "WHERE referrer_org_id = ? AND status = 'verified'",
         (org_id,),
     ).fetchone()
     verified = int((dict(row) if row else {}).get("total") or 0)
     rewards = conn.execute(
-        "SELECT milestone FROM mira_referral_milestones WHERE org_id = ?", (org_id,)
+        "SELECT milestone FROM grant_mira_referral_milestones WHERE org_id = ?", (org_id,)
     ).fetchall()
     granted = sorted(int(item["milestone"]) for item in rewards)
     upcoming = sorted(m for m in plans.REFERRAL_REWARDS if m not in granted)
@@ -297,7 +297,7 @@ def apply_rewards(org_id: str) -> list[dict[str, Any]]:
     awarded: list[dict[str, Any]] = []
     with dbmod.transaction() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS total FROM mira_referrals "
+            "SELECT COUNT(*) AS total FROM grant_mira_referrals "
             "WHERE referrer_org_id = ? AND status = 'verified'",
             (owner,),
         ).fetchone()
@@ -306,14 +306,14 @@ def apply_rewards(org_id: str) -> list[dict[str, Any]]:
             if verified < milestone:
                 continue
             already = conn.execute(
-                "SELECT 1 FROM mira_referral_milestones WHERE org_id = ? AND milestone = ?",
+                "SELECT 1 FROM grant_mira_referral_milestones WHERE org_id = ? AND milestone = ?",
                 (owner, milestone),
             ).fetchone()
             if already:
                 continue
             expires = _extend_plan(conn, owner, tier, plans.REFERRAL_REWARD_DAYS)
             conn.execute(
-                "INSERT INTO mira_referral_milestones (id, org_id, milestone, tier, days, "
+                "INSERT INTO grant_mira_referral_milestones (id, org_id, milestone, tier, days, "
                 "granted_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     "refm_" + uuid.uuid4().hex[:12],
@@ -343,7 +343,7 @@ def reward_history(org_id: str) -> list[dict[str, Any]]:
         return []
     with dbmod.transaction() as conn:
         rows = conn.execute(
-            "SELECT * FROM mira_referral_milestones WHERE org_id = ? ORDER BY milestone",
+            "SELECT * FROM grant_mira_referral_milestones WHERE org_id = ? ORDER BY milestone",
             (owner,),
         ).fetchall()
     return [

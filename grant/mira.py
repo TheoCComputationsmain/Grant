@@ -175,7 +175,7 @@ def create_task(
     due = iso(created)
     with dbmod.transaction() as conn:
         conn.execute(
-            "INSERT INTO mira_tasks (id, org_id, template, title, status, summary, params_json, "
+            "INSERT INTO grant_mira_tasks (id, org_id, template, title, status, summary, params_json, "
             "result_summary, error_code, request_id, rewind_receipt_id, attempts, due_at, "
             "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', '', '', 0, ?, ?, ?)",
             (
@@ -192,7 +192,7 @@ def create_task(
             ),
         )
         conn.execute(
-            "INSERT INTO mira_task_runs (id, task_id, org_id, status, detail, created_at) "
+            "INSERT INTO grant_mira_task_runs (id, task_id, org_id, status, detail, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (f"{task_id}:created", task_id, owner, STATUS_QUEUED, "Task queued.", due),
         )
@@ -201,7 +201,7 @@ def create_task(
 
 def get_task(task_id: str) -> dict[str, Any] | None:
     with dbmod.transaction() as conn:
-        row = conn.execute("SELECT * FROM mira_tasks WHERE id = ?", (str(task_id)[:80],)).fetchone()
+        row = conn.execute("SELECT * FROM grant_mira_tasks WHERE id = ?", (str(task_id)[:80],)).fetchone()
     return _public_task(row) if row else None
 
 
@@ -234,7 +234,7 @@ def list_activity(org_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
         return []
     with dbmod.transaction() as conn:
         rows = conn.execute(
-            "SELECT * FROM mira_tasks WHERE org_id = ? ORDER BY created_at DESC LIMIT ?",
+            "SELECT * FROM grant_mira_tasks WHERE org_id = ? ORDER BY created_at DESC LIMIT ?",
             (owner, max(1, min(100, int(limit)))),
         ).fetchall()
     return [_public_task(row) for row in rows]
@@ -246,7 +246,7 @@ def active_count(org_id: str) -> int:
         return 0
     with dbmod.transaction() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS total FROM mira_tasks WHERE org_id = ? "
+            "SELECT COUNT(*) AS total FROM grant_mira_tasks WHERE org_id = ? "
             "AND status IN ('queued', 'running', 'paused_checkpoint')",
             (owner,),
         ).fetchone()
@@ -333,25 +333,25 @@ def _due_tasks(limit: int, now: datetime) -> list[dict[str, Any]]:
         with dbmod.transaction() as conn:
             if dbmod.postgres_enabled():
                 rows = conn.execute(
-                    "SELECT * FROM mira_tasks WHERE status = 'queued' AND due_at <= ? "
+                    "SELECT * FROM grant_mira_tasks WHERE status = 'queued' AND due_at <= ? "
                     "ORDER BY due_at LIMIT ? FOR UPDATE SKIP LOCKED",
                     (stamp, bounded),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM mira_tasks WHERE status = 'queued' AND due_at <= ? "
+                    "SELECT * FROM grant_mira_tasks WHERE status = 'queued' AND due_at <= ? "
                     "ORDER BY due_at LIMIT ?",
                     (stamp, bounded),
                 ).fetchall()
             claimed = [dict(row) for row in rows]
             for task in claimed:
                 conn.execute(
-                    "UPDATE mira_tasks SET status = ?, attempts = attempts + 1, updated_at = ? "
+                    "UPDATE grant_mira_tasks SET status = ?, attempts = attempts + 1, updated_at = ? "
                     "WHERE id = ? AND status = ?",
                     (STATUS_RUNNING, stamp, task["id"], STATUS_QUEUED),
                 )
                 conn.execute(
-                    "INSERT INTO mira_task_runs (id, task_id, org_id, status, detail, created_at) "
+                    "INSERT INTO grant_mira_task_runs (id, task_id, org_id, status, detail, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
                     (
                         f"{task['id']}:running:{int(time.time() * 1000)}",
@@ -379,7 +379,7 @@ def _finish(
 ) -> None:
     with dbmod.transaction() as conn:
         conn.execute(
-            "UPDATE mira_tasks SET status = ?, result_summary = ?, error_code = ?, "
+            "UPDATE grant_mira_tasks SET status = ?, result_summary = ?, error_code = ?, "
             "request_id = ?, rewind_receipt_id = ?, updated_at = ? WHERE id = ?",
             (
                 status,
@@ -392,8 +392,8 @@ def _finish(
             ),
         )
         conn.execute(
-            "INSERT INTO mira_task_runs (id, task_id, org_id, status, detail, created_at) "
-            "SELECT ?, id, org_id, ?, ?, ? FROM mira_tasks WHERE id = ?",
+            "INSERT INTO grant_mira_task_runs (id, task_id, org_id, status, detail, created_at) "
+            "SELECT ?, id, org_id, ?, ?, ? FROM grant_mira_tasks WHERE id = ?",
             (
                 f"{task_id}:{status}:{int(time.time() * 1000)}",
                 status,
@@ -516,6 +516,6 @@ def schedule_next(task: dict[str, Any], minutes: int = 60) -> None:
     next_due = iso(datetime.now(timezone.utc) + timedelta(minutes=max(5, int(minutes))))
     with dbmod.transaction() as conn:
         conn.execute(
-            "UPDATE mira_tasks SET status = ?, due_at = ?, updated_at = ? WHERE id = ?",
+            "UPDATE grant_mira_tasks SET status = ?, due_at = ?, updated_at = ? WHERE id = ?",
             (STATUS_QUEUED, next_due, iso(), task_id),
         )

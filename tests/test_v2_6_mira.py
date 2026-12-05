@@ -112,6 +112,36 @@ def test_mira_page_renders_liquid_glass_ask_anything_and_statuses(api):
         assert label in page.text, label
 
 
+def test_mira_tables_are_namespaced_for_the_shared_neon_database():
+    """Grant shares its Neon DB with the retired standalone Mira app.
+
+    That app already owns unprefixed ``mira_tasks`` / ``mira_task_runs`` /
+    ``mira_referrals`` / ``mira_referral_milestones`` tables with a user-based
+    shape. Grant must only create and index its own ``grant_mira_*`` tables, or
+    ``CREATE INDEX ... (org_id)`` fails at boot and every request 500s.
+    """
+    import re
+
+    migration = (
+        Path(__file__).resolve().parent.parent / "migrations" / "007_mira_v260.sql"
+    ).read_text(encoding="utf-8")
+    sql_only = "\n".join(
+        line for line in migration.splitlines() if not line.lstrip().startswith("--")
+    )
+    for table in (
+        "grant_mira_tasks",
+        "grant_mira_task_runs",
+        "grant_mira_referral_codes",
+        "grant_mira_referrals",
+        "grant_mira_referral_milestones",
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS {table}" in sql_only, table
+    assert not re.search(
+        r"(?<!grant_)mira_(tasks|task_runs|referrals|referral_codes|referral_milestones)",
+        sql_only,
+    )
+
+
 def test_readonly_mira_task_completes_and_stays_auditable(api):
     org = _org("done")
     headers = _bearer(org)
