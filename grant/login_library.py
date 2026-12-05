@@ -161,4 +161,9 @@ def report(limit: int = 100) -> dict[str, Any]:
 
 def _count(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> int:
     row = conn.execute(sql, params).fetchone()
-    return int(row[0]) if row else 0
+    if not row:
+        return 0
+    # SQLite rows support integer indexing; the Neon adapter returns dict rows.
+    if isinstance(row, dict):
+        return int(next(iter(row.values())))
+    return int(row[0])

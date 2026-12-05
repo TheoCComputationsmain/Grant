@@ -2441,6 +2441,20 @@ def test_ops_count_helper_accepts_postgres_dict_rows():
     assert main.telemetry._count(Connection(), "SELECT COUNT(*) AS total FROM x") == 7
 
 
+def test_login_library_count_helper_accepts_postgres_dict_rows():
+    from grant import login_library
+
+    class Cursor:
+        def fetchone(self):
+            return {"count": 11}
+
+    class Connection:
+        def execute(self, sql, params=()):
+            return Cursor()
+
+    assert login_library._count(Connection(), "SELECT COUNT(*) AS count FROM x") == 11
+
+
 def test_channel_normalization_rejects_raw_urls_and_pii():
     telemetry = main.telemetry
     assert telemetry.normalize_channel(" HF_Email_Space ") == "hf_email_space"
