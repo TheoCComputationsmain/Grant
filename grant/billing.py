@@ -122,6 +122,11 @@ def normalize_email(value: str | None) -> str:
 
 # Grant-only Cashfree identifiers and fixed monthly amounts. Annual IDs and
 # amounts are deliberately absent: annual checkout is not implemented.
+BUNDLE_TIERS = {
+    "plus_mira": "plus",
+    "pro_mira": "pro",
+    "enterprise_mira_fleet": "enterprise",
+}
 LINK_PLANS = {
     "grant_plus_monthly_inr": "plus",
     "grant-plus-monthly-inr": "plus",
@@ -131,11 +136,43 @@ LINK_PLANS = {
     "grant-pro-monthly-inr": "pro",
     "grant_pro_monthly_inr_link": "pro",
     "grant-pro-monthly-inr-link": "pro",
+    "grant_plus_mira_monthly_inr": "plus_mira",
+    "grant-plus-mira-monthly-inr": "plus_mira",
+    "grant_plus_mira_monthly_inr_link": "plus_mira",
+    "grant-plus-mira-monthly-inr-link": "plus_mira",
+    "grant_pro_mira_monthly_inr": "pro_mira",
+    "grant-pro-mira-monthly-inr": "pro_mira",
+    "grant_pro_mira_monthly_inr_link": "pro_mira",
+    "grant-pro-mira-monthly-inr-link": "pro_mira",
 }
 AMOUNT_PLANS = {
-    "INR": {Decimal("2400"): "plus", Decimal("12600"): "pro"},
-    "USD": {Decimal("20"): "plus", Decimal("150"): "pro"},
+    "INR": {
+        Decimal("2400"): "plus",
+        Decimal("12600"): "pro",
+        Decimal("4400"): "plus_mira",
+        Decimal("14600"): "pro_mira",
+        Decimal("345000"): "enterprise_mira_fleet",
+    },
+    "USD": {
+        Decimal("20"): "plus",
+        Decimal("150"): "pro",
+        Decimal("50"): "plus_mira",
+        Decimal("180"): "pro_mira",
+        Decimal("4050"): "enterprise_mira_fleet",
+    },
 }
+
+
+def core_tier(plan: str) -> str:
+    """Map a checkout slug (including bundles) to the entitlement tier."""
+    key = str(plan or "").strip().lower().replace("-", "_")
+    return BUNDLE_TIERS.get(key, key)
+
+
+def resolve_bundle(plan: str) -> str:
+    """Return the bundle slug for a checkout slug, or an empty string."""
+    key = str(plan or "").strip().lower().replace("-", "_")
+    return key if key in BUNDLE_TIERS else ""
 
 
 def _decimal(value: str | None) -> Decimal | None:
@@ -270,14 +307,20 @@ def _cashfree_event_id(payload: Mapping[str, Any], obj: Mapping[str, Any], statu
     return ":".join(cleaned) if len(cleaned) > 1 else ""
 
 
-def _plan_from_payload(payload: Mapping[str, Any], obj: Mapping[str, Any]) -> str:
+def _plan_slug_from_payload(payload: Mapping[str, Any], obj: Mapping[str, Any]) -> str:
     notes = _notes(obj) or _notes(payload)
     plan = _first(notes, "plan", "plan_tier", "grant_plan")
     plan = plan or _first(obj, "plan", "plan_tier") or _first(payload, "plan")
-    plan = plan.strip().lower()
+    plan = plan.strip().lower().replace("-", "_")
     if plan:
-        return plan if plan in {"plus", "pro", "enterprise"} else "plus"
+        if plan in BUNDLE_TIERS:
+            return plan
+        return plan if plan in PAID_TIERS else "plus"
     return plan_from_ids_and_amount(obj, payload) or "plus"
+
+
+def _plan_from_payload(payload: Mapping[str, Any], obj: Mapping[str, Any]) -> str:
+    return core_tier(_plan_slug_from_payload(payload, obj))
 
 
 def normalize_event(payload: Mapping[str, Any]) -> dict[str, str] | None:
@@ -323,6 +366,7 @@ def normalize_event(payload: Mapping[str, Any]) -> dict[str, str] | None:
             "checkout_id": _first(obj, "link_id", "cf_link_id", "id"),
             "payment_ref": payment_ref_from(order, obj, payload),
             "paid_at": paid_at_from(payload, obj, order),
+            "bundle": "" if cancelled else resolve_bundle(_plan_slug_from_payload(payload, obj)),
         }
 
     if any(word in event_type for word in ("deleted", "canceled", "cancelled", "expired")):
@@ -334,6 +378,7 @@ def normalize_event(payload: Mapping[str, Any]) -> dict[str, str] | None:
             "event_id": _first(payload, "id"),
             "customer_ref": _first(obj, "customer", "customer_id"),
             "checkout_id": _first(obj, "id", "checkout_id"),
+            "bundle": "",
         }
 
     if any(word in event_type for word in ("completed", "paid", "active", "updated")):
@@ -347,6 +392,7 @@ def normalize_event(payload: Mapping[str, Any]) -> dict[str, str] | None:
             "checkout_id": _first(obj, "id", "checkout_id"),
             "payment_ref": _first(obj, "id", "checkout_id"),
             "paid_at": paid_at_from(payload, obj),
+            "bundle": resolve_bundle(_plan_slug_from_payload(payload, obj)),
         }
 
     return None
@@ -392,7 +438,8 @@ def normalize_cashfree_receipt(payload: Mapping[str, Any]) -> dict[str, str] | N
     )
     if not recognized or not paid_status:
         return None
-    plan = plan_from_ids_and_amount(form, order, obj, data, payload)
+    plan_slug = plan_from_ids_and_amount(form, order, obj, data, payload)
+    plan = core_tier(plan_slug)
     if plan not in PAID_TIERS:
         return None
     email = customer_email_from(order, obj, data, payload)
@@ -411,6 +458,7 @@ def normalize_cashfree_receipt(payload: Mapping[str, Any]) -> dict[str, str] | N
         "event_id": event_id,
         "event_type": event_type or "cashfree_payment",
         "tier": plan,
+        "bundle": resolve_bundle(plan_slug),
         "email": email,
         "payment_ref": payment_ref,
         "paid_at": paid_at_from(payload, data, obj, order),
@@ -441,6 +489,7 @@ def normalize_form_event(
     return {
         "org_id": org,
         "tier": receipt["tier"],
+        "bundle": receipt.get("bundle", ""),
         "status": "active",
         "event_type": receipt["event_type"],
         "event_id": receipt["event_id"],

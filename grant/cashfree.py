@@ -70,14 +70,26 @@ def _currency(environ: Mapping[str, str]) -> str:
 
 
 def price_for(plan: str, cycle: str, currency: str) -> float:
-    selected = plans.tier(plan)
-    if selected.id not in {"plus", "pro"}:
-        raise CashfreeError("This plan does not use Cashfree payment links.")
-    value = (
-        selected.annual_inr if currency == "INR" else selected.annual_usd
-    ) if cycle == "annual" else (
-        selected.monthly_inr if currency == "INR" else selected.monthly_usd
-    )
+    key = plans.canonical_slug(plan)
+    selected_bundle = plans.bundle(key)
+    if selected_bundle is not None:
+        if cycle == "annual":
+            value = (
+                selected_bundle.annual_inr if currency == "INR" else selected_bundle.annual_usd
+            )
+        else:
+            value = (
+                selected_bundle.monthly_inr if currency == "INR" else selected_bundle.monthly_usd
+            )
+    else:
+        selected = plans.tier(key)
+        if selected.id not in {"plus", "pro"}:
+            raise CashfreeError("This plan does not use Cashfree payment links.")
+        value = (
+            selected.annual_inr if currency == "INR" else selected.annual_usd
+        ) if cycle == "annual" else (
+            selected.monthly_inr if currency == "INR" else selected.monthly_usd
+        )
     if value is None or float(value) <= 0:
         raise CashfreeError("Plan price is not configured.")
     return round(float(value), 2)
@@ -135,21 +147,26 @@ def validate_link_url(url: str) -> str:
 MONTHLY_FORM_URLS = {
     "plus": "https://payments.cashfree.com/forms/grant-plus-monthly-inr",
     "pro": "https://payments.cashfree.com/forms/grant-pro-monthly-inr",
+    "plus_mira": "https://payments.cashfree.com/forms/grant-plus-mira-monthly-inr",
+    "pro_mira": "https://payments.cashfree.com/forms/grant-pro-mira-monthly-inr",
 }
 MONTHLY_FORM_URL_ENV_KEYS = {
     "plus": "GRANT_CASHFREE_PLUS_MONTHLY_URL",
     "pro": "GRANT_CASHFREE_PRO_MONTHLY_URL",
+    "plus_mira": "GRANT_CASHFREE_PLUS_MIRA_MONTHLY_URL",
+    "pro_mira": "GRANT_CASHFREE_PRO_MIRA_MONTHLY_URL",
 }
 
 
 def monthly_form_url(plan: str, *, env: Mapping[str, str] | None = None) -> str:
-    """Return the fixed hosted monthly form for a paid plan.
+    """Return the fixed hosted monthly form for a paid plan or bundle.
 
     Concierge uses the Plus monthly form. Only allowlisted Cashfree hosts are
     accepted, so a misconfigured URL can never redirect a buyer off-site.
     """
     environ = env if env is not None else os.environ
-    key = "plus" if str(plan).strip().lower() == "concierge" else str(plan).strip().lower()
+    raw = str(plan).strip().lower()
+    key = "plus" if raw == "concierge" else plans.canonical_slug(raw)
     if key not in MONTHLY_FORM_URLS:
         raise CashfreeError("This plan does not use Cashfree payment links.")
     configured = str(environ.get(MONTHLY_FORM_URL_ENV_KEYS[key], "")).strip()
@@ -233,7 +250,9 @@ def create_payment_link(
     request_id = str(uuid.uuid4())
     idempotency_key = str(uuid.uuid5(IDEMPOTENCY_NAMESPACE, link_id))
     base_url = SANDBOX_BASE_URL if mode == "sandbox" else PRODUCTION_BASE_URL
-    purpose = f"Grant {plans.tier(selected_plan).name} ({selected_cycle.title()})"
+    selected_bundle = plans.bundle(selected_plan)
+    plan_label = selected_bundle.name if selected_bundle else plans.tier(selected_plan).name
+    purpose = f"Grant {plan_label} ({selected_cycle.title()})"
 
     body: dict[str, Any] = {
         "link_id": link_id,

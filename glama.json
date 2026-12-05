@@ -6,7 +6,7 @@
   "name": "grant",
   "displayName": "Grant · Human-in-the-loop approvals",
   "description": "Zero-custody consent infrastructure for AI agents. Grant pauses proposed tool calls, asks one human, signs agent identities and handoff receipts, and returns verifiable proof with no credentials, payment details, or raw scope values.",
-  "version": "2.5.3",
+  "version": "2.6.0",
   "license": "MIT",
   "repository": {
     "type": "git",

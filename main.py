@@ -38,9 +38,11 @@ from grant import (
     db as dbmod,
     emailer,
     login_library,
+    mira,
     plans,
     policies,
     policy_compiler,
+    referrals,
     telemetry,
 )
 
@@ -342,6 +344,74 @@ _V2_SQLITE_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_agent_handoffs_workspace ON agent_handoffs(workspace, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_agent_handoffs_parent ON agent_handoffs(parent_handoff_id)",
     "CREATE INDEX IF NOT EXISTS idx_agent_handoffs_identity ON agent_handoffs(agent_identity_id, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS mira_tasks (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        template TEXT NOT NULL,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        summary TEXT NOT NULL DEFAULT '',
+        params_json TEXT NOT NULL DEFAULT '{}',
+        result_summary TEXT NOT NULL DEFAULT '',
+        error_code TEXT NOT NULL DEFAULT '',
+        request_id TEXT NOT NULL DEFAULT '',
+        rewind_receipt_id TEXT NOT NULL DEFAULT '',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        due_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_mira_tasks_org ON mira_tasks(org_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_mira_tasks_due ON mira_tasks(status, due_at)",
+    "CREATE INDEX IF NOT EXISTS idx_mira_tasks_template ON mira_tasks(template, status)",
+    """
+    CREATE TABLE IF NOT EXISTS mira_task_runs (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        org_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_mira_task_runs_task ON mira_task_runs(task_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_mira_task_runs_org ON mira_task_runs(org_id, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS mira_referral_codes (
+        org_id TEXT PRIMARY KEY,
+        code TEXT UNIQUE NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mira_referrals (
+        id TEXT PRIMARY KEY,
+        referrer_org_id TEXT NOT NULL,
+        invitee_org_id TEXT NOT NULL UNIQUE,
+        code TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        device_hash TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        verified_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_mira_referrals_referrer ON mira_referrals(referrer_org_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_mira_referrals_device ON mira_referrals(device_hash, status)",
+    """
+    CREATE TABLE IF NOT EXISTS mira_referral_milestones (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        milestone INTEGER NOT NULL,
+        tier TEXT NOT NULL,
+        days INTEGER NOT NULL,
+        granted_at TEXT NOT NULL,
+        expires_at TEXT,
+        UNIQUE (org_id, milestone)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_mira_referral_milestones_org ON mira_referral_milestones(org_id, milestone)",
 )
 
 
@@ -793,7 +863,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Grant",
-    version="2.5.3",
+    version="2.6.0",
     description="Consent infrastructure for AI agents. One link. One decision. Full audit.",
     lifespan=lifespan,
     docs_url=None,
@@ -4650,6 +4720,12 @@ body{margin:0;min-height:100vh;background:var(--paper);color:var(--ink);font:16p
 .nav{display:flex;gap:22px;align-items:center;flex-wrap:wrap}
 .nav a{color:var(--muted);font-size:.9rem;text-decoration:none}
 .nav a:hover{color:var(--burgundy)}
+.top-actions{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+.mira-pill{position:relative;display:inline-flex;align-items:center;gap:8px;padding:8px 15px;border-radius:999px;text-decoration:none;color:var(--burgundy);font-size:.82rem;font-weight:800;letter-spacing:.01em;background:linear-gradient(135deg,rgba(255,255,255,.9),rgba(255,255,255,.42));border:1px solid rgba(109,32,56,.18);box-shadow:0 10px 26px rgba(79,41,52,.12),inset 0 1px 0 rgba(255,255,255,.85);backdrop-filter:blur(20px) saturate(150%);-webkit-backdrop-filter:blur(20px) saturate(150%);transition:transform .2s ease,box-shadow .2s ease}
+.mira-pill:hover{transform:translateY(-1px);box-shadow:0 14px 30px rgba(79,41,52,.17),inset 0 1px 0 rgba(255,255,255,.9)}
+.mira-glow{width:8px;height:8px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#fff,#c98aa1 45%,var(--burgundy));box-shadow:0 0 0 4px rgba(109,32,56,.09);animation:miraPulse 3.2s ease-in-out infinite}
+@keyframes miraPulse{0%,100%{transform:scale(1);opacity:.9}50%{transform:scale(1.18);opacity:1}}
+@media(prefers-reduced-motion:reduce){.mira-glow{animation:none}}
 a:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid var(--burgundy);outline-offset:3px}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:0;border-radius:14px;padding:12px 18px;font-weight:700;cursor:pointer;text-decoration:none;transition:transform .18s ease,box-shadow .18s ease,background .18s ease;background:var(--burgundy);color:#fff8f2;box-shadow:0 12px 30px rgba(109,32,56,.18)}
 .btn:hover{transform:translateY(-2px);text-decoration:none;box-shadow:0 16px 34px rgba(109,32,56,.24)}
@@ -4988,7 +5064,10 @@ def header() -> str:
     return """
 <div class="top glass">
   <a class="brand" href="/"><span class="mark">G</span> Grant</a>
-  <nav class="nav"><a href="/docs">How it works</a><a href="/pricing">Plans</a><a href="/start">My workspace</a><a href="/signin">Sign in</a><a href="/stats">Activity</a></nav>
+  <div class="top-actions">
+    <a class="mira-pill" href="/mira"><span class="mira-glow"></span>Meet Mira — our AI Agent</a>
+    <nav class="nav"><a href="/docs">How it works</a><a href="/plans">Plans</a><a href="/start">My workspace</a><a href="/signin">Sign in</a><a href="/activity">Activity</a></nav>
+  </div>
 </div>
 """
 
@@ -6857,7 +6936,7 @@ def receipt_page(row: Any, verified: bool, payload: dict[str, Any] | None) -> st
   <span class="eyebrow"><span class="dot"></span> Meet Mira</span>
   <h2 style="margin:.45rem 0 .5rem">An always-on worker behind the same quiet gate.</h2>
   <p class="sub">Mira is a calm digital worker that watches, replies, and follows up while your device is off. Every sensitive action comes back to Grant for your approval — and leaves a signed receipt like this one.</p>
-  <p><a class="btn" href="https://mira-worker.vercel.app?from=grant-receipt">Meet Mira →</a> <a class="btn ghost" href="https://mira-worker.vercel.app/pricing?from=grant-receipt">See Mira plans</a></p>
+  <p><a class="btn" href="/mira?from=grant-receipt">Meet Mira →</a> <a class="btn ghost" href="/plans#bundles">See Mira plans</a></p>
   <p class="watermark">Mira never holds card data, passwords, or secrets.</p>
 </section>
 """
@@ -7208,6 +7287,16 @@ async def verify_magic_link(
     telemetry.record_login(
         http_request, subject=user["id"], email=str(row["email"]), source="magic_link"
     )
+    referral_code = referrals.normalize_code(http_request.cookies.get("grant_ref", ""))
+    if referral_code and org:
+        try:
+            referrals.register_referral(
+                referral_code,
+                org,
+                device_hash=telemetry.device_hash(http_request),
+            )
+        except referrals.ReferralError:
+            pass
     target = safe_next_path(next) if next else ""
     if not target or target == "/pricing" or not target.startswith("/"):
         target = f"/w/{org}"
@@ -7221,6 +7310,8 @@ async def verify_magic_link(
         secure=http_request.url.scheme == "https",
         path="/",
     )
+    if referral_code:
+        response.delete_cookie("grant_ref", path="/")
     return response
 
 
@@ -7722,14 +7813,14 @@ async def checkout(plan: str, cycle: str = "monthly", org_id: str = "public") ->
     org = billing.safe_org_id(org_id)
     if not org:
         raise HTTPException(status_code=400, detail="A valid org_id is required.")
-    key = str(plan or "").strip().lower()
-    hosted = key in {"plus", "pro", "concierge"}
-    if key == "enterprise":
+    key = plans.canonical_slug(plan)
+    hosted = key in {"plus", "pro", "concierge", "plus_mira", "pro_mira"}
+    if key in {"enterprise", "enterprise_mira_fleet"}:
         url = billing.enterprise_contact_url(org) or f"{PUBLIC_BASE_URL}/pricing#enterprise"
     elif hosted:
         if not get_workspace(org):
             return RedirectResponse(
-                f"/signin?{urlencode({'next': '/pricing'})}", status_code=303
+                f"/signin?{urlencode({'next': '/plans'})}", status_code=303
             )
         get_plan(org)
         try:
@@ -7744,6 +7835,12 @@ async def checkout(plan: str, cycle: str = "monthly", org_id: str = "public") ->
     if hosted and (parts.scheme != "https" or parts.hostname not in cashfree.ALLOWED_LINK_HOSTS):
         raise HTTPException(status_code=502, detail="Checkout provider is misconfigured.")
     return RedirectResponse(url, status_code=302)
+
+
+@app.get("/checkout/{plan}")
+async def checkout_alias(plan: str, cycle: str = "monthly", org_id: str = "public") -> Response:
+    """Short alias for the versioned hosted-checkout redirect."""
+    return await checkout(plan, cycle=cycle, org_id=org_id)
 
 
 def action_from_receipt(receipt: dict[str, str]) -> dict[str, str] | None:
@@ -8044,7 +8141,7 @@ async def health_ready() -> JSONResponse:
             "database": "connected",
             "environment": APP_ENV,
             "signing": signing_mode(),
-            "api_version": "2.5.3",
+            "api_version": "2.6.0",
             "pool": dbmod.pool_stats(),
         }
 
@@ -8114,6 +8211,406 @@ def stats_page() -> str:
 </section>
 """
     return page("Grant activity", body, "Public aggregate activity totals for Grant.")
+
+
+MIRA_STYLE = """<style>
+.mira-hero{padding:44px 40px}
+.mira-hero h1{font-size:clamp(2.1rem,4.6vw,3.4rem)}
+.mira-ask{display:flex;gap:10px;margin:22px 0 14px;padding:10px;border-radius:18px;background:linear-gradient(135deg,rgba(255,255,255,.92),rgba(255,255,255,.5));border:1px solid var(--line);box-shadow:0 14px 34px rgba(79,41,52,.09)}
+.mira-ask input{flex:1;border:0;background:transparent;padding:12px 14px;font:inherit;color:var(--ink);outline:none}
+.mira-ask input::placeholder{color:var(--muted)}
+.chip-form{display:inline}
+.chip-form button{border:1px solid var(--line);background:rgba(255,255,255,.66);color:var(--ink);border-radius:999px;padding:8px 13px;font:inherit;font-size:.82rem;cursor:pointer;transition:transform .18s ease,border-color .18s ease}
+.chip-form button:hover{transform:translateY(-1px);border-color:rgba(109,32,56,.3);color:var(--burgundy)}
+.mira-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:16px}
+.mira-item{padding:16px 18px;border:1px solid var(--line);border-radius:16px;background:#fff;display:grid;gap:6px}
+.mira-item h3{font-size:1rem;margin:0}
+.mira-item .meta{font-size:.76rem;color:var(--muted)}
+.mira-status{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:.72rem;font-weight:800;letter-spacing:.02em;width:max-content}
+.mira-status::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.mira-status.queued{background:rgba(125,107,105,.12);color:#6d5b59}
+.mira-status.running{background:rgba(109,32,56,.1);color:var(--burgundy)}
+.mira-status.checkpoint{background:rgba(180,120,20,.14);color:#8a5a06}
+.mira-status.completed{background:rgba(38,120,76,.12);color:#1f6b42}
+.mira-status.safehold{background:rgba(160,40,40,.12);color:#9c2626}
+.mira-legend{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 4px}
+.mira-empty{padding:22px;border:1px dashed var(--line);border-radius:16px;color:var(--muted);background:rgba(255,255,255,.55)}
+.pricing-toggle{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0}
+.pricing-toggle a{padding:8px 14px;border-radius:999px;border:1px solid var(--line);text-decoration:none;font-size:.82rem;font-weight:700;color:var(--muted);background:rgba(255,255,255,.6)}
+.pricing-toggle a.active{background:var(--burgundy);border-color:var(--burgundy);color:#fff8f2}
+.price-stack{display:grid;grid-template-columns:1fr 1fr;gap:18px;align-items:start;margin-top:18px}
+.price-panel{padding:22px;border:1px solid var(--line);border-radius:20px;background:linear-gradient(135deg,rgba(255,255,255,.9),rgba(255,255,255,.52))}
+.price-panel h2{margin-top:4px}
+.price-row{display:grid;grid-template-columns:1.2fr auto;gap:10px;align-items:start;padding:14px 0;border-top:1px solid var(--line)}
+.price-row:first-of-type{border-top:0}
+.price-row h3{margin:0 0 2px;font-size:1.02rem}
+.price-row p{margin:0;font-size:.84rem;color:var(--muted)}
+.price-amount{font-family:ui-serif,Georgia,serif;font-size:1.32rem;font-weight:700;color:var(--ink);white-space:nowrap;text-align:right}
+.price-amount small{display:block;font-family:inherit;font-size:.68rem;color:var(--muted);font-weight:600}
+.price-row a{grid-column:2;justify-self:end;font-size:.8rem}
+.ref-ladder{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-top:18px}
+.ref-step{padding:18px;border:1px solid var(--line);border-radius:16px;background:#fff}
+.ref-step strong{display:block;font-family:ui-serif,Georgia,serif;font-size:1.5rem;color:var(--burgundy)}
+.ref-code{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:16px 0}
+.ref-code code{font-size:1.1rem;padding:10px 14px;border-radius:12px;background:var(--paper-deep);border:1px solid var(--line)}
+@media(max-width:760px){.price-stack{grid-template-columns:1fr}.mira-ask{flex-wrap:wrap}.mira-ask .btn{width:100%}}
+</style>"""
+
+
+def _principal_org(principal: dict[str, Any] | None) -> str:
+    if not principal:
+        return ""
+    raw = str(principal.get("org_id") or "").strip()
+    return safe_org_id(raw) if raw else ""
+
+
+def _mira_status_class(status: str) -> str:
+    return {
+        "queued": "queued",
+        "running": "running",
+        "paused_checkpoint": "checkpoint",
+        "completed": "completed",
+        "paused_safe_hold": "safehold",
+        "canceled": "queued",
+    }.get(str(status or ""), "queued")
+
+
+def _mira_legend_html() -> str:
+    return '<div class="mira-legend">' + "".join(
+        f'<span class="mira-status {_mira_status_class(item["status"])}">{clean(item["label"], 40)}</span>'
+        for item in mira.status_legend()
+    ) + "</div>"
+
+
+def _mira_item_html(item: dict[str, Any]) -> str:
+    links = []
+    if item.get("request_id"):
+        links.append(f'<span class="meta">Approval {clean(item["request_id"], 40)}</span>')
+    if item.get("rewind_receipt_id"):
+        links.append(f'<span class="meta">Rewind {clean(item["rewind_receipt_id"], 40)}</span>')
+    if item.get("error_code"):
+        links.append(f'<span class="meta">Code: {clean(item["error_code"], 40)}</span>')
+    detail = item.get("result") or item.get("summary") or ""
+    return (
+        '<article class="mira-item">'
+        f'<span class="mira-status {_mira_status_class(item.get("status", ""))}">'
+        f'{clean(item.get("status_label") or mira.status_label(item.get("status", "")), 60)}</span>'
+        f'<h3>{clean(item.get("title") or item.get("template_title") or "Mira task", 160)}</h3>'
+        f'<p class="meta">{clean(detail, 320)}</p>'
+        f'<p class="meta">{clean(item.get("created_at", ""), 40)}</p>'
+        + "".join(links)
+        + "</article>"
+    )
+
+
+def _mira_feed_html(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return '<p class="mira-empty">No Mira runs yet. Ask anything above and the first auditable run will appear here.</p>'
+    return '<div class="mira-grid">' + "".join(_mira_item_html(item) for item in items) + "</div>"
+
+
+def mira_page(org_id: str = "", *, error: str = "") -> str:
+    owner = safe_org_id(org_id) if str(org_id or "").strip() else ""
+    items = mira.list_activity(owner, limit=24) if owner else []
+    active = mira.active_count(owner) if owner else 0
+    chips = "".join(
+        '<form class="chip-form" method="post" action="/mira/tasks">'
+        f'<input type="hidden" name="template" value="{clean(chip["id"], 40)}">'
+        f'<input type="hidden" name="prompt" value="{clean(chip["example"], 300)}">'
+        f'<input type="hidden" name="next" value="/mira">'
+        f'<button type="submit">{clean(chip.get("chip") or chip["title"], 80)}</button></form>'
+        for chip in mira.STARTER_CHIPS
+    )
+    account_note = (
+        f'<p class="sub">Working inside <strong>{clean(owner, 60)}</strong> · '
+        f'<a href="/account">manage your workspace</a> · <a href="/plans#bundles">see plans</a></p>'
+        if owner
+        else '<p class="sub"><a href="/signin?next=/mira">Sign in</a> to run Mira on your workspace. '
+        'You can still read how every status stays auditable.</p>'
+    )
+    error_html = f'<p class="alert">{clean(error, 200)}</p>' if error else ""
+    body = header() + MIRA_STYLE + f"""
+<section class="hero glass mira-hero">
+  <span class="eyebrow"><span class="dot"></span> Native Mira · audited by Grant</span>
+  <h1>Meet Mira — <em>your AI agent.</em></h1>
+  <p class="lede">Ask once. Mira works quietly in the background, then pauses at a Grant checkpoint whenever an action is sensitive. Nothing is sent, spent, or changed without your decision — and every run keeps a receipt.</p>
+  <form class="mira-ask" method="post" action="/mira/tasks">
+    <input type="text" name="prompt" maxlength="500" placeholder="Ask Anything" aria-label="Ask Anything" required>
+    <button class="btn" type="submit">Ask Mira</button>
+  </form>
+  <div class="chips">{chips}</div>
+  {account_note}
+  {error_html}
+</section>
+<section class="section glass">
+  <span class="eyebrow"><span class="dot"></span> Live, auditable activity</span>
+  <h2>Every run has a state you can read.</h2>
+  <p class="sub">Active runs now: <strong>{active}</strong>. The feed refreshes itself without reloading the page.</p>
+  {_mira_legend_html()}
+  <div id="mira-feed" data-count="{len(items)}">{_mira_feed_html(items)}</div>
+</section>
+<section class="section glass">
+  <h2>How Mira stays safe.</h2>
+  <div class="connect-grid">
+    <div class="connect-card"><span class="eyebrow">GRANT CHECKPOINT</span><h3>Sensitive actions pause</h3><p>Outbound replies and research pause at <span class="mono">/v1/approvals</span> with a rewind preview before anything leaves your workspace.</p></div>
+    <div class="connect-card"><span class="eyebrow">SAFE-HOLD</span><h3>Failures never loop</h3><p>A timeout, malformed result, rate limit, or repeated error becomes <strong>Safe-Hold Paused</strong>. Mira stops and asks instead of guessing.</p></div>
+    <div class="connect-card"><span class="eyebrow">BOUNDED CRON</span><h3>No daemons</h3><p>One short, cron-only tick claims at most 25 due runs and finishes inside the serverless budget.</p></div>
+  </div>
+</section>
+<script>
+(function(){{
+  var feed = document.getElementById('mira-feed');
+  if(!feed) return;
+  function cls(status){{
+    return {{queued:'queued',running:'running',paused_checkpoint:'checkpoint',completed:'completed',paused_safe_hold:'safehold',canceled:'queued'}}[status] || 'queued';
+  }}
+  function el(tag, text, cls){{
+    var node = document.createElement(tag);
+    if(text) node.textContent = text;
+    if(cls) node.className = cls;
+    return node;
+  }}
+  function render(items){{
+    if(!items || !items.length){{
+      feed.innerHTML = '';
+      var empty = el('p','No Mira runs yet. Ask anything above and the first auditable run will appear here.','mira-empty');
+      feed.appendChild(empty);
+      return;
+    }}
+    var grid = el('div', '', 'mira-grid');
+    items.forEach(function(item){{
+      var card = el('article', '', 'mira-item');
+      card.appendChild(el('span', item.status_label, 'mira-status ' + cls(item.status)));
+      card.appendChild(el('h3', item.title || item.template_title || 'Mira task'));
+      card.appendChild(el('p', item.result || item.summary || '', 'meta'));
+      card.appendChild(el('p', item.created_at || '', 'meta'));
+      grid.appendChild(card);
+    }});
+    feed.innerHTML = '';
+    feed.appendChild(grid);
+    feed.setAttribute('data-count', String(items.length));
+  }}
+  function load(){{
+    fetch('/api/mira/activity?limit=24', {{cache:'no-store'}})
+      .then(function(response){{if(!response.ok) throw new Error('feed unavailable'); return response.json();}})
+      .then(function(body){{ if(body && Array.isArray(body.items)){{ render(body.items); }} }})
+      .catch(function(){{}});
+  }}
+  setInterval(function(){{ if(document.visibilityState === 'visible'){{ load(); }} }}, 15000);
+  document.addEventListener('visibilitychange', function(){{ if(document.visibilityState === 'visible'){{ load(); }} }});
+}})();
+</script>
+"""
+    return page("Meet Mira — Grant", body, "Meet Mira, Grant's native AI agent with auditable background runs and Grant checkpoints.")
+
+
+def _activity_grant_items(org_id: str) -> list[dict[str, Any]]:
+    if not org_id:
+        return []
+    items: list[dict[str, Any]] = []
+    with transaction() as conn:
+        rows = conn.execute(
+            "SELECT id, agent, action, status, decision, created_at FROM requests "
+            "WHERE workspace = ? ORDER BY created_at DESC LIMIT 12",
+            (org_id,),
+        ).fetchall()
+        for raw in rows:
+            row = dict(raw)
+            decided = bool(row.get("decision") or "")
+            status = "completed" if decided else ("paused_safe_hold" if str(row.get("status") or "") == "expired" else "paused_checkpoint")
+            items.append(
+                {
+                    "title": f"{row.get('agent') or 'Agent'} · {row.get('action') or 'action'}",
+                    "status": status,
+                    "status_label": mira.status_label(status),
+                    "summary": "Approval decided." if decided else "Waiting at a Grant checkpoint.",
+                    "created_at": str(row.get("created_at") or ""),
+                }
+            )
+        rewinds = conn.execute(
+            "SELECT id, action, status, created_at FROM rewind_receipts "
+            "WHERE workspace = ? ORDER BY created_at DESC LIMIT 8",
+            (org_id,),
+        ).fetchall()
+        for raw in rewinds:
+            row = dict(raw)
+            items.append(
+                {
+                    "title": f"Rewind · {row.get('action') or 'undo'}",
+                    "status": "completed" if str(row.get("status")) in {"undone", "rewound"} else "running",
+                    "status_label": mira.status_label("completed" if str(row.get("status")) in {"undone", "rewound"} else "running"),
+                    "summary": f"Rewind receipt {row.get('id') or ''} is {row.get('status') or 'previewed'}.",
+                    "created_at": str(row.get("created_at") or ""),
+                }
+            )
+    return items
+
+
+def activity_page(org_id: str = "") -> str:
+    owner = safe_org_id(org_id) if str(org_id or "").strip() else ""
+    items = mira.list_activity(owner, limit=24) if owner else []
+    grant_items = _activity_grant_items(owner)
+    combined = items + grant_items
+    combined.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    totals = stats_snapshot()
+    cards = (
+        ("total_all_time", "Combined records"),
+        ("approvals", "Approvals"),
+        ("escrow", "Escrow"),
+        ("affect", "Affect"),
+        ("delegation", "Delegation"),
+        ("rewind", "Rewind"),
+    )
+    cards_html = "".join(
+        f'<div class="op-card"><div class="num">{int(totals[key])}</div><div class="label">{label}</div></div>'
+        for key, label in cards
+    )
+    account_note = (
+        f'<p class="sub">Showing <strong>{clean(owner, 60)}</strong> · <a href="/mira">run Mira</a> · <a href="/referrals">referrals</a></p>'
+        if owner
+        else '<p class="sub"><a href="/signin?next=/activity">Sign in</a> to see your workspace activity, or read the public totals below.</p>'
+    )
+    body = header() + MIRA_STYLE + f"""
+<section class="section glass">
+  <span class="eyebrow"><span class="dot"></span> Activity</span>
+  <h1>One calm feed.</h1>
+  <p class="sub">Mira runs, Grant checkpoints, and rewind receipts stay in the same audit trail. Sensitive runs pause at a checkpoint; failures pause safely.</p>
+  {account_note}
+  {_mira_legend_html()}
+  <div class="mira-grid">{_mira_feed_html(combined) if combined else _mira_feed_html([])}</div>
+</section>
+<section class="section glass">
+  <h2>Public totals.</h2>
+  <p class="sub">Aggregate only. No names, emails, or scope values.</p>
+  <div class="op-grid">{cards_html}</div>
+</section>
+"""
+    return page("Activity — Grant", body, "Auditable Mira and Grant activity in one calm feed.", private=not owner)
+
+
+def _plan_price(monthly: Any) -> str:
+    try:
+        value = int(monthly or 0)
+    except (TypeError, ValueError):
+        value = 0
+    return f"${value:,}/mo"
+
+
+def plans_page(org_id: str = "") -> str:
+    owner = safe_org_id(org_id) if str(org_id or "").strip() else ""
+    rows = plans.public_pricing()
+    standalone: list[str] = []
+    for row in rows:
+        tier_id = str(row["id"])
+        mira_info = row.get("mira") or {}
+        if tier_id == "free":
+            mira_line = "All 5 services · 1 Mira starter worker up to 2 hrs/day"
+            action = f'<a href="/signup?next=/mira">Start free</a>'
+        elif tier_id in {"plus", "pro"}:
+            mira_line = f'Without Mira · Optional + Mira bundle +${plans.MIRA_BUNDLE_USD}/mo'
+            if owner:
+                action = f'<a href="/v1/checkout/{tier_id}?org_id={clean(owner, 60)}">Choose {clean(row["name"], 40)}</a>'
+            else:
+                action = f'<a href="/signin?next=/plans">Sign in to choose</a>'
+        else:
+            mira_line = "Full Mira suite included free"
+            action = '<a href="/pricing#enterprise">Book a call</a>' if not owner else f'<a href="/pricing?org_id={clean(owner, 60)}#enterprise">Talk to us</a>'
+        features = "".join(f"<li>{clean(item, 160)}</li>" for item in row.get("features", []))
+        standalone.append(
+            f'<div class="price-row"><div><h3>{clean(row["name"], 40)}</h3>'
+            f'<p>{clean(row.get("positioning", ""), 200)}</p>'
+            f'<p><strong>Mira:</strong> {mira_line}</p><ul class="device-list">{features}</ul></div>'
+            f'<div class="price-amount">{_plan_price(row.get("monthly_usd"))}<small>billed monthly</small></div>{action}</div>'
+        )
+    bundles: list[str] = []
+    for item in plans.public_bundles():
+        bundle_id = str(item["id"])
+        if bundle_id == "plus_mira":
+            breakdown = "$20 + $30"
+        elif bundle_id == "pro_mira":
+            breakdown = "$150 + $30"
+        else:
+            breakdown = "$4,000 + $50 dedicated fleet"
+        if bundle_id == "enterprise_mira_fleet":
+            action = f'<a href="/pricing?org_id={clean(owner, 60)}#enterprise">Talk to us</a>' if owner else '<a href="/pricing#enterprise">Book a call</a>'
+        elif owner:
+            action = f'<a href="/v1/checkout/{bundle_id}?org_id={clean(owner, 60)}">Choose {clean(item["name"], 40)}</a>'
+        else:
+            action = '<a href="/signin?next=/plans">Sign in to choose</a>'
+        features = "".join(f"<li>{clean(feature, 160)}</li>" for feature in item.get("features", []))
+        bundles.append(
+            f'<div class="price-row"><div><h3>{clean(item["name"], 60)}</h3>'
+            f'<p>{clean(item.get("positioning", ""), 220)}</p>'
+            f'<p><strong>Breakdown:</strong> {breakdown}</p><ul class="device-list">{features}</ul></div>'
+            f'<div class="price-amount">{_plan_price(item.get("monthly_usd"))}<small>billed monthly</small></div>{action}</div>'
+        )
+    return page(
+        "Plans — Grant",
+        header()
+        + MIRA_STYLE
+        + f"""
+<section class="section glass">
+  <span class="eyebrow"><span class="dot"></span> Plans</span>
+  <h1>Standalone Grant, or Grant + Mira.</h1>
+  <p class="sub">Use Grant on its own, or add Mira as a native bundle. Enterprise always includes the full Mira suite free; a dedicated Mira fleet is optional.</p>
+  <div class="pricing-toggle"><a class="active" href="#standalone">Standalone Grant</a><a href="#bundles">Grant + Mira</a><a href="/pricing">Annual pricing</a></div>
+  <div class="price-stack" id="standalone">
+    <div class="price-panel"><span class="eyebrow">STANDALONE GRANT</span><h2>Consent only.</h2>{''.join(standalone)}</div>
+    <div class="price-panel" id="bundles"><span class="eyebrow">GRANT + MIRA</span><h2>Consent plus a worker.</h2>{''.join(bundles)}</div>
+  </div>
+  <p class="alert">Mira is a Grant capability, not a separate platform. Every sensitive action still routes through <span class="mono">/v1/approvals</span> and <span class="mono">/v1/rewind/preview</span>.</p>
+</section>
+""",
+        "Standalone Grant pricing and optional Grant + Mira bundles.",
+    )
+
+
+def referrals_page(org_id: str = "") -> str:
+    owner = safe_org_id(org_id) if str(org_id or "").strip() else ""
+    status = referrals.milestone_status(owner) if owner else {
+        "code": "",
+        "verified": 0,
+        "granted": [],
+        "next_milestone": 20,
+        "remaining": 20,
+        "rewards": plans.referral_rewards(),
+    }
+    code = status.get("code") or ""
+    link = referrals.referral_link(owner, PUBLIC_BASE_URL) if owner else ""
+    ladder = "".join(
+        f'<div class="ref-step"><strong>{int(reward["milestone"])} verified</strong>'
+        f'<p>{clean(reward["tier_name"], 40)} free for +{int(reward["days"])} days</p></div>'
+        for reward in status.get("rewards", [])
+    )
+    history = referrals.reward_history(owner) if owner else []
+    history_html = "".join(
+        f'<li><strong>{clean(item["tier_name"], 40)}</strong> · milestone {int(item["milestone"])} · '
+        f'+{int(item["days"])} days · granted {clean(item["granted_at"], 40)}</li>'
+        for item in history
+    )
+    share = (
+        f'<div class="ref-code"><code>{clean(code, 20)}</code>'
+        f'<span class="meta">{clean(link, 200)}</span></div>'
+        if owner
+        else '<p class="sub"><a href="/signin?next=/referrals">Sign in</a> to get your referral link.</p>'
+    )
+    body = header() + MIRA_STYLE + f"""
+<section class="section glass">
+  <span class="eyebrow"><span class="dot"></span> Referrals</span>
+  <h1>Invite quiet builders.</h1>
+  <p class="sub">A referral counts only after the invitee verifies a unique identity and completes one real Grant or Mira action. Each milestone rewards exactly once.</p>
+  {share}
+  <div class="ref-ladder">{ladder}</div>
+  <div class="mira-grid" style="margin-top:18px">
+    <div class="mira-item"><span class="mira-status running">Verified</span><h3>{int(status.get("verified", 0))} invitees</h3><p class="meta">Next milestone: {clean(status.get("next_milestone") or "complete", 20)} · {int(status.get("remaining", 0))} to go</p></div>
+    <div class="mira-item"><span class="mira-status completed">Rewards</span><h3>{len(history)} granted</h3><p class="meta">One reward per milestone, applied to your plan expiry.</p></div>
+  </div>
+  <h2 style="margin-top:28px">Reward history</h2>
+  <ul class="device-list">{history_html or "<li>No milestones reached yet.</li>"}</ul>
+  <p class="alert">Anti-fraud: self-referrals, repeated devices, and inactive invitees never count. Codes are native to Grant at <span class="mono">/r/{{code}}</span>.</p>
+</section>
+"""
+    return page("Referrals — Grant", body, "Invite builders to Grant and unlock Plus, Pro, or Enterprise rewards.", private=not owner)
 
 
 @app.get("/stats", response_class=HTMLResponse)
@@ -9765,7 +10262,7 @@ def public_openapi_document() -> dict[str, Any]:
         "openapi": "3.1.0",
         "info": {
             "title": "Grant Zero-Wrapper API",
-            "version": "2.5.3",
+            "version": "2.6.0",
             "description": (
                 "Consent infrastructure for AI agents. API keys are Bearer "
                 "gr_live_... strings. Credential-less calls are limited to "
@@ -10502,7 +10999,7 @@ def public_openapi_document() -> dict[str, Any]:
             },
         },
         "x-grant": {
-            "version": "2.5.3",
+            "version": "2.6.0",
             "demo_limit_per_hour": DEMO_LIMIT_PER_HOUR,
             "callback_max_retries": CALLBACK_MAX_RETRIES,
             "max_request_bytes": MAX_REQUEST_BYTES,
@@ -10580,7 +11077,7 @@ async def mcp(http_request: Request) -> Response:
                 "result": {
                     "protocolVersion": requested if requested == MCP_PROTOCOL_VERSION else MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "grant", "version": "2.5.3"},
+                    "serverInfo": {"name": "grant", "version": "2.6.0"},
                     "instructions": (
                         "Grant records one scoped human decision. It never sees credentials "
                         "or payment details."
@@ -11504,7 +12001,16 @@ async def robots_txt() -> str:
 @app.get("/sitemap.xml", response_class=PlainTextResponse)
 async def sitemap_xml() -> str:
     base = PUBLIC_BASE_URL or "https://grant-approve.vercel.app"
-    pages = (("/", "1.0"), ("/docs", "0.9"), ("/pricing", "0.8"), ("/stats", "0.7"), ("/start", "0.6"))
+    pages = (
+        ("/", "1.0"),
+        ("/docs", "0.9"),
+        ("/plans", "0.9"),
+        ("/mira", "0.9"),
+        ("/pricing", "0.8"),
+        ("/referrals", "0.7"),
+        ("/stats", "0.7"),
+        ("/start", "0.6"),
+    )
     urls = "".join(
         f"<url><loc>{html.escape(base)}{path}</loc><priority>{priority}</priority></url>"
         for path, priority in pages
@@ -11514,3 +12020,171 @@ async def sitemap_xml() -> str:
         '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
         f"{urls}</urlset>"
     )
+
+
+# ---------------------------------------------------------------------------
+# v2.6.0 — native Mira pages, activity, referrals, and the bounded cron tick.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/mira", response_class=HTMLResponse)
+async def mira_route(http_request: Request, error: str = "") -> HTMLResponse:
+    org = _principal_org(principal_from_request(http_request))
+    return HTMLResponse(
+        mira_page(org, error=error),
+        headers={"Cache-Control": NO_STORE_CACHE_CONTROL},
+    )
+
+
+@app.post("/mira/tasks")
+async def mira_task_submit(http_request: Request) -> Response:
+    if rate_limited(http_request):
+        raise HTTPException(status_code=429, detail="Too many Mira tasks. Slow down.")
+    principal = principal_from_request(http_request)
+    org = _principal_org(principal)
+    data = await _request_fields(http_request)
+    prompt = str(data.get("prompt") or "").strip()
+    template = str(data.get("template") or "").strip()
+    wants_json = "application/json" in http_request.headers.get("content-type", "")
+    if not org:
+        if wants_json:
+            raise HTTPException(status_code=401, detail="Sign in to run Mira.")
+        return RedirectResponse(
+            f"/signin?{urlencode({'next': '/mira'})}", status_code=303
+        )
+    try:
+        task = mira.create_task(org, prompt, template=template)
+    except mira.MiraError as exc:
+        if wants_json:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return RedirectResponse(
+            f"/mira?{urlencode({'error': str(exc)})}", status_code=303
+        )
+    if wants_json:
+        return JSONResponse(task, headers={"Cache-Control": NO_STORE_CACHE_CONTROL})
+    target = safe_next_path(str(data.get("next") or "/mira"))
+    return RedirectResponse(target, status_code=303)
+
+
+@app.get("/api/mira/activity")
+async def mira_activity_api(http_request: Request, limit: int = 24) -> JSONResponse:
+    org = _principal_org(principal_from_request(http_request))
+    items = mira.list_activity(org, limit=limit) if org else []
+    return JSONResponse(
+        {
+            "items": items,
+            "legend": mira.status_legend(),
+            "org_id": org,
+            "generated_at": iso(),
+        },
+        headers={"Cache-Control": NO_STORE_CACHE_CONTROL},
+    )
+
+
+def _mira_checkpoint(task: dict[str, Any]) -> dict[str, str] | None:
+    """Route a sensitive Mira task through Grant approvals and Ctrl+Z preview."""
+    org = safe_org_id(task.get("org_id"))
+    title = str(task.get("title") or "Mira sensitive action")[:500]
+    action = f"mira_{str(task.get('template') or 'action')}"[:120]
+    if not org:
+        return None
+    request = create_request(
+        RequestIn(
+            agent="Mira",
+            action=action,
+            summary=title,
+            scope={
+                "task_id": str(task.get("id") or "")[:80],
+                "template": str(task.get("template") or "")[:60],
+                "sensitive": True,
+            },
+            workspace=org,
+            channel="mira",
+            ttl_minutes=60,
+        )
+    )
+    receipt = create_rewind_preview(
+        RewindPreviewIn(
+            service_type="approval",
+            source_id=str(request.get("id") or "")[:120],
+            action=action,
+            summary=f"Rewind preview for {title}"[:500],
+            workspace=org,
+            scope={"task_id": str(task.get("id") or "")[:80]},
+            reason="mira_checkpoint",
+        )
+    )
+    return {
+        "request_id": str(request.get("id") or ""),
+        "rewind_receipt_id": str((receipt or {}).get("id") or ""),
+    }
+
+
+@app.api_route("/api/cron/mira-tick", methods=["GET", "POST"])
+async def mira_tick(http_request: Request) -> JSONResponse:
+    """Bounded, cron-only Mira tick. Never exposes a public execution loop."""
+    if not renewal_authorized(http_request):
+        raise HTTPException(status_code=401, detail="Cron authorization required.")
+    result = mira.tick(checkpoint=_mira_checkpoint)
+    return JSONResponse(
+        {"ok": True, "mira": result, "generated_at": iso()},
+        headers={"Cache-Control": NO_STORE_CACHE_CONTROL},
+    )
+
+
+@app.get("/plans", response_class=HTMLResponse)
+async def plans_route(http_request: Request) -> HTMLResponse:
+    org = _principal_org(principal_from_request(http_request))
+    return HTMLResponse(plans_page(org), headers={"Cache-Control": "public, s-maxage=60"})
+
+
+@app.get("/activity", response_class=HTMLResponse)
+async def activity_route(http_request: Request) -> HTMLResponse:
+    org = _principal_org(principal_from_request(http_request))
+    response = HTMLResponse(activity_page(org), headers={"Cache-Control": NO_STORE_CACHE_CONTROL})
+    if org:
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@app.get("/referrals", response_class=HTMLResponse)
+async def referrals_route(http_request: Request) -> HTMLResponse:
+    org = _principal_org(principal_from_request(http_request))
+    return HTMLResponse(referrals_page(org), headers={"Cache-Control": NO_STORE_CACHE_CONTROL})
+
+
+@app.post("/referrals/verify")
+async def referrals_verify(http_request: Request) -> Response:
+    principal = principal_from_request(http_request)
+    org = _principal_org(principal)
+    if not org:
+        return RedirectResponse(f"/signin?{urlencode({'next': '/referrals'})}", status_code=303)
+    device = telemetry.device_hash(http_request)
+    try:
+        result = referrals.verify_referral(org, device_hash=device)
+    except referrals.ReferralError as exc:
+        return RedirectResponse(
+            f"/referrals?{urlencode({'error': str(exc)})}", status_code=303
+        )
+    return RedirectResponse(
+        f"/referrals?{urlencode({'verified': '1' if result.get('ok') else '0'})}",
+        status_code=303,
+    )
+
+
+@app.get("/r/{code}")
+async def referral_redirect(code: str) -> RedirectResponse:
+    normalized = referrals.record_visit(code)
+    if not normalized or not referrals.org_for_code(normalized):
+        raise HTTPException(status_code=404, detail="Referral code not found.")
+    target = f"/signup?{urlencode({'ref': normalized, 'next': '/mira'})}"
+    response = RedirectResponse(target, status_code=303)
+    response.set_cookie(
+        "grant_ref",
+        normalized,
+        max_age=30 * 24 * 60 * 60,
+        httponly=True,
+        samesite="lax",
+        secure=bool(PUBLIC_BASE_URL),
+    )
+    return response

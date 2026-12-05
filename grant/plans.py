@@ -11,6 +11,12 @@ from typing import Any
 
 ANNUAL_DISCOUNT = 0.20
 TRIAL_DAYS = 14
+MIRA_BUNDLE_USD = 30
+MIRA_BUNDLE_INR = 2_000
+MIRA_FREE_DAILY_HOURS = 2
+MIRA_FREE_DAILY_SECONDS = MIRA_FREE_DAILY_HOURS * 60 * 60
+REFERRAL_REWARDS: dict[int, str] = {20: "plus", 50: "pro", 100: "enterprise"}
+REFERRAL_REWARD_DAYS = 30
 
 
 @dataclass(frozen=True)
@@ -154,6 +160,93 @@ TIERS: dict[str, Tier] = {
 }
 
 ORDER = ("free", "plus", "pro", "enterprise")
+PLAN_RANK = {name: index for index, name in enumerate(ORDER)}
+
+
+@dataclass(frozen=True)
+class Bundle:
+    """Optional ``+ Mira`` commercial bundle layered on a Grant core tier."""
+
+    id: str
+    name: str
+    base_tier: str
+    monthly_usd: int
+    monthly_inr: int
+    annual_usd: float | None
+    annual_inr: float | None
+    badge: str = ""
+    positioning: str = ""
+    features: tuple[str, ...] = ()
+    mira_included: bool = True
+    dedicated_fleet: bool = False
+
+
+BUNDLES: dict[str, Bundle] = {
+    "plus_mira": Bundle(
+        id="plus_mira",
+        name="Plus + Mira",
+        base_tier="plus",
+        monthly_usd=TIERS["plus"].monthly_usd + MIRA_BUNDLE_USD,
+        monthly_inr=TIERS["plus"].monthly_inr + MIRA_BUNDLE_INR,
+        annual_usd=round(
+            (TIERS["plus"].monthly_usd + MIRA_BUNDLE_USD) * 12 * (1 - ANNUAL_DISCOUNT), 2
+        ),
+        annual_inr=round(
+            (TIERS["plus"].monthly_inr + MIRA_BUNDLE_INR) * 12 * (1 - ANNUAL_DISCOUNT), 2
+        ),
+        badge="Most popular with Mira",
+        positioning="Grant Plus plus 24/7 always-on Mira execution while your devices are off.",
+        features=(
+            "Everything in Grant Plus",
+            "24/7 continuous device-off Mira execution",
+            "Up to 15 concurrent background tasks",
+            "Persistent cross-device memory",
+        ),
+    ),
+    "pro_mira": Bundle(
+        id="pro_mira",
+        name="Pro + Mira",
+        base_tier="pro",
+        monthly_usd=TIERS["pro"].monthly_usd + MIRA_BUNDLE_USD,
+        monthly_inr=TIERS["pro"].monthly_inr + MIRA_BUNDLE_INR,
+        annual_usd=round(
+            (TIERS["pro"].monthly_usd + MIRA_BUNDLE_USD) * 12 * (1 - ANNUAL_DISCOUNT), 2
+        ),
+        annual_inr=round(
+            (TIERS["pro"].monthly_inr + MIRA_BUNDLE_INR) * 12 * (1 - ANNUAL_DISCOUNT), 2
+        ),
+        badge="For specialist teams",
+        positioning="Grant Pro plus five specialized Mira workers and automated Ctrl+Z rules.",
+        features=(
+            "Everything in Grant Pro",
+            "5 specialized concurrent Mira workers",
+            "Automated Grant Ctrl+Z rewind rules",
+            "Persistent memory + 50 active tasks",
+        ),
+    ),
+    "enterprise_mira_fleet": Bundle(
+        id="enterprise_mira_fleet",
+        name="Enterprise + Dedicated Mira Fleet",
+        base_tier="enterprise",
+        monthly_usd=TIERS["enterprise"].monthly_usd + 50,
+        monthly_inr=TIERS["enterprise"].monthly_inr + 5_000,
+        annual_usd=None,
+        annual_inr=None,
+        badge="Dedicated capacity",
+        positioning=(
+            "Everything in Grant Enterprise, which already includes Mira free, plus a "
+            "dedicated Mira execution fleet with priority capacity."
+        ),
+        features=(
+            "Everything in Grant Enterprise",
+            "Mira included free at $4,000/mo",
+            "Dedicated Mira fleet + priority capacity",
+            "Custom fleet SLA and capacity review",
+        ),
+        dedicated_fleet=True,
+    ),
+}
+BUNDLE_ORDER = ("plus_mira", "pro_mira", "enterprise_mira_fleet")
 
 
 def utcnow() -> datetime:
@@ -176,6 +269,88 @@ def parse(value: str | None) -> datetime | None:
 def tier(name: str) -> Tier:
     key = str(name or "").strip().lower()
     return TIERS.get(key, TIERS["free"])
+
+
+def canonical_slug(name: str) -> str:
+    """Normalize checkout aliases without changing the core tier contract."""
+    key = str(name or "").strip().lower().replace("-", "_")
+    if key == "concierge":
+        return "plus"
+    return key
+
+
+def bundle(name: str) -> Bundle | None:
+    return BUNDLES.get(canonical_slug(name))
+
+
+def billing_tier(name: str) -> str:
+    """Map any checkout slug to the Grant core tier it activates."""
+    key = canonical_slug(name)
+    selected_bundle = BUNDLES.get(key)
+    if selected_bundle:
+        return selected_bundle.base_tier
+    return key if key in TIERS else "free"
+
+
+def mira_included(name: str) -> bool:
+    """Enterprise always includes Mira free; bundles include it explicitly."""
+    key = canonical_slug(name)
+    if key in BUNDLES:
+        return BUNDLES[key].mira_included
+    return key == "enterprise"
+
+
+def mira_worker_room(name: str) -> int:
+    """Concurrent Mira workers for the displayed standalone/bundled tiers."""
+    key = canonical_slug(name)
+    if key in BUNDLES:
+        base = BUNDLES[key].base_tier
+        if base == "pro":
+            return 5
+        if base == "enterprise":
+            return 50
+        return 15
+    if key == "enterprise":
+        return 50
+    if key == "free":
+        return 1
+    return 1
+
+
+def public_bundles() -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for key in BUNDLE_ORDER:
+        selected = BUNDLES[key]
+        rows.append(
+            {
+                "id": selected.id,
+                "name": selected.name,
+                "base_tier": selected.base_tier,
+                "monthly_usd": selected.monthly_usd,
+                "monthly_inr": selected.monthly_inr,
+                "annual_usd": selected.annual_usd,
+                "annual_inr": selected.annual_inr,
+                "badge": selected.badge,
+                "positioning": selected.positioning,
+                "features": list(selected.features),
+                "mira_included": selected.mira_included,
+                "dedicated_fleet": selected.dedicated_fleet,
+                "mira_add_on_usd": MIRA_BUNDLE_USD,
+            }
+        )
+    return rows
+
+
+def referral_rewards() -> list[dict[str, Any]]:
+    return [
+        {
+            "milestone": milestone,
+            "tier": reward,
+            "tier_name": tier(reward).name,
+            "days": REFERRAL_REWARD_DAYS,
+        }
+        for milestone, reward in sorted(REFERRAL_REWARDS.items())
+    ]
 
 
 def feature_locks(name: str) -> dict[str, bool]:
@@ -276,6 +451,36 @@ def usage_state(plan: dict[str, Any] | None, used: int, *, now: datetime | None 
     }
 
 
+MIRA_BUNDLE_SLUG: dict[str, str] = {
+    "plus": "plus_mira",
+    "pro": "pro_mira",
+    "enterprise": "enterprise_mira_fleet",
+}
+
+
+def mira_summary(name: str) -> dict[str, Any]:
+    """Display-safe Mira metadata layered on a core tier without changing it."""
+    key = canonical_slug(name)
+    base = key if key in TIERS else "free"
+    included = mira_included(key)
+    add_on = MIRA_BUNDLE_USD if base in {"plus", "pro"} else 0
+    daily_seconds: int | None
+    if base == "free":
+        daily_seconds = MIRA_FREE_DAILY_SECONDS
+    else:
+        daily_seconds = None
+    return {
+        "included": included,
+        "free_trial_seconds_per_day": daily_seconds,
+        "workers": mira_worker_room(key),
+        "add_on_usd": add_on,
+        "bundle_slug": MIRA_BUNDLE_SLUG.get(base, ""),
+        "bundle_usd": (
+            TIERS[base].monthly_usd + add_on if base in {"plus", "pro"} else None
+        ),
+    }
+
+
 def public_pricing() -> list[dict[str, Any]]:
     rows = []
     for key in ORDER:
@@ -298,6 +503,7 @@ def public_pricing() -> list[dict[str, Any]]:
                 "positioning": selected.positioning,
                 "features": list(selected.features),
                 "locks": feature_locks(selected.id),
+                "mira": mira_summary(selected.id),
             }
         )
     return rows

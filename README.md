@@ -8,9 +8,17 @@ When an agent acts on someone’s behalf — sends a message, refunds an order, 
 
 The human gets one link. The agent gets a signed permission. Grant keeps the audit trail.
 
-Grant v2.5.3 unifies five services behind that one checkpoint: approvals, atomic escrow, affect guardrails, **signed agent identity & handoff receipts (formerly AgentGrid)** with scoped sub-agent delegation, and **Ctrl+Z rewind with autonomous self-correction**. Try all five without an account at [`https://grant-approve.vercel.app/try`](https://grant-approve.vercel.app/try).
+Grant v2.6.0 unifies five services behind that one checkpoint: approvals, atomic escrow, affect guardrails, **signed agent identity & handoff receipts (formerly AgentGrid)** with scoped sub-agent delegation, and **Ctrl+Z rewind with autonomous self-correction**. Try all five without an account at [`https://grant-approve.vercel.app/try`](https://grant-approve.vercel.app/try).
 
 Signed agent identity and tamper-proof handoff receipts are now built directly into Grant. AgentGrid is not a separate product or a required dependency; its identity and handoff primitives live inside Grant's consent, delegation, and audit layer.
+
+### v2.6.0 — native Mira, dual pricing, and referrals
+
+- **Meet Mira** is now a core Grant capability at [`/mira`](https://grant-approve.vercel.app/mira): a liquid-glass *Ask Anything* command bar, starter chips, and a live, auditable activity feed with `Queued`, `Running`, `Paused at Grant Checkpoint`, `Completed`, and `Safe-Hold Paused` states.
+- Sensitive Mira actions pause at `/v1/approvals` with a `/v1/rewind/preview` receipt. Timeouts, malformed results, rate limits, and breaker trips become a visible `Safe-Hold Paused` task instead of a crash or retry loop.
+- Execution stays inside the Vercel Hobby + Neon Free Tier budget: no daemons, a bounded `GET|POST /api/cron/mira-tick` (`FOR UPDATE SKIP LOCKED LIMIT 25`, `CRON_SECRET`), pooled Neon connections, and short serverless calls.
+- `/plans` now shows **standalone Grant** pricing beside optional **+ Mira** bundles: Free `$0`, Plus `$20`, Pro `$150`, Enterprise `$4,000` (Mira included free), plus Plus + Mira `$50`, Pro + Mira `$180`, and Enterprise + Dedicated Mira Fleet `$4,050`.
+- Referrals are native at [`/referrals`](https://grant-approve.vercel.app/referrals) and `/r/{code}`: 20 verified referrals unlock Plus, 50 unlock Pro, and 100 unlock Enterprise for 30 days each. The standalone `mira-worker` deployment is retired.
 
 ---
 
@@ -52,7 +60,7 @@ The optional Python SDK and `grantctl` are available from this repository only; 
 cd Grant
 pip install -e .
 
-python -c "import grant; print(grant.__version__)"  # 2.5.3
+python -c "import grant; print(grant.__version__)"  # 2.6.0
 grantctl doctor --url https://grant-approve.vercel.app
 ```
 

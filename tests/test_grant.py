@@ -444,7 +444,7 @@ def test_gateway_receipt_is_scope_and_gateway_bound(api, fake_upstream):
 def test_sdk_imports_without_third_party_dependencies():
     import grant
 
-    assert grant.__version__ == "2.5.3"
+    assert grant.__version__ == "2.6.0"
     assert callable(grant.Grant)
     assert callable(grant.Grant().request)
 
@@ -2223,7 +2223,8 @@ def test_checkpoint_and_public_receipt_are_signed_and_private(api):
     assert "Signature verified" in receipt.text
     assert "Get Your Free API Key →" in receipt.text
     assert "Meet Mira" in receipt.text
-    assert "https://mira-worker.vercel.app" in receipt.text
+    assert "/mira?from=grant-receipt" in receipt.text
+    assert "/plans#bundles" in receipt.text
     assert WATERMARK in receipt.text
     assert PRIVACY_LINE in receipt.text
     assert "hidden@example.test" not in receipt.text

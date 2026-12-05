@@ -29,6 +29,10 @@
     {
       "path": "/v1/billing/renewal-reminders",
       "schedule": "0 9 * * *"
+    },
+    {
+      "path": "/api/cron/mira-tick",
+      "schedule": "15 9 * * *"
     }
   ]
 }
