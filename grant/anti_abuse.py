@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import os
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 from . import db as dbmod
@@ -192,12 +193,13 @@ def ensure_trial_eligibility(
             )
         conn.execute(
             "INSERT INTO grant_trial_claims (claim_id, org_id, email_hash, device_hash, created_at) "
-            "VALUES (?, ?, ?, ?, datetime('now'))",
+            "VALUES (?, ?, ?, ?, ?)",
             (
                 "trial_" + email_hash[:24],
                 owner,
                 email_hash,
                 dev_hash,
+                datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
             ),
         )
     return hashes

@@ -1,4 +1,4 @@
-﻿-- Grant v2.7.0 anti-abuse: store only salted hashes, never raw emails/devices.
+-- Grant v2.7.0 anti-abuse: store only salted hashes, never raw emails/devices.
 CREATE TABLE IF NOT EXISTS grant_trial_claims (
     claim_id TEXT PRIMARY KEY,
     org_id TEXT NOT NULL DEFAULT '',

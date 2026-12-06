@@ -1,4 +1,4 @@
-﻿-- Grant v2.7.0 growth: deduped trial reminder delivery log.
+-- Grant v2.7.0 growth: deduped trial reminder delivery log.
 CREATE TABLE IF NOT EXISTS trial_reminder_logs (
     id TEXT PRIMARY KEY,
     org_id TEXT NOT NULL,
