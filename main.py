@@ -7033,11 +7033,11 @@ def _holiday_sale_banner(*, compact: bool = False, org_id: str = "") -> str:
   <strong>Holiday Founder's Lock-In</strong> · Valid through {plans.HOLIDAY_SALE_END}. 
   <span>40% Off For Life on monthly plans, plus 2 Months Free on annual billing.</span>
   <div class="actions" style="margin-top:10px">
-    <a class="btn mini" href="/v1/checkout/enterprise_mira_holiday_annual{org_q}">,000/yr Enterprise + Mira</a>
-    <a class="btn ghost mini" href="/v1/checkout/pro_mira_holiday_annual{org_q}">/yr Pro + Mira</a>
+    <a class="btn mini" href="/v1/checkout/enterprise_mira_holiday_annual{org_q}">$8,000/yr Enterprise + Mira</a>
+    <a class="btn ghost mini" href="/v1/checkout/pro_mira_holiday_annual{org_q}">$500/yr Pro + Mira</a>
     <a class="btn ghost mini" href="/plans{'?org_id=' + clean(owner,60) if owner else ''}#holiday">See 40% off monthly</a>
   </div>
-  <p class="sub" style="margin-top:8px">Founding 6 Organizations Offer: full Grant Enterprise + full Mira 24/7 AI Agent suite for a full year at ,000 upfront (reg. ,000/yr).</p>
+  <p class="sub" style="margin-top:8px">Founding 6 Organizations Offer: full Grant Enterprise + full Mira 24/7 AI Agent suite for a full year at $8,000 upfront (reg. $48,000/yr).</p>
 </div>
 """
 
@@ -7059,8 +7059,8 @@ def _trial_reminder_banner(context: dict[str, Any] | None, *, org_id: str = "") 
   <strong>Your 14-day trial ends December 14.</strong>
   <p class="sub" style="margin:6px 0 0">Upgrade before Dec 31 to lock in our 40% Off For Life Holiday Sale, or invite 20 friends to unlock Plus free for a month.</p>
   <div class="actions" style="margin-top:10px">
-    <a class="btn mini" href="/v1/checkout/enterprise_mira_holiday_annual{'?org_id=' + clean(owner,60) if owner else ''}">,000/yr Enterprise + Mira</a>
-    <a class="btn ghost mini" href="/v1/checkout/pro_mira_holiday_annual{'?org_id=' + clean(owner,60) if owner else ''}">/yr Pro + Mira</a>
+    <a class="btn mini" href="/v1/checkout/enterprise_mira_holiday_annual{'?org_id=' + clean(owner,60) if owner else ''}">$8,000/yr Enterprise + Mira</a>
+    <a class="btn ghost mini" href="/v1/checkout/pro_mira_holiday_annual{'?org_id=' + clean(owner,60) if owner else ''}">$500/yr Pro + Mira</a>
     <a class="btn ghost mini" href="{plans_link}">40% Off Monthly</a>
     <a class="btn ghost mini" href="/account#referrals">Refer a friend</a>
   </div>
