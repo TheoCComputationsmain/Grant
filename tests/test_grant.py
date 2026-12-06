@@ -1360,7 +1360,7 @@ def test_magic_receipt_creates_workspace_and_signed_dashboard_link(api):
     assert "Open Your Free Grant Dashboard →" in receipt.text
     assert f'href="/w/{code}"' in receipt.text
     assert "Building AI agents? Protect your own users' actions in 2 minutes." in receipt.text
-    assert 'href="/start?from=receipt">Get Your Free API Key →' in receipt.text
+    assert "Get Your Free API Key" in receipt.text
     assert body["id"] not in pending.text
 
     reused = create(api, agent="receipt-agent-2", action="send_note")
@@ -2221,7 +2221,7 @@ def test_checkpoint_and_public_receipt_are_signed_and_private(api):
     receipt = api.get(decided.headers["location"])
     assert receipt.status_code == 200
     assert "Signature verified" in receipt.text
-    assert "Get Your Free API Key →" in receipt.text
+    assert "Get Your Free API Key" in receipt.text
     assert "Meet Mira" in receipt.text
     assert "/mira?from=grant-receipt" in receipt.text
     assert "/plans#bundles" in receipt.text

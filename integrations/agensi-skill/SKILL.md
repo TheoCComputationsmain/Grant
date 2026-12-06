@@ -265,11 +265,10 @@ MCP tools:
 
 ## Troubleshooting
 
-- `401` — missing or revoked `gr_live_...` key. Re-mint it from the workspace dashboard.
-- `402` — approval quota exhausted. Upgrade the workspace plan or wait for the reset.
-- `403` — plan feature lock or a failed delegation/handoff bound. Read `reasons` and `required_tier`.
-- `404` — the receipt or record was not found in this workspace. Do not retry blindly.
-- `429` — rate limited. Back off with jitter; do not loop.
-- `400` on `/v1/handoffs/verify` — the receipt is malformed or its HMAC does not match. Request a new receipt.
-
+- `401` - missing or invalid `gr_live_...` key. Re-mint it from your workspace dashboard.
+- `402` - approval quota exhausted. Wait for the reset window or contact your workspace admin.
+- `403` - a feature is unavailable for this workspace, or a delegation/handoff bound failed. Read `reasons`.
+- `404` - the receipt or record was not found in this workspace. Do not retry blindly.
+- `429` - rate limited. Back off with jitter; do not loop.
+- `400` on `/v1/handoffs/verify` - the receipt is malformed or its HMAC does not match. Request a new receipt.
 Full contract: `https://grant-approve.vercel.app/openapi.json`.

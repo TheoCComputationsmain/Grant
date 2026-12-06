@@ -6974,12 +6974,21 @@ def receipt_page(row: Any, verified: bool, payload: dict[str, Any] | None) -> st
     <dt>Recorded</dt><dd>{decided_at}</dd>
   </dl>
   <p class="sub">Receipt proof: <code class="scope-fingerprint">{proof}</code></p>
-  <div class="receipt-cta">
-    <p>Want every AI agent you have authorized in one quiet place?</p>
-    <a class="btn" href="/account">Open Your Grant Account →</a>
-    <a class="btn ghost" href="/start?from=receipt">Get Your Free API Key →</a>
-  </div>
   <p class="watermark">● Protected by Grant · Zero-custody consent infrastructure</p>
+</section>
+<section class="section glass receipt-viral" aria-label="Protect your own AI agents">
+  <span class="eyebrow"><span class="dot"></span> Powered by Grant</span>
+  <h2>Protect Your Own AI Agents in 10 Seconds</h2>
+  <p class="sub">Add a human approval gate before your agent sends, spends, publishes, or deletes. One command, no SDK.</p>
+  <div class="code-copy-row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0">
+    <code id="grant-mcp-cmd" style="padding:10px 12px;border-radius:10px;display:inline-block;max-width:100%;overflow:auto">claude mcp add --transport http grant-consent https://grant-approve.vercel.app/api/mcp</code>
+    <button class="btn mini" type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('grant-mcp-cmd').textContent).then(()=>{{this.textContent='Copied!';setTimeout(()=>{{this.textContent='Copy command'}},1500)}})">Copy command</button>
+  </div>
+  <p class="sub">Works with Claude Code. Any MCP client can use <code>https://grant-approve.vercel.app/api/mcp</code>.</p>
+  <div class="actions" style="margin-top:10px">
+    <a class="btn" href="/start?from=receipt">Get Your Free API Key</a>
+    <a class="btn ghost" href="/account#referrals">Get my referral link</a>
+  </div>
 </section>
 {invite}
 <section class="receipt-cta" aria-label="Meet Mira">
@@ -12245,11 +12254,21 @@ async def pwa_icon(size: int) -> PlainTextResponse:
 
 @app.get("/robots.txt", response_class=PlainTextResponse)
 async def robots_txt() -> str:
+    base = PUBLIC_BASE_URL or "https://grant-approve.vercel.app"
     return (
-        "User-agent: *\nAllow: /\nDisallow: /a/\nDisallow: /r/\nDisallow: /v1/\n"
-        "Disallow: /w/\nDisallow: /console\nDisallow: /ops\nDisallow: /login-history\n"
+        "User-agent: *\n"
+        "Allow: /\n"
+        "Allow: /llms.txt\n"
+        "Allow: /llms-full.txt\n"
+        "Disallow: /a/\n"
+        "Disallow: /r/\n"
+        "Disallow: /v1/\n"
+        "Disallow: /w/\n"
+        "Disallow: /console\n"
+        "Disallow: /ops\n"
+        "Disallow: /login-history\n"
         "Disallow: /protected/\n\n"
-        f"Sitemap: {PUBLIC_BASE_URL or 'https://grant-approve.vercel.app'}/sitemap.xml\n"
+        f"Sitemap: {base}/sitemap.xml\n"
     )
 
 
@@ -12258,16 +12277,23 @@ async def sitemap_xml() -> str:
     base = PUBLIC_BASE_URL or "https://grant-approve.vercel.app"
     pages = (
         ("/", "1.0"),
+        ("/try", "0.9"),
+        ("/mira", "0.9"),
         ("/docs", "0.9"),
         ("/plans", "0.9"),
-        ("/mira", "0.9"),
-        ("/pricing", "0.8"),
-        ("/referrals", "0.7"),
-        ("/stats", "0.7"),
+        ("/referrals", "0.8"),
+        ("/use-cases/claude-code-approvals", "0.8"),
+        ("/use-cases/cursor-agent-rewind", "0.8"),
+        ("/use-cases/crewai-human-in-the-loop", "0.8"),
+        ("/use-cases/litellm-gateway-consent", "0.8"),
+        ("/use-cases/multi-agent-escrow", "0.8"),
+        ("/use-cases/signed-agent-handoffs", "0.8"),
+        ("/pricing", "0.7"),
+        ("/stats", "0.6"),
         ("/start", "0.6"),
     )
     urls = "".join(
-        f"<url><loc>{html.escape(base)}{path}</loc><priority>{priority}</priority></url>"
+        f"<url><loc>{html.escape(base)}{html.escape(path)}</loc><priority>{priority}</priority></url>"
         for path, priority in pages
     )
     return (
@@ -12275,6 +12301,232 @@ async def sitemap_xml() -> str:
         '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
         f"{urls}</urlset>"
     )
+
+
+
+
+
+USE_CASE_PAGES: dict[str, dict[str, str]] = {
+    "claude-code-approvals": {
+        "title": "Claude Code approvals with Grant",
+        "eyebrow": "Use case",
+        "h1": "Human approvals for Claude Code actions.",
+        "lede": "Let Claude Code move fast on reads and drafts, but pause for a human yes before send, spend, refund, publish, delete, or deploy actions.",
+        "problem": "Agentic coding tools can take real side effects. A single wrong command can message a customer, change production, or spend money.",
+        "fix": "Grant adds one scoped human-in-the-loop checkpoint. Claude Code gets a signed receipt only after approval, so the action is explicit, auditable, and reversible when paired with Ctrl+Z rewind.",
+        "demo_label": "Try a live approval checkpoint",
+    },
+    "cursor-agent-rewind": {
+        "title": "Cursor agent rewind with Grant",
+        "eyebrow": "Use case",
+        "h1": "Ctrl+Z rewind for Cursor agent actions.",
+        "lede": "Preview blast radius before an agent acts, then undo with a signed compensating receipt when a change needs to be rolled back.",
+        "problem": "Agents can make plausible but wrong changes at speed. Teams need a safe undo path, not just logs.",
+        "fix": "Grant's Ctrl+Z Rewind previews impact, records before/after digests, emits a signed undo receipt, and produces a deterministic repair plan without storing secrets or raw PII.",
+        "demo_label": "Try the live rewind demo",
+    },
+    "crewai-human-in-the-loop": {
+        "title": "CrewAI human-in-the-loop with Grant",
+        "eyebrow": "Use case",
+        "h1": "Human-in-the-loop control for CrewAI crews.",
+        "lede": "Add a calm human approval gate to CrewAI workflows before risky tool calls, customer messages, or money movement.",
+        "problem": "Multi-agent crews can amplify a bad decision. One unchecked step can trigger downstream actions across tools and teammates.",
+        "fix": "Grant gives CrewAI a scoped approval checkpoint, signed agent handoffs, and atomic escrow so multi-step work commits only when a human approves.",
+        "demo_label": "Try a live human-approval gate",
+    },
+    "litellm-gateway-consent": {
+        "title": "LiteLLM gateway consent with Grant",
+        "eyebrow": "Use case",
+        "h1": "Consent gates for LiteLLM-powered agents.",
+        "lede": "Route model calls through your stack, but require a human-signed Grant decision before real-world side effects happen.",
+        "problem": "A gateway can unify models, but it doesn't decide whether an action should happen. High-impact tool calls still need human consent.",
+        "fix": "Grant sits after model intent and before execution: request approval, verify the signed receipt, then act. Affect guardrails also catch coercive or high-pressure agent tone.",
+        "demo_label": "Try a live consent checkpoint",
+    },
+    "multi-agent-escrow": {
+        "title": "Multi-agent escrow with Grant",
+        "eyebrow": "Use case",
+        "h1": "Atomic escrow for multi-agent workflows.",
+        "lede": "Stage multi-agent chains behind one human decision: BEGIN -> APPROVE -> COMMIT / ROLLBACK. No partial commits.",
+        "problem": "When multiple agents act in sequence, partial completion can leave systems in a broken or risky state.",
+        "fix": "Grant Atomic Escrow bundles steps into one approval. Each step commits only after the human approves; otherwise the chain rolls back with signed receipts.",
+        "demo_label": "Try the live atomic escrow demo",
+    },
+    "signed-agent-handoffs": {
+        "title": "Signed agent handoffs with Grant",
+        "eyebrow": "Use case",
+        "h1": "Signed handoffs and delegation for agents.",
+        "lede": "Pass work between agents with tamper-proof handoff receipts and scoped delegation tokens that can only become more restrictive.",
+        "problem": "Agent-to-agent delegation often loses who authorized what, for which scope, and at what spend/action bound.",
+        "fix": "Grant signs handoff receipts and mints monotonically attenuated delegation tokens. Verifiers check HMAC, scope, expiry, action, and spend bound without seeing raw scope values.",
+        "demo_label": "Try the live handoff demo",
+    },
+}
+
+
+def use_case_page(slug: str) -> str:
+    spec = USE_CASE_PAGES[slug]
+    base = PUBLIC_BASE_URL or "https://grant-approve.vercel.app"
+    mcp_cmd = f"claude mcp add --transport http grant-consent {base}/api/mcp"
+    body = header() + f"""
+<section class="hero glass">
+  <span class="eyebrow"><span class="dot"></span> {html.escape(spec['eyebrow'])}</span>
+  <h1>{html.escape(spec['h1'])}</h1>
+  <p class="lede">{html.escape(spec['lede'])}</p>
+  <div class="actions">
+    <a class="btn" href="/try">{html.escape(spec['demo_label'])} &rarr;</a>
+    <a class="btn ghost" href="/docs">Read the docs</a>
+  </div>
+  <p class="sub">Remote MCP: <code>{html.escape(base)}/api/mcp</code> &middot; OpenAPI: <a href="/openapi.json">/openapi.json</a></p>
+</section>
+{_holiday_sale_banner()}
+<section class="grid">
+  <div class="card glass">
+    <span class="eyebrow"><span class="dot"></span> The problem</span>
+    <h3>Why this needs a human checkpoint</h3>
+    <p class="sub">{html.escape(spec['problem'])}</p>
+  </div>
+  <div class="card glass">
+    <span class="eyebrow"><span class="dot"></span> The Grant fix</span>
+    <h3>Consent + signed proof</h3>
+    <p class="sub">{html.escape(spec['fix'])}</p>
+  </div>
+  <div class="card glass">
+    <span class="eyebrow"><span class="dot"></span> 1-tap install</span>
+    <h3>Connect Claude Code</h3>
+    <p class="sub"><code>{html.escape(mcp_cmd)}</code></p>
+    <p class="sub">Then ask your agent to request a Grant approval before any risky action.</p>
+  </div>
+</section>
+<section class="section glass">
+  <span class="eyebrow"><span class="dot"></span> The 5 Grant pillars</span>
+  <h2>Built for real agent side effects.</h2>
+  <ul class="sub">
+    <li><strong>Human Approvals</strong> — scoped checkpoints before risky actions.</li>
+    <li><strong>Atomic Escrow</strong> — multi-agent commit/rollback behind one decision.</li>
+    <li><strong>Affect Guardrails</strong> — block coercive or high-pressure agent tone.</li>
+    <li><strong>Signed Agent Handoffs &amp; Delegation</strong> — tamper-proof receipts and attenuated tokens.</li>
+    <li><strong>Ctrl+Z Rewind</strong> — preview blast radius, undo, and deterministic repair.</li>
+  </ul>
+  <div class="actions">
+    <a class="btn" href="/try">Run the live demo</a>
+    <a class="btn ghost" href="/plans">See plans</a>
+  </div>
+</section>
+"""
+    return page(spec["title"], body, spec["lede"], private=True)
+
+
+@app.get("/use-cases/{slug}", response_class=HTMLResponse)
+async def use_case_route(slug: str) -> HTMLResponse:
+    if slug not in USE_CASE_PAGES:
+        raise HTTPException(status_code=404, detail="Use case not found.")
+    return HTMLResponse(use_case_page(slug), headers={"Cache-Control": "public, s-maxage=300"})
+
+@app.get("/llms.txt", response_class=PlainTextResponse)
+async def llms_txt() -> str:
+    base = PUBLIC_BASE_URL or "https://grant-approve.vercel.app"
+    return f"""# Grant
+
+> Grant is consent infrastructure for AI agents. It adds one quiet human checkpoint before risky agent actions and returns signed, verifiable proof.
+
+Grant never sees credentials, payment details, or raw PII. It records identifiers, salted digests, signed permissions, and redacted summaries.
+
+## Core pillars
+- Human Approvals: scoped human-in-the-loop checkpoints before send, spend, refund, publish, delete, or act-on-behalf actions.
+- Atomic Escrow: stage multi-agent chains behind one human decision (BEGIN -> APPROVE -> COMMIT / ROLLBACK).
+- Affect Guardrails: sign safe low-intensity tones; escalate coercive, urgent, or high-intensity states to a human.
+- Signed Agent Handoffs & Delegation: tamper-proof agent identity/handoff receipts and monotonically attenuated sub-agent delegation tokens.
+- Ctrl+Z Rewind: preview blast radius, emit a signed compensating undo, and generate a deterministic repair plan.
+
+## Key endpoints
+- Remote MCP: {base}/api/mcp
+- OpenAPI 3.1: {base}/openapi.json
+- Docs: {base}/docs
+- Interactive demo: {base}/try
+- Plans: {base}/plans
+
+## MCP quick start
+claude mcp add --transport http grant-consent {base}/api/mcp
+
+## Optional
+- Full context: {base}/llms-full.txt
+- Use cases: {base}/use-cases/claude-code-approvals
+"""
+
+
+@app.get("/llms-full.txt", response_class=PlainTextResponse)
+async def llms_full_txt() -> str:
+    base = PUBLIC_BASE_URL or "https://grant-approve.vercel.app"
+    return f"""# Grant - full context
+
+> Grant is zero-custody consent infrastructure for AI agents. It gives humans one calm approval checkpoint before risky actions and gives agents signed proof before they continue.
+
+## What Grant does
+Grant sits between an AI agent and a real-world side effect. The agent asks for permission, a human approves or declines, and Grant returns an HMAC-signed receipt/permission record. Grant stores identifiers and salted/redacted digests, not credentials, card numbers, or raw PII.
+
+## 5 core pillars
+
+### 1) Human Approvals
+Create a scoped approval checkpoint before an agent sends, spends, refunds, publishes, deletes, transfers, or acts on behalf of someone.
+- Create: POST {base}/v1/approvals
+- Read: GET {base}/v1/requests/{{request_id}}
+- Verify: POST {base}/v1/permissions/verify
+
+### 2) Atomic Escrow
+Stage a multi-agent chain behind one human decision. Either every step commits or none does.
+- Create bundle: POST {base}/v1/escrow/bundles
+- Join step: POST {base}/v1/escrow/bundles/{{id}}/join
+- Read: GET {base}/v1/escrow/bundles/{{id}}
+
+### 3) Affect Guardrails
+Evaluate agent tone before a high-pressure message is sent. Safe, low-intensity tones can be signed; coercive/urgent/high-intensity states escalate to a human.
+- Request state: POST {base}/v1/affect/state
+
+### 4) Signed Agent Handoffs & Delegation
+Sign agent identity and tamper-proof agent identity/handoff receipts, and mint monotonically attenuated sub-agent delegation tokens.
+- Sign handoff: POST {base}/v1/handoffs/sign
+- Verify handoff: POST {base}/v1/handoffs/verify
+- Mint delegation: POST {base}/v1/delegation/mint
+- Verify delegation: POST {base}/v1/delegation/verify
+
+### 5) Ctrl+Z Rewind
+Preview the blast radius, emit a signed compensating undo, and generate a deterministic repair plan.
+- Preview: POST {base}/v1/rewind/preview
+- Undo: POST {base}/v1/rewind/{{receipt_id}}/undo
+- Auto-repair: POST {base}/v1/rewind/{{receipt_id}}/auto-repair
+
+## Remote MCP
+- Endpoint: {base}/api/mcp
+- Transport: JSON-RPC over HTTP POST (MCP remote server)
+- Demo: no key required (rate-limited)
+- Production: Authorization: Bearer gr_live_...
+
+Claude Code install:
+claude mcp add --transport http grant-consent {base}/api/mcp
+
+MCP tools:
+request_human_approval, check_approval_status, create_escrow_bundle, request_affect_state, mint_subagent_delegation, verify_subagent_delegation, sign_agent_handoff, verify_agent_handoff, compile_policy, preview_rewind, undo_rewind, emit_auto_repair.
+
+## Machine-readable contract
+- OpenAPI 3.1: {base}/openapi.json
+
+## Human-facing pages
+- Home: {base}/
+- Try/demo: {base}/try
+- Docs: {base}/docs
+- Plans: {base}/plans
+- Referrals: {base}/referrals
+- Mira: {base}/mira
+
+## Use cases
+- {base}/use-cases/claude-code-approvals
+- {base}/use-cases/cursor-agent-rewind
+- {base}/use-cases/crewai-human-in-the-loop
+- {base}/use-cases/litellm-gateway-consent
+- {base}/use-cases/multi-agent-escrow
+- {base}/use-cases/signed-agent-handoffs
+"""
 
 
 # ---------------------------------------------------------------------------
