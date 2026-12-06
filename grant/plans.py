@@ -17,6 +17,55 @@ MIRA_FREE_DAILY_HOURS = 2
 MIRA_FREE_DAILY_SECONDS = MIRA_FREE_DAILY_HOURS * 60 * 60
 REFERRAL_REWARDS: dict[int, str] = {20: "plus", 50: "pro", 100: "enterprise"}
 REFERRAL_REWARD_DAYS = 30
+REFERRAL_ANNUAL_UNLOCK_COUNT = 100
+REFERRAL_ANNUAL_UNLOCK_SLUG = "enterprise_mira_referral_annual"
+REFERRAL_ANNUAL_UNLOCK_USD = 150
+
+HOLIDAY_SALE_NAME = "Holiday Founder's Lock-In"
+HOLIDAY_SALE_END = "2026-12-31"
+HOLIDAY_MONTHLY_DISCOUNT = 0.40
+HOLIDAY_MONTHLY_USD: dict[str, int] = {
+    "plus": 12,
+    "plus_mira": 30,
+    "pro": 90,
+    "pro_mira": 108,
+}
+HOLIDAY_ANNUAL_OFFERS: dict[str, dict[str, Any]] = {
+    "pro_mira_holiday_annual": {
+        "id": "pro_mira_holiday_annual",
+        "name": "Holiday Pro + Mira Annual",
+        "base_tier": "pro",
+        "cycle": "annual",
+        "monthly_equivalent_usd": 500,
+        "amount_usd": 500,
+        "amount_inr": 50_000,
+        "regular_amount_usd": 2_160,
+        "label": "$500 / year",
+        "regular_label": "$2,160/yr",
+        "positioning": "Full Grant Pro + 5 concurrent Mira workers for a full year at $500 upfront.",
+        "badge": "Holiday annual",
+    },
+    "enterprise_mira_holiday_annual": {
+        "id": "enterprise_mira_holiday_annual",
+        "name": "Holiday Enterprise + Mira Annual",
+        "base_tier": "enterprise",
+        "cycle": "annual",
+        "monthly_equivalent_usd": 8000,
+        "amount_usd": 8_000,
+        "amount_inr": 800_000,
+        "regular_amount_usd": 48_000,
+        "label": "$8,000 / year",
+        "regular_label": "$48,000/yr",
+        "positioning": "Full Grant Enterprise + full Mira 24/7 AI Agent suite for a full year at $8,000 upfront.",
+        "badge": "Founding 6 Organizations Offer",
+    },
+}
+HOLIDAY_MONTHLY_SLUGS: dict[str, str] = {
+    "plus": "plus_holiday_monthly",
+    "plus_mira": "plus_mira_holiday_monthly",
+    "pro": "pro_holiday_monthly",
+    "pro_mira": "pro_mira_holiday_monthly",
+}
 
 
 @dataclass(frozen=True)
@@ -283,12 +332,40 @@ def bundle(name: str) -> Bundle | None:
     return BUNDLES.get(canonical_slug(name))
 
 
+def holiday_offer(name: str) -> dict[str, Any] | None:
+    key = canonical_slug(name)
+    return HOLIDAY_ANNUAL_OFFERS.get(key)
+
+
+def is_holiday_slug(name: str) -> bool:
+    key = canonical_slug(name)
+    return key in HOLIDAY_MONTHLY_USD.values() or key in set(HOLIDAY_MONTHLY_SLUGS.values()) or key in HOLIDAY_ANNUAL_OFFERS or key == REFERRAL_ANNUAL_UNLOCK_SLUG
+
+
+def holiday_base_slug(name: str) -> str:
+    key = canonical_slug(name)
+    for base, slug in HOLIDAY_MONTHLY_SLUGS.items():
+        if key == slug:
+            return base
+    if key in HOLIDAY_ANNUAL_OFFERS:
+        return str(HOLIDAY_ANNUAL_OFFERS[key]["id"])
+    return ""
+
+
 def billing_tier(name: str) -> str:
     """Map any checkout slug to the Grant core tier it activates."""
     key = canonical_slug(name)
     selected_bundle = BUNDLES.get(key)
     if selected_bundle:
         return selected_bundle.base_tier
+    offer = HOLIDAY_ANNUAL_OFFERS.get(key)
+    if offer:
+        return str(offer["base_tier"])
+    if key == REFERRAL_ANNUAL_UNLOCK_SLUG:
+        return "enterprise"
+    for base, slug in HOLIDAY_MONTHLY_SLUGS.items():
+        if key == slug:
+            return billing_tier(base)
     return key if key in TIERS else "free"
 
 
@@ -297,6 +374,13 @@ def mira_included(name: str) -> bool:
     key = canonical_slug(name)
     if key in BUNDLES:
         return BUNDLES[key].mira_included
+    if key in HOLIDAY_ANNUAL_OFFERS:
+        return True
+    if key == REFERRAL_ANNUAL_UNLOCK_SLUG:
+        return True
+    for base, slug in HOLIDAY_MONTHLY_SLUGS.items():
+        if key == slug:
+            return mira_included(base)
     return key == "enterprise"
 
 
@@ -310,6 +394,14 @@ def mira_worker_room(name: str) -> int:
         if base == "enterprise":
             return 50
         return 15
+    if key in HOLIDAY_ANNUAL_OFFERS:
+        base = str(HOLIDAY_ANNUAL_OFFERS[key]["base_tier"])
+        return 50 if base == "enterprise" else 5
+    if key == REFERRAL_ANNUAL_UNLOCK_SLUG:
+        return 50
+    for base, slug in HOLIDAY_MONTHLY_SLUGS.items():
+        if key == slug:
+            return mira_worker_room(base)
     if key == "enterprise":
         return 50
     if key == "free":
@@ -478,6 +570,63 @@ def mira_summary(name: str) -> dict[str, Any]:
         "bundle_usd": (
             TIERS[base].monthly_usd + add_on if base in {"plus", "pro"} else None
         ),
+    }
+
+
+def holiday_monthly_price(name: str) -> int | None:
+    key = canonical_slug(name)
+    # direct monthly holiday slug
+    for base, slug in HOLIDAY_MONTHLY_SLUGS.items():
+        if key == slug:
+            return HOLIDAY_MONTHLY_USD.get(base)
+    # base slug lookup
+    return HOLIDAY_MONTHLY_USD.get(key)
+
+
+def public_holiday_offers() -> dict[str, Any]:
+    return {
+        "name": HOLIDAY_SALE_NAME,
+        "valid_through": HOLIDAY_SALE_END,
+        "monthly_discount_label": "40% Off For Life",
+        "annual_bonus_label": "2 Months Free on annual billing",
+        "monthly": [
+            {
+                "slug": HOLIDAY_MONTHLY_SLUGS["plus"],
+                "base": "plus",
+                "name": "Grant Plus",
+                "price_usd": HOLIDAY_MONTHLY_USD["plus"],
+                "regular_usd": TIERS["plus"].monthly_usd,
+            },
+            {
+                "slug": HOLIDAY_MONTHLY_SLUGS["plus_mira"],
+                "base": "plus_mira",
+                "name": "Plus + Mira",
+                "price_usd": HOLIDAY_MONTHLY_USD["plus_mira"],
+                "regular_usd": BUNDLES["plus_mira"].monthly_usd,
+            },
+            {
+                "slug": HOLIDAY_MONTHLY_SLUGS["pro"],
+                "base": "pro",
+                "name": "Grant Pro",
+                "price_usd": HOLIDAY_MONTHLY_USD["pro"],
+                "regular_usd": TIERS["pro"].monthly_usd,
+            },
+            {
+                "slug": HOLIDAY_MONTHLY_SLUGS["pro_mira"],
+                "base": "pro_mira",
+                "name": "Pro + Mira",
+                "price_usd": HOLIDAY_MONTHLY_USD["pro_mira"],
+                "regular_usd": BUNDLES["pro_mira"].monthly_usd,
+            },
+        ],
+        "annual": [HOLIDAY_ANNUAL_OFFERS["enterprise_mira_holiday_annual"], HOLIDAY_ANNUAL_OFFERS["pro_mira_holiday_annual"]],
+        "referral_unlock": {
+            "milestone": REFERRAL_ANNUAL_UNLOCK_COUNT,
+            "slug": REFERRAL_ANNUAL_UNLOCK_SLUG,
+            "name": "Enterprise + Mira",
+            "amount_usd": REFERRAL_ANNUAL_UNLOCK_USD,
+            "label": "$150 / year",
+        },
     }
 
 

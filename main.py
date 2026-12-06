@@ -33,10 +33,12 @@ from pydantic import AliasChoices, BaseModel, Field, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from grant import (
+    anti_abuse,
     billing,
     cashfree,
     db as dbmod,
     emailer,
+    growth,
     login_library,
     mira,
     plans,
@@ -412,6 +414,32 @@ _V2_SQLITE_SCHEMA = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_grant_mira_referral_milestones_org ON grant_mira_referral_milestones(org_id, milestone)",
+    """
+    CREATE TABLE IF NOT EXISTS trial_reminder_logs (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        reminder_key TEXT NOT NULL UNIQUE,
+        trial_ends_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        sent_at TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_trial_reminder_logs_org ON trial_reminder_logs(org_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_trial_reminder_logs_status ON trial_reminder_logs(status, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS grant_trial_claims (
+        claim_id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL DEFAULT '',
+        email_hash TEXT NOT NULL DEFAULT '',
+        device_hash TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_grant_trial_claims_email ON grant_trial_claims(email_hash) WHERE email_hash <> ''",
+    "CREATE INDEX IF NOT EXISTS idx_grant_trial_claims_device ON grant_trial_claims(device_hash) WHERE device_hash <> ''",
+    "CREATE INDEX IF NOT EXISTS idx_grant_trial_claims_org ON grant_trial_claims(org_id)",
 )
 
 
@@ -4787,8 +4815,12 @@ pre{background:#f7f2ea;border:1px solid var(--line);border-radius:14px;padding:1
 .actions{margin-top:18px}
 .done{text-align:center;padding:48px 40px}
 .done .seal{width:74px;height:74px;margin:0 auto 18px;border-radius:24px;background:linear-gradient(135deg,var(--burgundy),var(--burgundy-2));color:#fff8f2;display:grid;place-items:center;font-size:1.8rem;box-shadow:0 16px 40px rgba(109,32,56,.22)}
-.footer{text-align:center;color:var(--muted);font-size:.86rem;margin-top:50px}
+.footer{text-align:center;color:var(--muted);font-size:.86rem;margin-top:50px;display:grid;gap:14px;justify-items:center}
+.footer-note{line-height:1.7}
 .footer a{color:var(--burgundy)}
+.footer-badge a{display:inline-flex;align-items:center;opacity:.92;transition:opacity .18s ease,transform .18s ease}
+.footer-badge a:hover{opacity:1;transform:translateY(-1px)}
+.footer-badge img{display:block;width:123px;height:40px}
 .table{width:100%;border-collapse:collapse;margin-top:16px}
 th,td{text-align:left;padding:11px 9px;border-bottom:1px solid var(--line);font-size:.9rem;vertical-align:top}
 th{color:var(--muted);font-size:.72rem;text-transform:uppercase;letter-spacing:.08em}
@@ -5056,7 +5088,7 @@ def page(
 <meta property="og:type" content="website">
 <meta name="twitter:card" content="summary_large_image">
 {favicon}{canonical}{robots}<style>{CSS}</style></head>
-<body>{CIRCUIT}<div class="wrap">{body}<div class="footer">Grant never sees your credentials or payment details. It only records what you allowed. · <a href="/docs">How it works</a> · <a href="/stats">Activity</a></div></div>
+<body>{CIRCUIT}<div class="wrap">{body}<div class="footer"><div class="footer-note">Grant never sees your credentials or payment details. It only records what you allowed. · <a href="/docs">How it works</a> · <a href="/stats">Activity</a></div><div class="footer-badge"><a href="https://serverdex.io/server/io-github-theoccomputationsmain-grant-consent?utm_source=badge" rel="noopener"><img src="https://serverdex.io/brand/badge.svg" alt="Grant · Human-in-the-loop approvals — listed on Serverdex" width="123" height="40" loading="lazy"></a></div></div></div>
 <div class="toast" id="toast">Copied</div>{SCRIPT}<script src="/grant-popup.js"></script></body></html>"""
 
 
@@ -5073,6 +5105,7 @@ def header() -> str:
 
 
 def home_page() -> str:
+    holiday = _holiday_sale_banner()
     body = header() + """
 <section class="hero glass">
   <span class="eyebrow"><span class="dot"></span> Five core services. One consent layer.</span>
@@ -5080,6 +5113,7 @@ def home_page() -> str:
   <p class="lede">When an agent acts on someone’s behalf, Grant appears with one calm question: allow this, or not? No signup to approve. No secrets to install. No friction to trust.</p>
   <div class="cta"><a class="btn" href="/try">Test all five pop-ups</a><a class="btn ghost" href="/docs">Read the 30-second guide</a></div>
 </section>
+""" + holiday + """
 <section class="section glass" id="activity">
   <span class="eyebrow"><span class="dot"></span> Live usage</span>
   <h2>Real-time, all-time usage.</h2>
@@ -6909,6 +6943,21 @@ def receipt_page(row: Any, verified: bool, payload: dict[str, Any] | None) -> st
     seal = "✓" if status == "approved" else "×"
     badge = "badge ok" if verified else "badge"
     proof = clean(receipt[:160] + ("…" if len(receipt) > 160 else ""), 200) or "Legacy receipt · signature verified from permission ledger"
+    owner = ""
+    try:
+        owner = safe_org_id(row["workspace"] if hasattr(row, "__getitem__") else "")
+    except Exception:
+        owner = ""
+    if not owner and isinstance(payload, dict):
+        owner = safe_org_id(payload.get("workspace") or payload.get("org_id") or "")
+    invite = _referral_invite_block(owner) if owner else """
+<section class="section glass" id="referrals">
+  <span class="eyebrow"><span class="dot"></span> Referrals</span>
+  <h2>Invite a friend to Grant.</h2>
+  <p class="sub">Get your one-tap invite link and live progress toward free Plus, Pro, and Enterprise months.</p>
+  <p><a class="btn ghost mini" href="/account#referrals">Get your invite link</a></p>
+</section>
+"""
     body = header() + f"""
 <section class="receipt-cert glass">
   <span class="eyebrow"><span class="dot"></span> Magic Receipt</span>
@@ -6932,6 +6981,7 @@ def receipt_page(row: Any, verified: bool, payload: dict[str, Any] | None) -> st
   </div>
   <p class="watermark">● Protected by Grant · Zero-custody consent infrastructure</p>
 </section>
+{invite}
 <section class="receipt-cta" aria-label="Meet Mira">
   <span class="eyebrow"><span class="dot"></span> Meet Mira</span>
   <h2 style="margin:.45rem 0 .5rem">An always-on worker behind the same quiet gate.</h2>
@@ -6973,6 +7023,104 @@ def mcp_setup_page() -> str:
 </section>
 """
     return page("Grant MCP setup", body, "Connect an MCP client directly to Grant.", private=True)
+
+
+def _holiday_sale_banner(*, compact: bool = False, org_id: str = "") -> str:
+    owner = safe_org_id(org_id)
+    org_q = f"?org_id={clean(owner, 60)}" if owner else ""
+    return f"""
+<div class="banner holiday-banner">
+  <strong>Holiday Founder's Lock-In</strong> · Valid through {plans.HOLIDAY_SALE_END}. 
+  <span>40% Off For Life on monthly plans, plus 2 Months Free on annual billing.</span>
+  <div class="actions" style="margin-top:10px">
+    <a class="btn mini" href="/v1/checkout/enterprise_mira_holiday_annual{org_q}">,000/yr Enterprise + Mira</a>
+    <a class="btn ghost mini" href="/v1/checkout/pro_mira_holiday_annual{org_q}">/yr Pro + Mira</a>
+    <a class="btn ghost mini" href="/plans{'?org_id=' + clean(owner,60) if owner else ''}#holiday">See 40% off monthly</a>
+  </div>
+  <p class="sub" style="margin-top:8px">Founding 6 Organizations Offer: full Grant Enterprise + full Mira 24/7 AI Agent suite for a full year at ,000 upfront (reg. ,000/yr).</p>
+</div>
+"""
+
+
+def _trial_reminder_banner(context: dict[str, Any] | None, *, org_id: str = "") -> str:
+    plan = (context or {}).get("plan") or {}
+    if str(plan.get("status") or "") != "trial":
+        return ""
+    ends = str(plan.get("trial_ends_at") or "")
+    if ends[:10] != "2026-12-14":
+        return ""
+    now = iso()
+    if now[:10] < "2026-12-08":
+        return ""
+    owner = safe_org_id(org_id)
+    plans_link = f"/plans?org_id={clean(owner,60)}#holiday" if owner else "/plans#holiday"
+    return f"""
+<div class="banner warn" id="trial-reminder">
+  <strong>Your 14-day trial ends December 14.</strong>
+  <p class="sub" style="margin:6px 0 0">Upgrade before Dec 31 to lock in our 40% Off For Life Holiday Sale, or invite 20 friends to unlock Plus free for a month.</p>
+  <div class="actions" style="margin-top:10px">
+    <a class="btn mini" href="/v1/checkout/enterprise_mira_holiday_annual{'?org_id=' + clean(owner,60) if owner else ''}">,000/yr Enterprise + Mira</a>
+    <a class="btn ghost mini" href="/v1/checkout/pro_mira_holiday_annual{'?org_id=' + clean(owner,60) if owner else ''}">/yr Pro + Mira</a>
+    <a class="btn ghost mini" href="{plans_link}">40% Off Monthly</a>
+    <a class="btn ghost mini" href="/account#referrals">Refer a friend</a>
+  </div>
+</div>
+"""
+
+
+def _referral_invite_block(org_id: str) -> str:
+    owner = safe_org_id(org_id)
+    if not owner or owner == "public" or not get_workspace(owner):
+        return (
+            '<div class="section glass" id="referrals">'
+            '<span class="eyebrow"><span class="dot"></span> Referrals</span>'
+            '<h2>Invite friends, unlock free months.</h2>'
+            '<p class="sub"><a href="/signin?next=/account">Sign in</a> to get your one-tap invite link and live progress.</p>'
+            "</div>"
+        )
+    status = referrals.milestone_status(owner)
+    code = referrals.ensure_code(owner)
+    base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
+    link = referrals.referral_link(owner, base)
+    verified = int(status.get("verified") or 0)
+    milestones = [20, 50, 100]
+    steps = []
+    for milestone in milestones:
+        reached = verified >= milestone
+        reward = plans.REFERRAL_REWARDS.get(milestone, "")
+        reward_name = plans.tier(reward).name if reward else "Reward"
+        state = "completed" if reached else ("running" if verified > 0 else "queued")
+        label = "Unlocked" if reached else f"{max(0, milestone - verified)} to go"
+        steps.append(
+            f'<div class="ref-step"><span class="mira-status {state}">{milestone}</span>'
+            f'<strong>{milestone} verified</strong><p>{clean(reward_name, 40)} free for +{plans.REFERRAL_REWARD_DAYS} days ? {label}</p></div>'
+        )
+    pct = min(100, int((verified / 100) * 100))
+    unlock = status.get("annual_unlock") or {}
+    unlock_html = ""
+    if status.get("annual_unlock_eligible"):
+        unlock_html = (
+            f'<p class="banner"><strong>100 verified referrals unlocked.</strong> '
+            f'You can claim 1 full year of Enterprise + Mira for <strong>$150 / year</strong>. '
+            f'<a class="btn mini" href="/v1/checkout/{clean(str(unlock.get("slug") or plans.REFERRAL_ANNUAL_UNLOCK_SLUG), 80)}?org_id={clean(owner, 60)}">Claim $150/yr Enterprise + Mira</a></p>'
+        )
+    else:
+        unlock_html = (
+            '<p class="sub"><strong>100 verified referrals</strong> also unlock a server-gated option to buy 1 full year of Enterprise + Mira for <strong>$150 / year</strong>.</p>'
+        )
+    return f"""
+<div class="section glass" id="referrals">
+  <span class="eyebrow"><span class="dot"></span> Referrals</span>
+  <h2>Invite friends. Unlock real plan time.</h2>
+  <p class="sub">Share your one-tap invite link. A referral counts only after a unique verified identity completes one real Grant or Mira action.</p>
+  <div class="ref-code"><code>{clean(code, 20)}</code><span class="meta">{clean(link, 240)}</span>
+    <button class="btn ghost mini" type="button" onclick="copyText('{clean(link, 240)}')">Copy invite link</button></div>
+  <div class="meter" aria-label="Referral progress"><div class="meter-track"><div class="meter-fill" style="width:{pct}%"></div></div>
+    <p class="label">{verified} verified · 0 → 20 → 50 → 100</p></div>
+  <div class="ref-ladder">{''.join(steps)}</div>
+  {unlock_html}
+</div>
+"""
 
 
 def account_page(
@@ -7082,12 +7230,17 @@ def account_page(
   </form>
 </section>
 """
+    holiday_banner = _holiday_sale_banner(org_id=org)
+    trial_banner = _trial_reminder_banner(context, org_id=org)
+    referral_block = _referral_invite_block(org)
     body = header() + f"""
 <section class="account-app">
   <span class="eyebrow"><span class="dot"></span> Grant account · {clean(account_state, 30)}</span>
   <h1>Your quiet control room.</h1>
   <p class="sub">Profile, plan, rules, receipts, and integrations. No credential custody. No clutter.</p>
   {signin_form}
+  {trial_banner}
+  {holiday_banner}
   {claim_note}
   {new_key_html}
   <div class="account-grid">
@@ -7104,6 +7257,7 @@ def account_page(
       <p><a class="btn mini" href="/v1/checkout/plus?org_id={clean(org, 60)}">Plus · $20/mo · ₹2,400</a></p>
       <p><a class="btn ghost mini" href="/v1/checkout/pro?org_id={clean(org, 60)}">Pro · $150/mo</a></p>
       <p><a class="btn ghost mini" href="{html.escape(str(enterprise), quote=True)}">Enterprise · $4,000/mo · contact</a></p>
+      <p class="sub">Holiday Founder's Lock-In (valid through {plans.HOLIDAY_SALE_END}): <a href="/v1/checkout/enterprise_mira_holiday_annual?org_id={clean(org, 60)}">$8,000/yr Enterprise + Mira</a> · <a href="/v1/checkout/pro_mira_holiday_annual?org_id={clean(org, 60)}">$500/yr Pro + Mira</a> · <a href="/plans?org_id={clean(org, 60)}#holiday">40% off monthly</a></p>
       <p class="sub">Form links: <a href="{html.escape(cashfree_plus, quote=True)}">Plus</a> · <a href="{html.escape(cashfree_pro, quote=True)}">Pro</a></p>
       <form method="post" action="/account/claim" class="form-row">
         <input name="claim" maxlength="254" placeholder="Checkout email or Payment ID" required>
@@ -7135,6 +7289,7 @@ def account_page(
       <p class="sub">Gate webhook: <code>{html.escape(base, quote=True)}/v1/gate/webhook</code></p>
     </section>
   </div>
+  {referral_block}
   <p class="zero-note">Grant never sees your credentials or payment details. It only records what you allowed.</p>
   <div class="install-card">
     <button class="btn ghost mini" type="button" data-grant-install>Add Shortcut</button>
@@ -7211,6 +7366,10 @@ async def send_magic_link(http_request: Request) -> Response:
     email = normalize_billing_email(data.get("email", ""))
     if not valid_email(email):
         raise HTTPException(status_code=400, detail="Enter a valid email address.")
+    try:
+        anti_abuse.assert_email_allowed(email)
+    except anti_abuse.AbuseBlocked as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     org = billing.safe_org_id(data.get("org_id", "")) or ""
     claim = str(data.get("claim_token", ""))[:120]
     next_path = safe_next_path(str(data.get("next", ""))) if data.get("next") else ""
@@ -7274,8 +7433,26 @@ async def verify_magic_link(
         org = billing.safe_org_id(row["org_id"]) or ""
         existing = conn.execute("SELECT 1 FROM workspaces WHERE code = ?", (org,)).fetchone() if org else None
         if not existing:
+            email_hash = anti_abuse.canonical_email_hash(str(row["email"]))
+            device_hash = anti_abuse.device_fp_hash(telemetry.device_hash(http_request))
+            if email_hash:
+                prior = conn.execute(
+                    "SELECT claim_id, org_id FROM grant_trial_claims WHERE email_hash = ? LIMIT 1",
+                    (email_hash,),
+                ).fetchone()
+                if prior:
+                    prior_org = str((dict(prior) if not isinstance(prior, dict) else prior).get("org_id") or "")
+                    ws_exists = conn.execute("SELECT 1 FROM workspaces WHERE code = ? LIMIT 1", (prior_org,)).fetchone() if prior_org else None
+                    if ws_exists:
+                        raise HTTPException(status_code=403, detail="A Grant trial has already been claimed from this account or device.")
+
             org = "ws_" + new_code(9)
             create_org_record(conn, org, "My agents", user["id"])
+            conn.execute(
+                "INSERT INTO grant_trial_claims (claim_id, org_id, email_hash, device_hash, created_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(claim_id) DO NOTHING",
+                ("trial_" + (email_hash[:24] or new_code(12)), org, email_hash, device_hash, iso()),
+            )
         else:
             conn.execute(
                 "UPDATE organizations SET owner_user_id = ? WHERE id = ? "
@@ -7324,6 +7501,10 @@ async def send_otp(http_request: Request) -> Response:
     email = normalize_billing_email(data.get("email", ""))
     if not valid_email(email):
         raise HTTPException(status_code=400, detail="Enter a valid email address.")
+    try:
+        anti_abuse.assert_email_allowed(email)
+    except anti_abuse.AbuseBlocked as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     org = billing.safe_org_id(data.get("org_id", "")) or ""
     claim = str(data.get("claim_token", ""))[:120]
     next_path = safe_next_path(str(data.get("next", ""))) if data.get("next") else ""
@@ -7389,8 +7570,26 @@ async def verify_otp(http_request: Request) -> Response:
         org = billing.safe_org_id(row["org_id"]) or ""
         existing = conn.execute("SELECT 1 FROM workspaces WHERE code = ?", (org,)).fetchone() if org else None
         if not existing:
+            email_hash = anti_abuse.canonical_email_hash(str(row["email"]))
+            device_hash = anti_abuse.device_fp_hash(telemetry.device_hash(http_request))
+            if email_hash:
+                prior = conn.execute(
+                    "SELECT claim_id, org_id FROM grant_trial_claims WHERE email_hash = ? LIMIT 1",
+                    (email_hash,),
+                ).fetchone()
+                if prior:
+                    prior_org = str((dict(prior) if not isinstance(prior, dict) else prior).get("org_id") or "")
+                    ws_exists = conn.execute("SELECT 1 FROM workspaces WHERE code = ? LIMIT 1", (prior_org,)).fetchone() if prior_org else None
+                    if ws_exists:
+                        raise HTTPException(status_code=403, detail="A Grant trial has already been claimed from this account or device.")
+
             org = "ws_" + new_code(9)
             create_org_record(conn, org, "My agents", user["id"])
+            conn.execute(
+                "INSERT INTO grant_trial_claims (claim_id, org_id, email_hash, device_hash, created_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(claim_id) DO NOTHING",
+                ("trial_" + (email_hash[:24] or new_code(12)), org, email_hash, device_hash, iso()),
+            )
         else:
             conn.execute(
                 "UPDATE organizations SET owner_user_id = ? WHERE id = ? "
@@ -7809,14 +8008,15 @@ async def checkout_not_allowed() -> None:
 
 @app.get("/v1/checkout/{plan}")
 async def checkout(plan: str, cycle: str = "monthly", org_id: str = "public") -> Response:
-    """Redirect to a fixed, hosted monthly Cashfree form. No API call, no annual."""
+    """Redirect to hosted Cashfree checkout. Standard slugs use fixed forms."""
     org = billing.safe_org_id(org_id)
     if not org:
         raise HTTPException(status_code=400, detail="A valid org_id is required.")
     key = plans.canonical_slug(plan)
     hosted = key in {"plus", "pro", "concierge", "plus_mira", "pro_mira"}
+    holiday = key in set(plans.HOLIDAY_MONTHLY_SLUGS.values()) or key in plans.HOLIDAY_ANNUAL_OFFERS or key == plans.REFERRAL_ANNUAL_UNLOCK_SLUG
     if key in {"enterprise", "enterprise_mira_fleet"}:
-        url = billing.enterprise_contact_url(org) or f"{PUBLIC_BASE_URL}/pricing#enterprise"
+        url = billing.enterprise_contact_url(org) or f"{PUBLIC_BASE_URL or 'https://grant-approve.vercel.app'}/pricing#enterprise"
     elif hosted:
         if not get_workspace(org):
             return RedirectResponse(
@@ -7827,13 +8027,44 @@ async def checkout(plan: str, cycle: str = "monthly", org_id: str = "public") ->
             url = cashfree.monthly_form_url(key, env=os.environ)
         except cashfree.CashfreeError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from None
+    elif holiday:
+        if not get_workspace(org):
+            return RedirectResponse(
+                f"/signin?{urlencode({'next': '/plans'})}", status_code=303
+            )
+        get_plan(org)
+        if key == plans.REFERRAL_ANNUAL_UNLOCK_SLUG:
+            status = referrals.milestone_status(org)
+            if int(status.get("verified") or 0) < plans.REFERRAL_ANNUAL_UNLOCK_COUNT:
+                return RedirectResponse(
+                    f"/account?{urlencode({'unlock': 'locked', 'org_id': org})}", status_code=303
+                )
+        form_url = cashfree.holiday_form_url(key, env=os.environ)
+        if form_url:
+            url = form_url
+        else:
+            try:
+                created = cashfree.create_payment_link(
+                    key,
+                    "annual" if (key in plans.HOLIDAY_ANNUAL_OFFERS or key == plans.REFERRAL_ANNUAL_UNLOCK_SLUG) else "monthly",
+                    org,
+                    env=os.environ,
+                    public_base_url=PUBLIC_BASE_URL or "https://grant-approve.vercel.app",
+                )
+                url = created["link_url"]
+            except cashfree.CashfreeError as exc:
+                return RedirectResponse(
+                    f"/plans?{urlencode({'org_id': org, 'checkout': 'unavailable'})}", status_code=303
+                )
     else:
         raise HTTPException(status_code=404, detail="Plan not found.")
     parts = urlsplit(url)
     if parts.scheme not in {"http", "https"} or not parts.netloc:
         raise HTTPException(status_code=502, detail="Checkout provider is misconfigured.")
-    if hosted and (parts.scheme != "https" or parts.hostname not in cashfree.ALLOWED_LINK_HOSTS):
-        raise HTTPException(status_code=502, detail="Checkout provider is misconfigured.")
+    if (hosted or holiday) and (parts.scheme != "https" or parts.hostname not in cashfree.ALLOWED_LINK_HOSTS):
+        # API-created links also use allowlisted Cashfree hosts; contact URLs may differ.
+        if not (key in {"enterprise", "enterprise_mira_fleet"}):
+            raise HTTPException(status_code=502, detail="Checkout provider is misconfigured.")
     return RedirectResponse(url, status_code=302)
 
 
@@ -8349,6 +8580,7 @@ def mira_page(org_id: str = "", *, error: str = "") -> str:
   {_mira_legend_html()}
   <div id="mira-feed" data-count="{len(items)}">{_mira_feed_html(items)}</div>
 </section>
+{_referral_invite_block(owner)}
 <section class="section glass">
   <h2>How Mira stays safe.</h2>
   <div class="connect-grid">
@@ -8544,6 +8776,17 @@ def plans_page(org_id: str = "") -> str:
             f'<p><strong>Breakdown:</strong> {breakdown}</p><ul class="device-list">{features}</ul></div>'
             f'<div class="price-amount">{_plan_price(item.get("monthly_usd"))}<small>billed monthly</small></div>{action}</div>'
         )
+    holiday = _holiday_sale_banner(org_id=owner)
+    owner_q = f"?org_id={clean(owner, 60)}" if owner else ""
+    holiday_rows = f"""
+<div class="price-stack" id="holiday" style="margin-top:18px">
+  <div class="price-panel"><span class="eyebrow">HOLIDAY FOUNDER'S LOCK-IN · VALID THROUGH {plans.HOLIDAY_SALE_END}</span><h2>Lock in the sale.</h2>
+    <div class="price-row"><div><h3>Holiday Enterprise + Mira Annual</h3><p>Full Grant Enterprise + full Mira 24/7 AI Agent suite for a full year at $8,000 upfront.</p><p><strong>Founding 6 Organizations Offer</strong> · reg. $48,000/yr</p></div><div class="price-amount">$8,000 / year<small>one year upfront</small></div><a href="/v1/checkout/enterprise_mira_holiday_annual{owner_q}">Claim annual offer</a></div>
+    <div class="price-row"><div><h3>Holiday Pro + Mira Annual</h3><p>Full Grant Pro + 5 concurrent Mira workers for a full year at $500 upfront.</p><p>reg. $2,160/yr</p></div><div class="price-amount">$500 / year<small>one year upfront</small></div><a href="/v1/checkout/pro_mira_holiday_annual{owner_q}">Claim annual offer</a></div>
+    <div class="price-row"><div><h3>40% Off For Life Monthly Lock-In</h3><p>Plus $12/mo (reg. $20) · Plus + Mira $30/mo (reg. $50) · Pro $90/mo (reg. $150) · Pro + Mira $108/mo (reg. $180) · Enterprise $2,400/mo with Mira included free (reg. $4,000).</p><p>2 Months Free on annual billing.</p></div><div class="price-amount">40% off<small>locked for life</small></div><a href="/v1/checkout/plus_holiday_monthly{owner_q}">Choose monthly lock-in</a></div>
+  </div>
+</div>
+"""
     return page(
         "Plans — Grant",
         header()
@@ -8553,7 +8796,9 @@ def plans_page(org_id: str = "") -> str:
   <span class="eyebrow"><span class="dot"></span> Plans</span>
   <h1>Standalone Grant, or Grant + Mira.</h1>
   <p class="sub">Use Grant on its own, or add Mira as a native bundle. Enterprise always includes the full Mira suite free; a dedicated Mira fleet is optional.</p>
-  <div class="pricing-toggle"><a class="active" href="#standalone">Standalone Grant</a><a href="#bundles">Grant + Mira</a><a href="/pricing">Annual pricing</a></div>
+  {holiday}
+  <div class="pricing-toggle"><a class="active" href="#standalone">Standalone Grant</a><a href="#bundles">Grant + Mira</a><a href="#holiday">Holiday sale</a><a href="/pricing">Annual pricing</a></div>
+  {holiday_rows}
   <div class="price-stack" id="standalone">
     <div class="price-panel"><span class="eyebrow">STANDALONE GRANT</span><h2>Consent only.</h2>{''.join(standalone)}</div>
     <div class="price-panel" id="bundles"><span class="eyebrow">GRANT + MIRA</span><h2>Consent plus a worker.</h2>{''.join(bundles)}</div>
@@ -11805,6 +12050,16 @@ async def signup_submit(http_request: Request) -> Response:
             f"/signup?{urlencode({'next': target, 'error': 1, 'channel': signup_channel})}",
             status_code=303,
         )
+    try:
+        anti_abuse.check_trial_eligibility(
+            email=email,
+            device_fingerprint=telemetry.device_hash(http_request),
+        )
+    except anti_abuse.AbuseBlocked:
+        return RedirectResponse(
+            f"/signup?{urlencode({'next': target, 'error': 1, 'channel': signup_channel})}",
+            status_code=303,
+        )
     raw = "ml_" + new_code(24)
     with transaction() as conn:
         conn.execute(
@@ -12126,8 +12381,9 @@ async def mira_tick(http_request: Request) -> JSONResponse:
     if not renewal_authorized(http_request):
         raise HTTPException(status_code=401, detail="Cron authorization required.")
     result = mira.tick(checkpoint=_mira_checkpoint)
+    trial_reminders = growth.run_trial_reminders(send=True)
     return JSONResponse(
-        {"ok": True, "mira": result, "generated_at": iso()},
+        {"ok": True, "mira": result, "trial_reminders": trial_reminders, "generated_at": iso()},
         headers={"Cache-Control": NO_STORE_CACHE_CONTROL},
     )
 

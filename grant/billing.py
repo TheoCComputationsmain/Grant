@@ -126,6 +126,13 @@ BUNDLE_TIERS = {
     "plus_mira": "plus",
     "pro_mira": "pro",
     "enterprise_mira_fleet": "enterprise",
+    "plus_holiday_monthly": "plus",
+    "pro_holiday_monthly": "pro",
+    "plus_mira_holiday_monthly": "plus",
+    "pro_mira_holiday_monthly": "pro",
+    "pro_mira_holiday_annual": "pro",
+    "enterprise_mira_holiday_annual": "enterprise",
+    "enterprise_mira_referral_annual": "enterprise",
 }
 LINK_PLANS = {
     "grant_plus_monthly_inr": "plus",
@@ -144,6 +151,21 @@ LINK_PLANS = {
     "grant-pro-mira-monthly-inr": "pro_mira",
     "grant_pro_mira_monthly_inr_link": "pro_mira",
     "grant-pro-mira-monthly-inr-link": "pro_mira",
+    # Holiday Founder's Lock-In (env-configured hosted forms / payment links)
+    "grant_plus_holiday_monthly_inr": "plus_holiday_monthly",
+    "grant-plus-holiday-monthly-inr": "plus_holiday_monthly",
+    "grant_pro_holiday_monthly_inr": "pro_holiday_monthly",
+    "grant-pro-holiday-monthly-inr": "pro_holiday_monthly",
+    "grant_plus_mira_holiday_monthly_inr": "plus_mira_holiday_monthly",
+    "grant-plus-mira-holiday-monthly-inr": "plus_mira_holiday_monthly",
+    "grant_pro_mira_holiday_monthly_inr": "pro_mira_holiday_monthly",
+    "grant-pro-mira-holiday-monthly-inr": "pro_mira_holiday_monthly",
+    "grant_pro_mira_holiday_annual_inr": "pro_mira_holiday_annual",
+    "grant-pro-mira-holiday-annual-inr": "pro_mira_holiday_annual",
+    "grant_enterprise_mira_holiday_annual_inr": "enterprise_mira_holiday_annual",
+    "grant-enterprise-mira-holiday-annual-inr": "enterprise_mira_holiday_annual",
+    "grant_enterprise_mira_referral_annual_inr": "enterprise_mira_referral_annual",
+    "grant-enterprise-mira-referral-annual-inr": "enterprise_mira_referral_annual",
 }
 AMOUNT_PLANS = {
     "INR": {
@@ -152,6 +174,15 @@ AMOUNT_PLANS = {
         Decimal("4400"): "plus_mira",
         Decimal("14600"): "pro_mira",
         Decimal("345000"): "enterprise_mira_fleet",
+        # Holiday monthly lock-in
+        Decimal("1440"): "plus_holiday_monthly",
+        Decimal("10800"): "pro_holiday_monthly",
+        Decimal("3600"): "plus_mira_holiday_monthly",
+        Decimal("12960"): "pro_mira_holiday_monthly",
+        # Holiday annual / referral unlock
+        Decimal("50000"): "pro_mira_holiday_annual",
+        Decimal("800000"): "enterprise_mira_holiday_annual",
+        Decimal("15000"): "enterprise_mira_referral_annual",
     },
     "USD": {
         Decimal("20"): "plus",
@@ -159,6 +190,15 @@ AMOUNT_PLANS = {
         Decimal("50"): "plus_mira",
         Decimal("180"): "pro_mira",
         Decimal("4050"): "enterprise_mira_fleet",
+        # Holiday monthly lock-in
+        Decimal("12"): "plus_holiday_monthly",
+        Decimal("90"): "pro_holiday_monthly",
+        Decimal("30"): "plus_mira_holiday_monthly",
+        Decimal("108"): "pro_mira_holiday_monthly",
+        # Holiday annual / referral unlock
+        Decimal("500"): "pro_mira_holiday_annual",
+        Decimal("8000"): "enterprise_mira_holiday_annual",
+        # $150 USD is ambiguous with Pro monthly; resolve via link_id/notes.
     },
 }
 

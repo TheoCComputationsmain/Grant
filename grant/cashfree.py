@@ -71,6 +71,28 @@ def _currency(environ: Mapping[str, str]) -> str:
 
 def price_for(plan: str, cycle: str, currency: str) -> float:
     key = plans.canonical_slug(plan)
+    offer = plans.holiday_offer(key)
+    if offer is not None:
+        value = offer["amount_inr"] if currency == "INR" else offer["amount_usd"]
+        if value is None or float(value) <= 0:
+            raise CashfreeError("Plan price is not configured.")
+        return round(float(value), 2)
+    if key == plans.REFERRAL_ANNUAL_UNLOCK_SLUG:
+        # USD-only public offer; INR uses a fixed equivalent for checkout completeness.
+        value = 15000 if currency == "INR" else plans.REFERRAL_ANNUAL_UNLOCK_USD
+        return round(float(value), 2)
+    # Holiday monthly lock-in slugs.
+    for base, slug in plans.HOLIDAY_MONTHLY_SLUGS.items():
+        if key == slug:
+            monthly_usd = plans.HOLIDAY_MONTHLY_USD[base]
+            monthly_inr = {
+                "plus": 1440,
+                "plus_mira": 3600,
+                "pro": 10800,
+                "pro_mira": 12960,
+            }[base]
+            value = monthly_inr if currency == "INR" else monthly_usd
+            return round(float(value), 2)
     selected_bundle = plans.bundle(key)
     if selected_bundle is not None:
         if cycle == "annual":
@@ -156,6 +178,15 @@ MONTHLY_FORM_URL_ENV_KEYS = {
     "plus_mira": "GRANT_CASHFREE_PLUS_MIRA_MONTHLY_URL",
     "pro_mira": "GRANT_CASHFREE_PRO_MIRA_MONTHLY_URL",
 }
+HOLIDAY_FORM_URL_ENV_KEYS = {
+    "plus_holiday_monthly": "GRANT_CASHFREE_PLUS_HOLIDAY_MONTHLY_URL",
+    "pro_holiday_monthly": "GRANT_CASHFREE_PRO_HOLIDAY_MONTHLY_URL",
+    "plus_mira_holiday_monthly": "GRANT_CASHFREE_PLUS_MIRA_HOLIDAY_MONTHLY_URL",
+    "pro_mira_holiday_monthly": "GRANT_CASHFREE_PRO_MIRA_HOLIDAY_MONTHLY_URL",
+    "pro_mira_holiday_annual": "GRANT_CASHFREE_PRO_MIRA_HOLIDAY_ANNUAL_URL",
+    "enterprise_mira_holiday_annual": "GRANT_CASHFREE_ENTERPRISE_MIRA_HOLIDAY_ANNUAL_URL",
+    "enterprise_mira_referral_annual": "GRANT_CASHFREE_ENTERPRISE_MIRA_REFERRAL_ANNUAL_URL",
+}
 
 
 def monthly_form_url(plan: str, *, env: Mapping[str, str] | None = None) -> str:
@@ -167,10 +198,25 @@ def monthly_form_url(plan: str, *, env: Mapping[str, str] | None = None) -> str:
     environ = env if env is not None else os.environ
     raw = str(plan).strip().lower()
     key = "plus" if raw == "concierge" else plans.canonical_slug(raw)
+    if key in HOLIDAY_FORM_URL_ENV_KEYS:
+        configured = str(environ.get(HOLIDAY_FORM_URL_ENV_KEYS[key], "")).strip()
+        if configured:
+            return validate_link_url(configured)
+        raise CashfreeError("This holiday checkout form is not configured.")
     if key not in MONTHLY_FORM_URLS:
         raise CashfreeError("This plan does not use Cashfree payment links.")
     configured = str(environ.get(MONTHLY_FORM_URL_ENV_KEYS[key], "")).strip()
     return validate_link_url(configured or MONTHLY_FORM_URLS[key])
+
+
+def holiday_form_url(plan: str, *, env: Mapping[str, str] | None = None) -> str | None:
+    environ = env if env is not None else os.environ
+    key = plans.canonical_slug(plan)
+    env_key = HOLIDAY_FORM_URL_ENV_KEYS.get(key)
+    if not env_key:
+        return None
+    configured = str(environ.get(env_key, "")).strip()
+    return validate_link_url(configured) if configured else None
 
 
 def _post_json(
@@ -233,10 +279,15 @@ def create_payment_link(
     environ = env if env is not None else os.environ
     requested_plan = str(plan).strip().lower()
     is_concierge = requested_plan == "concierge"
-    selected_plan = "plus" if is_concierge else requested_plan
+    selected_plan = "plus" if is_concierge else plans.canonical_slug(requested_plan)
     selected_cycle = "monthly" if is_concierge else (
         "annual" if str(cycle).strip().lower() == "annual" else "monthly"
     )
+    offer = plans.holiday_offer(selected_plan)
+    if offer:
+        selected_cycle = str(offer.get("cycle") or "annual")
+    if selected_plan == plans.REFERRAL_ANNUAL_UNLOCK_SLUG:
+        selected_cycle = "annual"
     org = billing.safe_org_id(org_id)
     if not org:
         raise CashfreeError("A valid org_id is required.")
@@ -251,7 +302,23 @@ def create_payment_link(
     idempotency_key = str(uuid.uuid5(IDEMPOTENCY_NAMESPACE, link_id))
     base_url = SANDBOX_BASE_URL if mode == "sandbox" else PRODUCTION_BASE_URL
     selected_bundle = plans.bundle(selected_plan)
-    plan_label = selected_bundle.name if selected_bundle else plans.tier(selected_plan).name
+    if selected_bundle:
+        plan_label = selected_bundle.name
+    elif plans.holiday_offer(selected_plan):
+        plan_label = str(plans.holiday_offer(selected_plan).get("name") or "Holiday offer")
+    elif selected_plan == plans.REFERRAL_ANNUAL_UNLOCK_SLUG:
+        plan_label = "Enterprise + Mira Referral Unlock"
+    elif selected_plan in plans.TIERS:
+        plan_label = plans.tier(selected_plan).name
+    else:
+        # holiday monthly slugs
+        base = plans.holiday_base_slug(selected_plan)
+        if base in plans.BUNDLES:
+            plan_label = plans.BUNDLES[base].name + " Holiday"
+        elif base in plans.TIERS:
+            plan_label = plans.tier(base).name + " Holiday"
+        else:
+            plan_label = selected_plan.replace("_", " ").title()
     purpose = f"Grant {plan_label} ({selected_cycle.title()})"
 
     body: dict[str, Any] = {

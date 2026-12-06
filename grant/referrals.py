@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from . import db as dbmod
+from . import anti_abuse, db as dbmod
 from . import plans
 
 CODE_RE = re.compile(r"^[A-Z0-9]{6,12}$")
@@ -123,6 +123,7 @@ def register_referral(
         ).fetchone()
         if existing:
             return _public_referral(existing)
+        _assert_org_not_disposable(conn, invitee)
         if device:
             reused = conn.execute(
                 "SELECT 1 FROM grant_mira_referrals WHERE device_hash = ? "
@@ -140,6 +141,30 @@ def register_referral(
             "SELECT * FROM grant_mira_referrals WHERE invitee_org_id = ?", (invitee,)
         ).fetchone()
     return _public_referral(row)
+
+
+def _org_email(conn: Any, org_id: str) -> str:
+    row = conn.execute(
+        "SELECT u.email AS email FROM organizations o LEFT JOIN users u ON u.id = o.owner_user_id WHERE o.id = ? LIMIT 1",
+        (org_id,),
+    ).fetchone()
+    if row:
+        value = str((dict(row) if not isinstance(row, dict) else row).get("email") or "").strip()
+        if value:
+            return value
+    row = conn.execute(
+        "SELECT email FROM billing_contacts WHERE org_id = ? ORDER BY updated_at DESC LIMIT 1",
+        (org_id,),
+    ).fetchone()
+    if row:
+        return str((dict(row) if not isinstance(row, dict) else row).get("email") or "").strip()
+    return ""
+
+
+def _assert_org_not_disposable(conn: Any, org_id: str) -> None:
+    email = _org_email(conn, org_id)
+    if email and anti_abuse.is_disposable_email(email):
+        raise ReferralError("Please use a permanent email address before using referrals.", "disposable_email")
 
 
 def _public_referral(row: Any) -> dict[str, Any]:
@@ -188,6 +213,14 @@ def verify_referral(invitee_org_id: str, *, device_hash: str = "") -> dict[str, 
             return {"ok": True, "reason": "already_verified", "referral": _public_referral(row), **counts}
         if str(referral.get("referrer_org_id")) == invitee:
             return {"ok": False, "reason": "self_referral"}
+        try:
+            _assert_org_not_disposable(conn, invitee)
+        except ReferralError:
+            conn.execute(
+                "UPDATE grant_mira_referrals SET status = 'fraud' WHERE invitee_org_id = ?",
+                (invitee,),
+            )
+            return {"ok": False, "reason": "disposable_email"}
         if device and device != str(referral.get("device_hash") or ""):
             reused = conn.execute(
                 "SELECT 1 FROM grant_mira_referrals WHERE device_hash = ? "
@@ -247,12 +280,21 @@ def milestone_status(org_id: str) -> dict[str, Any]:
         "next_milestone": 20,
         "remaining": 20,
         "rewards": plans.referral_rewards(),
+        "annual_unlock_eligible": False,
+        "annual_unlock": {
+            "milestone": plans.REFERRAL_ANNUAL_UNLOCK_COUNT,
+            "slug": plans.REFERRAL_ANNUAL_UNLOCK_SLUG,
+            "amount_usd": plans.REFERRAL_ANNUAL_UNLOCK_USD,
+            "label": "$150 / year",
+        },
     }
     if not owner:
         return base
     with dbmod.transaction() as conn:
         counts = _milestone_counts(conn, owner)
-    return {**base, **counts}
+    result = {**base, **counts}
+    result["annual_unlock_eligible"] = int(result.get("verified") or 0) >= plans.REFERRAL_ANNUAL_UNLOCK_COUNT
+    return result
 
 
 def _extend_plan(conn: Any, org_id: str, tier: str, days: int) -> str:

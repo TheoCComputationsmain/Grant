@@ -263,3 +263,35 @@ def send_otp(to: str, code: str, env: Mapping[str, str] | None = None) -> str:
         print(f"[Grant sign-in code for {mask_email(to)}] {code}")
         return provider
     raise EmailError("No email provider configured.")
+
+
+def send_trial_reminder(to: str, env: Mapping[str, str] | None = None) -> str:
+    """Deliver the Dec 8 trial reminder. Returns the provider name."""
+    environ = env if env is not None else os.environ
+    production = (
+        str(environ.get("GRANT_APP_ENV", "development")).strip().lower() == "production"
+        or str(environ.get("VERCEL", "")).strip() == "1"
+    )
+    provider = _delivery(environ, production=production)
+    subject = "Your Grant trial ends December 14"
+    text = (
+        "Your 14-day Grant trial ends on December 14 — upgrade before Dec 31 to lock in our 40% Off For Life Holiday Sale, or invite 20 friends to unlock Plus free for a month.\n"
+    )
+    if provider == "agentmail":
+        _send_agentmail_message(environ, to, subject, text)
+        return provider
+    if provider == "resend":
+        _send_resend_message(environ, to, subject, text)
+        return provider
+    if provider == "smtp":
+        _send_smtp_message(environ, to, subject, text)
+        return provider
+    if provider == "console":
+        if production:
+            raise EmailError(
+                "No email provider configured. Set AGENTMAIL_API_KEY, "
+                "RESEND_API_KEY, or SMTP_HOST."
+            )
+        print(f"[Grant trial reminder for {mask_email(to)}] {text.strip()}")
+        return provider
+    raise EmailError("No email provider configured.")
