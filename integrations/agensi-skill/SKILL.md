@@ -1,4 +1,4 @@
----
+﻿---
 name: grant-consent
 description: Add human-in-the-loop approvals, signed agent identity and handoff receipts, scoped sub-agent delegation, atomic multi-agent escrow, affect guardrails, and Ctrl+Z rewind to any agent using Grant's hosted Remote MCP server or HTTP API. Use when an agent is about to send, spend, refund, publish, delete, transfer work to another agent, or act on someone's behalf.
 license: MIT
@@ -8,7 +8,7 @@ metadata:
   mcp_endpoint: https://grant-approve.vercel.app/api/mcp
 ---
 
-# Grant — consent, identity, and handoff infrastructure for agents
+# Grant â€” consent, identity, and handoff infrastructure for agents
 
 Grant adds one quiet human checkpoint to agent actions and returns signed, verifiable proof. There is no package to install and no SDK required: use the hosted Remote MCP server or the plain HTTP API.
 
@@ -16,12 +16,12 @@ Grant adds one quiet human checkpoint to agent actions and returns signed, verif
 - **Remote MCP:** `https://grant-approve.vercel.app/api/mcp`
 - **OpenAPI 3.1:** `https://grant-approve.vercel.app/openapi.json`
 - **Docs:** `https://grant-approve.vercel.app/docs`
-- **Interactive demos:** `https://grant-approve.vercel.app/try`
+- **Interactive demos:** interactive demo available from the Grant docs site
 - **Source:** `https://github.com/TheoCComputationsmain/Grant`
 
 Grant never sees credentials, payment details, or raw PII. It records identifiers, salted digests, signed permissions, and redacted summaries. Scope values that look like keys, tokens, passwords, or email addresses are redacted before storage and display.
 
-## Send Human-Verified Agent Proposals, Emails & PRs (`grant-approve.vercel.app/v/{id}`) — Prove human sign-off on outbound agent messages and let recipients counter-sign in one click.
+## Send Human-Verified Agent Proposals, Emails & PRs (`grant-approve.vercel.app/v/{id}`) â€” Prove human sign-off on outbound agent messages and let recipients counter-sign in one click.
 
 Use `create_verified_handoff` (MCP) or `POST /v1/verified-handoffs` when an agent sends an external proposal, email, quote, invoice, or PR. Grant returns a public, cryptographic verification link the recipient can review and counter-sign in one tap (no account required).
 
@@ -33,7 +33,7 @@ curl -sS https://grant-approve.vercel.app/v1/verified-handoffs \
     "sender_name": "Avery",
     "recipient": "client@example.com",
     "action_summary": "Proposal: Q2 design sprint",
-    "payload": "Hi — attached is the approved proposal for the Q2 design sprint."
+    "payload": "Hi â€” attached is the approved proposal for the Q2 design sprint."
   }'
 ```
 
@@ -160,7 +160,7 @@ Read any receipt at `GET /v1/handoffs/records/{id}` or `GET /v1/delegation/recor
 
 ## 4. Atomic multi-agent escrow
 
-Stage a multi-agent chain behind one human decision: `BEGIN → APPROVE → COMMIT / ROLLBACK`. Either every step commits or none does.
+Stage a multi-agent chain behind one human decision: `BEGIN â†’ APPROVE â†’ COMMIT / ROLLBACK`. Either every step commits or none does.
 
 ```bash
 curl -sS https://grant-approve.vercel.app/v1/escrow/bundles \
