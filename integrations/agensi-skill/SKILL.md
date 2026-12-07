@@ -21,6 +21,24 @@ Grant adds one quiet human checkpoint to agent actions and returns signed, verif
 
 Grant never sees credentials, payment details, or raw PII. It records identifiers, salted digests, signed permissions, and redacted summaries. Scope values that look like keys, tokens, passwords, or email addresses are redacted before storage and display.
 
+## Send Human-Verified Agent Proposals, Emails & PRs (`grant-approve.vercel.app/v/{id}`) — Prove human sign-off on outbound agent messages and let recipients counter-sign in one click.
+
+Use `create_verified_handoff` (MCP) or `POST /v1/verified-handoffs` when an agent sends an external proposal, email, quote, invoice, or PR. Grant returns a public, cryptographic verification link the recipient can review and counter-sign in one tap (no account required).
+
+```bash
+curl -sS https://grant-approve.vercel.app/v1/verified-handoffs \
+  -H 'content-type: application/json' \
+  -d '{
+    "agent": "sales-agent",
+    "sender_name": "Avery",
+    "recipient": "client@example.com",
+    "action_summary": "Proposal: Q2 design sprint",
+    "payload": "Hi — attached is the approved proposal for the Q2 design sprint."
+  }'
+```
+
+Response includes `verify_url` (`https://grant-approve.vercel.app/v/{id}`), `payload_sha256`, `audit_signature`, and a ready-to-send `share_message`. Paste the link into the email/PR/message. Grant stores only a redacted recipient label, a sanitized payload preview (secrets/PII redacted), and cryptographic hashes. External verified handoffs are unlimited free.
+
 ## When to use Grant
 
 Call Grant immediately before an agent:

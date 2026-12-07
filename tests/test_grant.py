@@ -1977,6 +1977,7 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         "verify_subagent_delegation",
         "sign_agent_handoff",
         "verify_agent_handoff",
+        "create_verified_handoff",
         "compile_policy",
         "preview_rewind",
         "undo_rewind",
@@ -2001,6 +2002,7 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
             "mint_subagent_delegation",
             "verify_subagent_delegation",
             "sign_agent_handoff",
+            "create_verified_handoff",
             "preview_rewind",
         }:
             assert annotations["readOnlyHint"] is False

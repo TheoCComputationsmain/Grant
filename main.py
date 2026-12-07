@@ -440,6 +440,27 @@ _V2_SQLITE_SCHEMA = (
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_grant_trial_claims_email ON grant_trial_claims(email_hash) WHERE email_hash <> ''",
     "CREATE INDEX IF NOT EXISTS idx_grant_trial_claims_device ON grant_trial_claims(device_hash) WHERE device_hash <> ''",
     "CREATE INDEX IF NOT EXISTS idx_grant_trial_claims_org ON grant_trial_claims(org_id)",
+    """
+    CREATE TABLE IF NOT EXISTS grant_verified_handoffs (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL DEFAULT 'public',
+        sender_label TEXT NOT NULL DEFAULT '',
+        agent_name TEXT NOT NULL DEFAULT '',
+        recipient_label TEXT NOT NULL DEFAULT '',
+        action_summary TEXT NOT NULL DEFAULT '',
+        payload_preview TEXT NOT NULL DEFAULT '',
+        payload_sha256 TEXT NOT NULL DEFAULT '',
+        audit_signature TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'verified_pending_recipient',
+        recipient_note TEXT NOT NULL DEFAULT '',
+        views_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        counter_signed_at TEXT,
+        expires_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_gvh_org_created ON grant_verified_handoffs(org_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_gvh_status ON grant_verified_handoffs(status, created_at)",
 )
 
 
@@ -5178,6 +5199,20 @@ Approve once · Always allow · Reject. No account needed.</p>
     <div class="mock-side"><span class="eyebrow">What Grant gives you</span><h3 style="margin-top:14px">A decision, not a dashboard.</h3><p>Approve once, set a standing policy, or refuse. The agent receives a signed permission and your audit stays intact.</p></div>
   </div>
 </section>
+<section class="section glass" id="grant-gate">
+  <span class="eyebrow"><span class="dot"></span> New · Grant Gate</span>
+  <h2>Send human-verified agent proposals that recipients can trust.</h2>
+  <p class="sub">Wrap any outbound agent email, proposal, quote, invoice, or PR in a public cryptographic handoff card. The recipient verifies the human-approved sender and counter-signs in one tap — no account required.</p>
+  <div class="connect-grid">
+    <div class="connect-card"><span class="eyebrow">CREATE</span><h3>POST /v1/verified-handoffs</h3><p>Your agent creates a verified handoff (unlimited free). Grant returns a shareable <span class="mono">grant-approve.vercel.app/v/{id}</span> link.</p></div>
+    <div class="connect-card"><span class="eyebrow">VERIFY &amp; COUNTER-SIGN</span><h3>GET /v/{id}</h3><p>Recipients see the verified sender, sanitized payload preview, SHA-256 + HMAC audit hash, then Accept &amp; Counter-Sign in one tap.</p></div>
+  </div>
+  <pre><code>curl -s __GRANT_BASE__/v1/verified-handoffs \
+  -H 'content-type: application/json' \
+  -d '{"agent":"sales-agent","sender_name":"Avery","recipient":"client@example.com","action_summary":"Proposal: Q2 design sprint","payload":"Hi — attached is the approved proposal for the Q2 design sprint."}'</code></pre>
+  <div class="actions" style="margin-top:10px"><a class="btn" href="/try?service=gate">Try Grant Gate live</a><a class="btn ghost" href="/docs#grant-gate">See docs</a></div>
+  <div class="zero-note">Unlimited free external handoffs. Grant stores only a redacted recipient label, a sanitized preview, and cryptographic hashes — never raw secrets or credentials.</div>
+</section>
 <section class="section glass" id="connect">
   <h2>Connect in seconds. Zero install.</h2>
   <p class="sub">Grant is a remote MCP server and a plain OpenAPI 3.1 service. There is no package to install, no SDK to keep in sync, and no credential in your agent’s prompt.</p>
@@ -5224,6 +5259,7 @@ def try_page() -> str:
     <button class="try-tab" type="button" role="tab" data-try-tab="affect" aria-selected="false">03 Affect Guardrails</button>
     <button class="try-tab" type="button" role="tab" data-try-tab="delegation" aria-selected="false">04 Delegation</button>
     <button class="try-tab" type="button" role="tab" data-try-tab="rewind" aria-selected="false">05 Rewind + Repair</button>
+    <button class="try-tab" type="button" role="tab" data-try-tab="gate" aria-selected="false">06 Grant Gate</button>
   </div>
   <div class="try-panel active" id="try-approval" data-try-panel="approval" role="tabpanel">
     <span class="eyebrow">/v1/approvals</span><h2>Human-in-the-Loop Approval</h2>
@@ -5254,6 +5290,13 @@ def try_page() -> str:
     <div class="diff-card"><span class="hash">before · SHA-256 digest</span><span class="arrow">→</span><span class="hash">after · SHA-256 digest</span></div>
     <form method="post" action="/v1/try/rewind"><button class="btn" type="submit">Trigger rewind pop-up</button></form>
   </div>
+  <div class="try-panel" id="try-gate" data-try-panel="gate" role="tabpanel">
+    <span class="eyebrow">/v1/verified-handoffs</span><h2>Grant Gate — Verified External Handoff</h2>
+    <p class="sub">Create a public human-verified handoff card for an outbound agent proposal. The recipient can verify the sender, see the sanitized payload preview + audit hash, and counter-sign in one tap.</p>
+    <div class="diff-card"><span class="hash">agent proposal</span><span class="arrow">→</span><span class="hash">grant-approve.vercel.app/v/{id}</span></div>
+    <form method="post" action="/v1/try/gate"><button class="btn" type="submit">Create verified handoff (1 tap)</button></form>
+    <p class="sub" style="margin-top:10px">Unlimited free. No account required. Secrets/PII are redacted from the preview.</p>
+  </div>
   <script>
   (function(){
     function selectGrantTryTab(name){
@@ -5271,7 +5314,7 @@ def try_page() -> str:
       tab.addEventListener('click', function(){selectGrantTryTab(tab.getAttribute('data-try-tab'));});
     });
     var initial = new URLSearchParams(location.search).get('service') || 'approval';
-    if(!['approval','escrow','affect','delegation','rewind'].includes(initial)){initial='approval';}
+    if(!['approval','escrow','affect','delegation','rewind','gate'].includes(initial)){initial='approval';}
     selectGrantTryTab(initial);
   })();
   </script>
@@ -6054,6 +6097,22 @@ curl -X POST __GRANT_BASE__/v1/delegation/verify -H 'content-type: application/j
   -d '{"delegation_token":"<token>","child_agent":"researcher","action":"search_docs","spend_usd":0.10,"depth":0,"workspace":"ops"}'</code></pre>
 <p class="sub">Escrow needs Pro, affect needs Plus, delegation needs the Autonomous Agents capability. Every response is fingerprint-only: no raw PII, passwords, or payment secrets.</p>
 </section>
+<section class="section glass" id="grant-gate"><h2>Grant Gate — verified external agent handoffs</h2>
+<p class="sub">Create a public, cryptographic human-verified handoff card for an outbound agent proposal, email, quote, invoice, or PR. The recipient verifies the sender and counter-signs in one tap. <strong>Unlimited free external handoffs</strong> (not blocked by the internal approval quota).</p>
+<pre><code>curl -s __GRANT_BASE__/v1/verified-handoffs \
+  -H 'content-type: application/json' \
+  -d '{
+    "agent": "sales-agent",
+    "sender_name": "Avery",
+    "recipient": "client@example.com",
+    "action_summary": "Proposal: Q2 design sprint",
+    "payload": "Hi — attached is the approved proposal for the Q2 design sprint.",
+    "ttl_hours": 72
+  }'
+
+# -> { "id":"vhf_...", "verify_url":"https://grant-approve.vercel.app/v/{id}", "payload_sha256":"...", "audit_signature":"...", "share_message":"..." }</code></pre>
+<p class="sub">Public verify page: <span class="mono">GET /v/{handoff_id}</span> · Counter-sign API: <span class="mono">POST /v1/verified-handoffs/{id}/counter-sign</span> · MCP tool: <span class="mono">create_verified_handoff</span>. Grant stores only a redacted/hashed recipient label, a sanitized payload preview (secrets/PII redacted), and cryptographic hashes.</p>
+</section>
 <section class="section glass"><h2>Pop-up triggers</h2>
 <p class="sub">The approval card stays pure and fast. Choose the trigger that matches where your agent runs.</p>
 <div class="grid">
@@ -6084,6 +6143,9 @@ POST /v1/delegation/verify     verify a child action; escalate on bound violatio
 POST /v1/handoffs/sign         sign an agent identity and tamper-proof handoff receipt
 POST /v1/handoffs/verify       verify a handoff receipt without revealing raw scope
 GET  /v1/handoffs/records/{id} read a signed handoff receipt
+POST /v1/verified-handoffs     create a public verified handoff card (Grant Gate, unlimited free)
+GET  /v/{id}                   public verify + 1-tap counter-sign page
+POST /v1/verified-handoffs/{id}/counter-sign  record recipient accept/decline
 POST /v1/robotics/envelope     mint an offline-verifiable capability token (compat)
 POST /v1/robotics/override     pause in safe-hold and request scoped approval (compat)
 POST /g/mcp/{token}            approval-gated MCP JSON-RPC proxy
@@ -9435,7 +9497,7 @@ async def demo_request(http_request: Request) -> RedirectResponse:
 async def try_service_popup(service: str, http_request: Request) -> RedirectResponse:
     """Create a real, isolated demo checkpoint with no account or API key."""
     name = str(service or "").strip().lower()
-    if name not in {"approval", "escrow", "affect", "delegation", "robotics", "rewind"}:
+    if name not in {"approval", "escrow", "affect", "delegation", "robotics", "rewind", "gate"}:
         raise HTTPException(status_code=404, detail="Unknown demo service.")
     principal = validate_bearer_if_present(http_request)
     if not public_call_allowed(
@@ -9540,6 +9602,20 @@ async def try_service_popup(service: str, http_request: Request) -> RedirectResp
             skip_gate=True,
         )
         return RedirectResponse(f"/approve/{override['id']}", status_code=303)
+    if name == "gate":
+        rec = create_verified_handoff_record(
+            VerifiedHandoffIn(
+                agent="sales-agent",
+                sender_name="Avery (demo)",
+                recipient="client@example.com",
+                action_summary="Proposal: Q2 design sprint — human-approved by sender",
+                payload="Hi — I'm sending the approved Q2 design sprint proposal. Scope: 2-week discovery, 3 design concepts, 1 prototype. No payment collected. Reply to confirm.",
+                ttl_hours=72,
+                workspace="try",
+            ),
+            "try",
+        )
+        return RedirectResponse(f"/v/{rec['id']}", status_code=303)
     record = create_rewind_preview(
         RewindPreviewIn(
             service_type="approval",
@@ -9777,6 +9853,213 @@ def _receipt_response(
         receipt_page(request_row, verified, payload),
         headers={"Cache-Control": "no-store"},
     )
+
+
+
+# ---------------------------------------------------------------------------
+# v2.8.0 Grant Gate — verified external agent handoffs (/v/{id})
+# ---------------------------------------------------------------------------
+
+VERIFIED_HANDOFF_STATUSES = {"verified_pending_recipient", "counter_signed", "declined", "expired"}
+VERIFIED_HANDOFF_TTL_DEFAULT_HOURS = 72
+VERIFIED_HANDOFF_TTL_MAX_HOURS = 24 * 30
+_VERIFIED_HANDOFF_SECRET_PATTERNS = [
+    re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd|pwd|bearer|authorization|cookie|session|private[_-]?key|client[_-]?secret)\b\s*[:=]\s*([^\s,;\"']+)", re.IGNORECASE),
+    re.compile(r"\b(sk_[A-Za-z0-9_\-]{8,}|gr_live_[A-Za-z0-9_\-]{8,}|ghp_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9\-]{8,}|AIza[0-9A-Za-z\-_]{8,})\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
+]
+_VERIFIED_HANDOFF_EMAIL_RE = re.compile(r"\b([A-Z0-9._%+\-]{1,64})@([A-Z0-9.\-]+\.[A-Z]{2,})\b", re.IGNORECASE)
+
+
+def _vhf_new_id() -> str:
+    return "vhf_" + secrets.token_urlsafe(12).replace("-", "").replace("_", "")[:18]
+
+
+def _vhf_sanitize_payload(value: Any, *, limit: int = 2000) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    text = (text or "").strip()
+    if not text:
+        return ""
+    for pat in _VERIFIED_HANDOFF_SECRET_PATTERNS:
+        text = pat.sub(lambda m: (m.group(1) + ": [REDACTED]") if m.lastindex and m.lastindex >= 2 and m.group(1).lower().replace('-', '_') in {
+            "api_key","secret","token","password","passwd","pwd","bearer","authorization","cookie","session","private_key","client_secret"
+        } else "[REDACTED_SECRET]", text)
+    def _mask_email(m: re.Match[str]) -> str:
+        local = m.group(1)
+        domain = m.group(2)
+        keep = local[:1]
+        digest = hashlib.sha256(f"vhf-recipient:{m.group(0).lower()}".encode("utf-8")).hexdigest()[:8]
+        return f"{keep}***@{domain} (ref:{digest})"
+    text = _VERIFIED_HANDOFF_EMAIL_RE.sub(_mask_email, text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def _vhf_redact_recipient(value: str) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    m = _VERIFIED_HANDOFF_EMAIL_RE.fullmatch(raw)
+    if m:
+        local = m.group(1)
+        domain = m.group(2)
+        keep = local[:1]
+        digest = hashlib.sha256(f"vhf-recipient:{raw.lower()}".encode("utf-8")).hexdigest()[:8]
+        return f"{keep}***@{domain} (ref:{digest})"
+    digest = hashlib.sha256(f"vhf-recipient:{raw.lower()}".encode("utf-8")).hexdigest()[:8]
+    prefix = raw[:2]
+    return f"{prefix}*** (ref:{digest})"
+
+
+def _vhf_hash_payload(payload: Any) -> str:
+    if isinstance(payload, str):
+        material = payload.encode("utf-8")
+    else:
+        material = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
+def _vhf_sign(record: dict[str, Any]) -> str:
+    secret = (os.environ.get("GRANT_SIGNING_SECRET") or "grant-local-dev-signing-secret").encode("utf-8")
+    material = "|".join([
+        str(record.get("id", "")),
+        str(record.get("org_id", "")),
+        str(record.get("sender_label", "")),
+        str(record.get("agent_name", "")),
+        str(record.get("recipient_label", "")),
+        str(record.get("action_summary", "")),
+        str(record.get("payload_sha256", "")),
+        str(record.get("created_at", "")),
+        str(record.get("expires_at", "")),
+    ]).encode("utf-8")
+    return hmac.new(secret, material, hashlib.sha256).hexdigest()
+
+
+class VerifiedHandoffIn(BaseModel):
+    agent: str = Field(default="agent", min_length=1, max_length=120)
+    sender_name: str = Field(default="", max_length=120)
+    recipient: str = Field(default="", max_length=200)
+    action_summary: str = Field(default="", max_length=500)
+    payload: Any = Field(default="")
+    ttl_hours: int = Field(default=VERIFIED_HANDOFF_TTL_DEFAULT_HOURS, ge=1, le=VERIFIED_HANDOFF_TTL_MAX_HOURS)
+    workspace: str = Field(default="public", max_length=60)
+
+
+class VerifiedHandoffCounterSignIn(BaseModel):
+    decision: str = Field(default="counter_signed", max_length=40)
+    recipient_note: str = Field(default="", max_length=500)
+    actor_label: str = Field(default="", max_length=120)
+
+
+def _vhf_row_to_dict(row: Any) -> dict[str, Any]:
+    if row is None:
+        return {}
+    keys = row.keys() if hasattr(row, "keys") else []
+    return {k: row[k] for k in keys}
+
+
+def _vhf_public_url(handoff_id: str) -> str:
+    base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
+    return f"{base}/v/{handoff_id}"
+
+
+def create_verified_handoff_record(payload: VerifiedHandoffIn, org_id: str) -> dict[str, Any]:
+    # UNLIMITED FREE EXTERNAL VIRAL RULE: no approval quota checks here.
+    org = safe_org_id(org_id or payload.workspace or "public")
+    now = datetime.now(timezone.utc)
+    created_at = now.isoformat(timespec="seconds").replace("+00:00", "Z")
+    expires_at = (now + timedelta(hours=int(payload.ttl_hours or VERIFIED_HANDOFF_TTL_DEFAULT_HOURS))).isoformat(timespec="seconds").replace("+00:00", "Z")
+    record = {
+        "id": _vhf_new_id(),
+        "org_id": org,
+        "sender_label": clean(payload.sender_name or org or "Grant user", 120),
+        "agent_name": clean(payload.agent or "agent", 120),
+        "recipient_label": _vhf_redact_recipient(str(payload.recipient or "")),
+        "action_summary": clean(payload.action_summary or "Verified agent handoff", 500),
+        "payload_preview": _vhf_sanitize_payload(payload.payload),
+        "payload_sha256": _vhf_hash_payload(payload.payload),
+        "status": "verified_pending_recipient",
+        "recipient_note": "",
+        "views_count": 0,
+        "created_at": created_at,
+        "counter_signed_at": None,
+        "expires_at": expires_at,
+    }
+    record["audit_signature"] = _vhf_sign(record)
+    with transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO grant_verified_handoffs
+                (id, org_id, sender_label, agent_name, recipient_label, action_summary, payload_preview,
+                 payload_sha256, audit_signature, status, recipient_note, views_count, created_at, counter_signed_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record["id"], record["org_id"], record["sender_label"], record["agent_name"],
+                record["recipient_label"], record["action_summary"], record["payload_preview"],
+                record["payload_sha256"], record["audit_signature"], record["status"], record["recipient_note"],
+                record["views_count"], record["created_at"], record["counter_signed_at"], record["expires_at"],
+            ),
+        )
+    verify_url = _vhf_public_url(record["id"])
+    record["verify_url"] = verify_url
+    record["share_message"] = (
+        f"I sent this via a human-verified Grant Gate handoff. "
+        f"Review and counter-sign here: {verify_url} (audit: {record['payload_sha256'][:12]}...)"
+    )
+    return record
+
+
+def get_verified_handoff_record(handoff_id: str) -> dict[str, Any] | None:
+    with closing(db()) as conn:
+        row = conn.execute("SELECT * FROM grant_verified_handoffs WHERE id = ? LIMIT 1", (handoff_id,)).fetchone()
+    if row is None:
+        return None
+    rec = _vhf_row_to_dict(row)
+    rec["verify_url"] = _vhf_public_url(str(rec.get("id") or handoff_id))
+    status = str(rec.get("status") or "")
+    exp = str(rec.get("expires_at") or "")
+    if status == "verified_pending_recipient" and exp:
+        try:
+            exp_dt = datetime.fromisoformat(exp.replace("Z", "+00:00"))
+            if exp_dt <= datetime.now(timezone.utc):
+                rec["status"] = "expired"
+                with transaction() as conn:
+                    conn.execute("UPDATE grant_verified_handoffs SET status = 'expired' WHERE id = ? AND status = 'verified_pending_recipient'", (handoff_id,))
+        except Exception:
+            pass
+    return rec
+
+
+def counter_sign_verified_handoff(handoff_id: str, payload: VerifiedHandoffCounterSignIn) -> dict[str, Any] | None:
+    rec = get_verified_handoff_record(handoff_id)
+    if rec is None:
+        return None
+    status = str(rec.get("status") or "")
+    if status in {"counter_signed", "declined", "expired"}:
+        return rec
+    decision = (payload.decision or "counter_signed").strip().lower()
+    new_status = "counter_signed" if decision in {"counter_signed", "accept", "accepted", "approve", "approved", "sign"} else "declined"
+    note = clean(payload.recipient_note or "", 500)
+    signed_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    with transaction() as conn:
+        conn.execute(
+            """
+            UPDATE grant_verified_handoffs
+            SET status = ?, recipient_note = ?, counter_signed_at = ?
+            WHERE id = ? AND status = 'verified_pending_recipient'
+            """,
+            (new_status, note, signed_at, handoff_id),
+        )
+    updated = get_verified_handoff_record(handoff_id)
+    return updated
+
+
+def increment_verified_handoff_views(handoff_id: str) -> None:
+    with transaction() as conn:
+        conn.execute("UPDATE grant_verified_handoffs SET views_count = views_count + 1 WHERE id = ?", (handoff_id,))
 
 
 MCP_PROTOCOL_VERSION = "2025-06-18"
@@ -10469,6 +10752,30 @@ MCP_AUTO_REPAIR_TOOL = {
     },
 }
 
+MCP_VERIFIED_HANDOFF_TOOL = {
+    "name": "create_verified_handoff",
+    "description": "Create a public Grant Gate verified handoff card (https://grant-approve.vercel.app/v/{id}) for an outbound agent proposal/email/PR. Returns a shareable verify URL recipients can counter-sign in one tap. Unlimited free external handoffs.",
+    "annotations": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "recipient": {"type": "string", "maxLength": 200, "description": "Recipient email/handle/label for context. Grant stores only a redacted/hashed label (never raw PII secrets)."},
+            "action_summary": {"type": "string", "maxLength": 500, "description": "One-line human-readable summary of what the agent is proposing/sending (proposal, email, quote, invoice, PR, etc.)."},
+            "payload": {"type": "string", "maxLength": 8000, "description": "The outbound message/proposal content to preview. Grant sanitizes/redacts secrets and PII and stores only a bounded preview + SHA-256 hash."},
+            "sender_name": {"type": "string", "maxLength": 120, "description": "Human/workspace sender label shown on the public verification card (e.g. founder or workspace name)."},
+            "agent": {"type": "string", "maxLength": 120, "description": "Name of the agent that prepared the handoff (e.g. sales-agent, support-agent)."},
+            "ttl_hours": {"type": "integer", "minimum": 1, "maximum": 720, "default": 72, "description": "How long the public verification link remains active (hours). Default 72."},
+            "workspace": {"type": "string", "maxLength": 60, "description": "Optional workspace/org identifier for grouping handoffs (defaults to public demo workspace)."},
+        },
+        "required": ["action_summary", "payload"],
+    },
+}
+
 MCP_TOOLS = (
     MCP_REQUEST_TOOL,
     MCP_STATUS_TOOL,
@@ -10480,6 +10787,7 @@ MCP_TOOLS = (
     MCP_DELEGATION_VERIFY_TOOL,
     MCP_SIGN_HANDOFF_TOOL,
     MCP_VERIFY_HANDOFF_TOOL,
+    MCP_VERIFIED_HANDOFF_TOOL,
     MCP_COMPILE_POLICY_TOOL,
     MCP_PREVIEW_REWIND_TOOL,
     MCP_UNDO_REWIND_TOOL,
@@ -10516,7 +10824,7 @@ def public_openapi_document() -> dict[str, Any]:
         "openapi": "3.1.0",
         "info": {
             "title": "Grant Zero-Wrapper API",
-            "version": "2.6.0",
+            "version": "2.8.0",
             "description": (
                 "Consent infrastructure for AI agents. API keys are Bearer "
                 "gr_live_... strings. Credential-less calls are limited to "
@@ -10529,6 +10837,7 @@ def public_openapi_document() -> dict[str, Any]:
         "tags": [
             {"name": "Discovery", "description": "Machine-readable contract and MCP setup."},
             {"name": "Gate", "description": "Zero-wrapper agent approval gate."},
+            {"name": "Grant Gate", "description": "Public verified external agent handoffs (/v/{id}) that recipients can counter-sign. Unlimited free."},
             {"name": "Receipts", "description": "Public signed Magic Receipts."},
             {"name": "Escrow", "description": "Atomic multi-agent intent escrow."},
             {"name": "Affect", "description": "Behavioral state engine with anti-manipulation gates."},
@@ -10618,6 +10927,48 @@ def public_openapi_document() -> dict[str, Any]:
                         "422": error_json,
                         "429": error_json,
                     },
+                }
+            },
+            "/v1/verified-handoffs": {
+                "post": {
+                    "tags": ["Grant Gate"],
+                    "summary": "Create a public verified external agent handoff (Grant Gate)",
+                    "operationId": "createVerifiedHandoff",
+                    "description": "Creates a public, cryptographic human-verified handoff card at /v/{id}. Unlimited free on all plans (never blocked by internal approval quota). Stores only redacted recipient label, sanitized payload preview, and hashes.",
+                    "security": [{"GrantLiveKey": []}, {}],
+                    "parameters": [idempotency_param],
+                    "requestBody": {
+                        "required": True,
+                        "content": {"application/json": {"schema": {
+                            "type": "object",
+                            "properties": {
+                                "agent": {"type": "string", "maxLength": 120, "description": "Agent name that prepared the handoff."},
+                                "sender_name": {"type": "string", "maxLength": 120, "description": "Human/workspace sender label shown on the public card."},
+                                "recipient": {"type": "string", "maxLength": 200, "description": "Recipient email/handle/label; Grant stores only a redacted/hashed label."},
+                                "action_summary": {"type": "string", "maxLength": 500, "description": "One-line summary of the proposal/email/PR/action."},
+                                "payload": {"type": "string", "maxLength": 8000, "description": "Outbound message/proposal content; sanitized/redacted, preview + SHA-256 only."},
+                                "ttl_hours": {"type": "integer", "minimum": 1, "maximum": 720, "default": 72, "description": "Verification link TTL in hours."},
+                                "workspace": {"type": "string", "maxLength": 60, "description": "Optional workspace/org identifier."}
+                            },
+                            "required": ["action_summary", "payload"]
+                        }}}
+                    },
+                    "responses": {"201": ok_json, "200": ok_json, "400": error_json, "429": error_json},
+                }
+            },
+            "/v1/verified-handoffs/{handoff_id}/counter-sign": {
+                "post": {
+                    "tags": ["Grant Gate"],
+                    "summary": "Counter-sign or decline a verified handoff",
+                    "operationId": "counterSignVerifiedHandoff",
+                    "requestBody": {"required": False, "content": {"application/json": {"schema": {
+                        "type": "object",
+                        "properties": {
+                            "decision": {"type": "string", "description": "counter_signed or declined"},
+                            "recipient_note": {"type": "string", "maxLength": 500, "description": "Optional short reply note (no secrets)."}
+                        }
+                    }}}},
+                    "responses": {"200": ok_json, "404": error_json},
                 }
             },
             "/v1/approvals": {
@@ -11253,7 +11604,7 @@ def public_openapi_document() -> dict[str, Any]:
             },
         },
         "x-grant": {
-            "version": "2.6.0",
+            "version": "2.8.0",
             "demo_limit_per_hour": DEMO_LIMIT_PER_HOUR,
             "callback_max_retries": CALLBACK_MAX_RETRIES,
             "max_request_bytes": MAX_REQUEST_BYTES,
@@ -11331,7 +11682,7 @@ async def mcp(http_request: Request) -> Response:
                 "result": {
                     "protocolVersion": requested if requested == MCP_PROTOCOL_VERSION else MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "grant", "version": "2.6.0"},
+                    "serverInfo": {"name": "grant", "version": "2.8.0"},
                     "instructions": (
                         "Grant records one scoped human decision. It never sees credentials "
                         "or payment details."
@@ -11482,6 +11833,19 @@ async def mcp(http_request: Request) -> Response:
             if result is None:
                 return mcp_error(mcp_id, -32602, "Rewind receipt not found.")
             content = result
+        elif tool_name == "create_verified_handoff":
+            org = principal["org_id"] if principal else safe_org_id(args.get("workspace") or "public")
+            # UNLIMITED FREE EXTERNAL VIRAL RULE: no quota checks.
+            rec = create_verified_handoff_record(VerifiedHandoffIn.model_validate(args), org)
+            content = {
+                "id": rec["id"],
+                "verify_url": rec["verify_url"],
+                "payload_sha256": rec["payload_sha256"],
+                "audit_signature": rec["audit_signature"],
+                "share_message": rec["share_message"],
+                "status": rec["status"],
+                "expires_at": rec["expires_at"],
+            }
         else:
             return mcp_error(mcp_id, -32602, "Unknown Grant tool.")
     except HTTPException as exc:
@@ -11490,6 +11854,174 @@ async def mcp(http_request: Request) -> Response:
     except (TypeError, ValueError):
         return mcp_error(mcp_id, -32602, "Invalid tool arguments.")
     return JSONResponse(content={"jsonrpc": "2.0", "id": mcp_id, "result": content})
+
+
+
+def verified_handoff_page(record: dict[str, Any], *, counter_signed: bool = False) -> str:
+    rec = record or {}
+    status = clean(rec.get("status") or "verified_pending_recipient", 40)
+    status_label = {
+        "verified_pending_recipient": "Awaiting recipient counter-sign",
+        "counter_signed": "Counter-signed by recipient",
+        "declined": "Declined by recipient",
+        "expired": "Expired",
+    }.get(status, status.replace("_", " ").title())
+    sender = clean(rec.get("sender_label") or "Verified sender", 120)
+    agent = clean(rec.get("agent_name") or "agent", 120)
+    recipient = clean(rec.get("recipient_label") or "Recipient", 160)
+    summary = clean(rec.get("action_summary") or "Verified agent handoff", 500)
+    preview = clean(rec.get("payload_preview") or "(no preview provided)", 4000)
+    created = clean(rec.get("created_at") or "", 40)
+    expires = clean(rec.get("expires_at") or "", 40)
+    sha = clean(rec.get("payload_sha256") or "", 64)
+    sig = clean(rec.get("audit_signature") or "", 128)
+    handoff_id = clean(rec.get("id") or "", 120)
+    note = clean(rec.get("recipient_note") or "", 500)
+    verify_url = clean(rec.get("verify_url") or f"/v/{handoff_id}", 300)
+    badge = "Counter-signed" if status == "counter_signed" else ("Declined" if status == "declined" else ("Expired" if status == "expired" else "Verified"))
+    seal = "✓" if status == "counter_signed" else ("!" if status in {"declined","expired"} else "🛡")
+    # viral card shown immediately after viewing or counter-signing
+    viral = f"""
+<section class="section glass" aria-label="Activate Grant">
+  <span class="eyebrow"><span class="dot"></span> Instant reciprocity</span>
+  <h2>Want your own AI agent to send human-verified proposals, emails &amp; PRs that bypass AI spam filters?</h2>
+  <p class="sub">Wrap every outbound agent message in a public, cryptographic Grant Gate handoff recipients can verify and counter-sign in one tap.</p>
+  <div class="code-copy-row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0">
+    <code id="grant-mcp-cmd" style="padding:10px 12px;border-radius:10px;display:inline-block;max-width:100%;overflow:auto">claude mcp add --transport http grant-consent https://grant-approve.vercel.app/api/mcp</code>
+    <button class="btn mini" type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('grant-mcp-cmd').textContent).then(()=>{{this.textContent='Copied!';setTimeout(()=>{{this.textContent='Copy command'}},1500)}})">Copy command</button>
+  </div>
+  <div class="actions" style="margin-top:10px">
+    <a class="btn" href="/start?from=verified-handoff">Activate Grant Free in 10 Seconds</a>
+    <a class="btn ghost" href="/r/{clean(handoff_id,40)}">Share referral link</a>
+  </div>
+  <p class="sub">Unlimited free external verified handoffs. No SDK. No credentials shared.</p>
+</section>
+"""
+    action_block = ""
+    if status == "verified_pending_recipient":
+        action_block = f"""
+  <div class="section glass" style="margin-top:16px">
+    <span class="eyebrow"><span class="dot"></span> 1-tap recipient action</span>
+    <h3>Accept &amp; counter-sign this verified handoff</h3>
+    <p class="sub">No account required. Your response is recorded as a signed receipt event.</p>
+    <form method="post" action="/v/{handoff_id}/counter-sign">
+      <label for="recipient_note">Optional reply note (no secrets)</label>
+      <textarea id="recipient_note" name="recipient_note" class="field" rows="3" maxlength="500" placeholder="Looks good — approved to proceed."></textarea>
+      <div class="actions" style="margin-top:12px">
+        <button class="btn" name="decision" value="counter_signed" type="submit">Accept &amp; Counter-Sign</button>
+        <button class="btn ghost" name="decision" value="declined" type="submit">Decline</button>
+      </div>
+    </form>
+  </div>
+"""
+    else:
+        note_html = f"<p class=\"sub\"><strong>Recipient note:</strong> {note}</p>" if note else ""
+        action_block = f"""
+  <div class="section glass" style="margin-top:16px">
+    <span class="eyebrow"><span class="dot"></span> Recipient decision</span>
+    <h3>{html.escape(status_label)}</h3>
+    {note_html}
+    <p class="sub">This handoff was recorded by Grant with a cryptographic audit hash.</p>
+  </div>
+"""
+    signed_banner = '<div class="banner" style="margin-bottom:16px"><strong>Recorded.</strong> Your decision was saved and the sender can verify this status.</div>' if counter_signed else ""
+    body = header() + f"""
+<section class="receipt-cert glass">
+  <span class="eyebrow"><span class="dot"></span> Grant Gate</span>
+  <div class="seal">{seal}</div>
+  <h1>🛡️ Verified Human-Approved Agent Handoff</h1>
+  <p class="lede left">A human-approved agent action, packaged as a public cryptographic handoff card. Verify the sender, review the sanitized payload, and counter-sign in one tap.</p>
+  <p class="badge-row"><span class="badge ok">{html.escape(badge)}</span><span class="eyebrow">● Protected by Grant · Zero-custody consent infrastructure</span></p>
+  {signed_banner}
+  <dl class="kv">
+    <dt>Verified Sender</dt><dd>{sender}</dd>
+    <dt>Authorized Agent</dt><dd>{agent}</dd>
+    <dt>Recipient</dt><dd>{recipient}</dd>
+    <dt>Action</dt><dd>{summary}</dd>
+    <dt>Status</dt><dd>{html.escape(status_label)}</dd>
+    <dt>Created</dt><dd class="mono">{created}</dd>
+    <dt>Expires</dt><dd class="mono">{expires}</dd>
+    <dt>SHA-256 payload hash</dt><dd class="scope-fingerprint mono">{sha}</dd>
+    <dt>HMAC audit signature</dt><dd class="scope-fingerprint mono">{sig}</dd>
+  </dl>
+  <div class="section" style="padding:0;margin-top:10px">
+    <span class="eyebrow"><span class="dot"></span> Sanitized proposal / payload preview</span>
+    <pre style="white-space:pre-wrap;word-break:break-word;margin-top:10px">{preview}</pre>
+  </div>
+  <p class="sub">Verify link: <code class="scope-fingerprint">{html.escape(verify_url)}</code></p>
+  <p class="watermark">● Protected by Grant · Zero-custody consent infrastructure</p>
+</section>
+{action_block}
+{viral}
+"""
+    return page("Grant Gate — Verified Handoff", body, "A public, cryptographic human-verified agent handoff card.", private=False)
+
+
+@app.post("/v1/verified-handoffs")
+async def create_verified_handoff_api(
+    http_request: Request,
+    payload: VerifiedHandoffIn,
+    x_idempotency_key: str = Header(default="", alias="Idempotency-Key"),
+):
+    # UNLIMITED FREE EXTERNAL VIRAL RULE: no approval quota / plan block.
+    principal = validate_bearer_if_present(http_request)
+    org = (principal["org_id"] if principal else safe_org_id(payload.workspace or "public")) or "public"
+
+    async def produce() -> dict[str, Any]:
+        record = create_verified_handoff_record(payload, org)
+        return {
+            "id": record["id"],
+            "verify_url": record["verify_url"],
+            "payload_sha256": record["payload_sha256"],
+            "audit_signature": record["audit_signature"],
+            "share_message": record["share_message"],
+            "status": record["status"],
+            "expires_at": record["expires_at"],
+            "recipient_label": record["recipient_label"],
+        }
+
+    if x_idempotency_key:
+        return await idempotent_json_async(x_idempotency_key, produce, default_status=201)
+    return JSONResponse(content=await produce(), status_code=201)
+
+
+@app.get("/v1/verified-handoffs/{handoff_id}")
+async def get_verified_handoff_api(handoff_id: str):
+    rec = get_verified_handoff_record(handoff_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Verified handoff not found.")
+    return JSONResponse(content=rec)
+
+
+@app.post("/v1/verified-handoffs/{handoff_id}/counter-sign")
+async def counter_sign_verified_handoff_api(handoff_id: str, payload: VerifiedHandoffCounterSignIn):
+    rec = counter_sign_verified_handoff(handoff_id, payload)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Verified handoff not found.")
+    return JSONResponse(content={"id": rec["id"], "status": rec["status"], "counter_signed_at": rec.get("counter_signed_at"), "recipient_note": rec.get("recipient_note", ""), "verify_url": rec.get("verify_url")})
+
+
+@app.get("/v/{handoff_id}", response_class=HTMLResponse)
+async def verified_handoff_page_route(handoff_id: str, signed: str = ""):
+    rec = get_verified_handoff_record(handoff_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Verified handoff not found.")
+    try:
+        increment_verified_handoff_views(handoff_id)
+    except Exception:
+        pass
+    return HTMLResponse(verified_handoff_page(rec, counter_signed=(signed == "1")), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v/{handoff_id}/counter-sign", response_class=HTMLResponse)
+async def verified_handoff_counter_sign_form(handoff_id: str, request: Request):
+    form = await request.form()
+    decision = str(form.get("decision") or "counter_signed")
+    recipient_note = str(form.get("recipient_note") or "")
+    rec = counter_sign_verified_handoff(handoff_id, VerifiedHandoffCounterSignIn(decision=decision, recipient_note=recipient_note))
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Verified handoff not found.")
+    return RedirectResponse(url=f"/v/{handoff_id}?signed=1", status_code=303)
 
 
 async def _create_gate_checkpoint(
@@ -12439,6 +12971,11 @@ Grant never sees credentials, payment details, or raw PII. It records identifier
 - Signed Agent Handoffs & Delegation: tamper-proof agent identity/handoff receipts and monotonically attenuated sub-agent delegation tokens.
 - Ctrl+Z Rewind: preview blast radius, emit a signed compensating undo, and generate a deterministic repair plan.
 
+## Grant Gate (verified external handoffs)
+- Create a public human-verified handoff card: POST {base}/v1/verified-handoffs -> returns https://grant-approve.vercel.app/v/{id} (MCP tool: create_verified_handoff)
+- Recipients can verify and counter-sign in one tap (no account required).
+- Unlimited free external handoffs (not blocked by internal approval quota).
+
 ## Key endpoints
 - Remote MCP: {base}/api/mcp
 - OpenAPI 3.1: {base}/openapi.json
@@ -12464,6 +13001,13 @@ async def llms_full_txt() -> str:
 
 ## What Grant does
 Grant sits between an AI agent and a real-world side effect. The agent asks for permission, a human approves or declines, and Grant returns an HMAC-signed receipt/permission record. Grant stores identifiers and salted/redacted digests, not credentials, card numbers, or raw PII.
+
+## Grant Gate (verified external handoffs)
+Create a public, cryptographic human-verified handoff card for outbound agent proposals/emails/quotes/invoices/PRs.
+- Create: POST {base}/v1/verified-handoffs
+- Public verify/counter-sign page: {base}/v/{{handoff_id}}
+- Counter-sign API: POST {base}/v1/verified-handoffs/{{id}}/counter-sign
+- Unlimited free external handoffs (viral loop; not blocked by internal approval quota).
 
 ## 5 core pillars
 
@@ -12506,7 +13050,7 @@ Claude Code install:
 claude mcp add --transport http grant-consent {base}/api/mcp
 
 MCP tools:
-request_human_approval, check_approval_status, create_escrow_bundle, request_affect_state, mint_subagent_delegation, verify_subagent_delegation, sign_agent_handoff, verify_agent_handoff, compile_policy, preview_rewind, undo_rewind, emit_auto_repair.
+request_human_approval, check_approval_status, create_escrow_bundle, request_affect_state, mint_subagent_delegation, verify_subagent_delegation, sign_agent_handoff, verify_agent_handoff, create_verified_handoff, compile_policy, preview_rewind, undo_rewind, emit_auto_repair.
 
 ## Machine-readable contract
 - OpenAPI 3.1: {base}/openapi.json
