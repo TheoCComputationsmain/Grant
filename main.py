@@ -982,7 +982,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Grant",
-    version="2.6.0",
+    version="2.9.0",
     description="Consent infrastructure for AI agents. One link. One decision. Full audit.",
     lifespan=lifespan,
     docs_url=None,
@@ -8520,7 +8520,7 @@ async def health_ready() -> JSONResponse:
             "database": "connected",
             "environment": APP_ENV,
             "signing": signing_mode(),
-            "api_version": "2.6.0",
+            "api_version": "2.9.0",
             "pool": dbmod.pool_stats(),
         }
 
