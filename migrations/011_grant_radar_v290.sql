@@ -1,4 +1,4 @@
-﻿-- Grant v2.9.0: Gate sessions (soft-pause) + Grant Radar audit index.
+-- Grant v2.9.0: Gate sessions (soft-pause) + Grant Radar audit index.
 -- Idempotent / additive. SQLite and Postgres compatible.
 
 CREATE TABLE IF NOT EXISTS grant_gate_sessions (
