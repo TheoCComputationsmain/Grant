@@ -1,21 +1,23 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.TheoCComputationsmain/grant-consent",
-  "title": "Grant · Human-in-the-loop approvals",
-  "description": "Human approvals, escrow, affect guardrails, signed handoffs/delegation, and Ctrl+Z rewind.",
+  "title": "Grant Â· Human-in-the-loop approvals",
+  "description": "HITL security gate for AI agents: pause risky actions, get human approval, signed proof.",
   "websiteUrl": "https://grant-approve.vercel.app",
   "icons": [
     {
       "src": "https://grant-approve.vercel.app/icons/icon-512.svg",
       "mimeType": "image/svg+xml",
-      "sizes": ["512x512"]
+      "sizes": [
+        "512x512"
+      ]
     }
   ],
   "repository": {
     "url": "https://github.com/TheoCComputationsmain/Grant",
     "source": "github"
   },
-  "version": "2.6.0",
+  "version": "2.9.0",
   "remotes": [
     {
       "type": "streamable-http",

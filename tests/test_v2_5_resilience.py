@@ -391,7 +391,7 @@ def test_public_read_endpoints_are_cached(api):
     openapi = api.get("/openapi.json")
     assert openapi.status_code == 200
     assert openapi.headers["cache-control"].startswith("public")
-    assert openapi.json()["info"]["version"] == "2.8.0"
+    assert openapi.json()["info"]["version"] == "2.9.0"
 
     ready = api.get("/health/ready")
     assert ready.status_code == 200
@@ -423,7 +423,7 @@ def test_v25_metadata_and_mcp_tools_are_published(api):
 
     root = Path(__file__).resolve().parents[1]
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "2.6.0"
+    assert server["version"] == "2.9.0"
     assert len(server["description"]) <= 100
     assert 'version = "2.6.0"' in (root / "pyproject.toml").read_text(encoding="utf-8")
 

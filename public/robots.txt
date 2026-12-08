@@ -1,7 +1,8 @@
-User-agent: *
+﻿User-agent: *
 Allow: /
 Allow: /llms.txt
 Allow: /llms-full.txt
+Allow: /audit/
 Disallow: /a/
 Disallow: /r/
 Disallow: /v1/

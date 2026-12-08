@@ -1295,12 +1295,14 @@ def test_navigation_uses_plain_language(api):
 def test_public_discovery_files_and_cached_pages(api):
     project_root = Path(__file__).resolve().parents[1]
     robots_file = (project_root / "public" / "robots.txt").read_text(encoding="utf-8")
-    sitemap_file = (project_root / "public" / "sitemap.xml").read_text(encoding="utf-8")
+    sitemap_resp = api.get("/sitemap.xml")
+    assert sitemap_resp.status_code == 200
+    sitemap_file = sitemap_resp.text
     assert "grant-approve.vercel.app" in robots_file
     assert "Disallow: /a/" in robots_file
     assert "Disallow: /r/" in robots_file
     for route in ("/", "/docs", "/pricing", "/stats"):
-        assert f"https://grant-approve.vercel.app{route}" in sitemap_file
+        assert f"https://grant.test{route}" in sitemap_file or f"https://grant-approve.vercel.app{route}" in sitemap_file
     assert "/a/" not in sitemap_file
 
     docs = api.get("/docs")
@@ -1971,6 +1973,8 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         "grant.get_request",
         "request_human_approval",
         "check_approval_status",
+        "request_user_confirmation",
+        "check_tool_safety",
         "create_escrow_bundle",
         "request_affect_state",
         "mint_subagent_delegation",
@@ -1997,6 +2001,7 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         if tool["name"] in {
             "grant.request_approval",
             "request_human_approval",
+            "request_user_confirmation",
             "create_escrow_bundle",
             "request_affect_state",
             "mint_subagent_delegation",
