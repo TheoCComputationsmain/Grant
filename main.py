@@ -14056,8 +14056,22 @@ async def mira_tick(http_request: Request) -> JSONResponse:
         raise HTTPException(status_code=401, detail="Cron authorization required.")
     result = mira.tick(checkpoint=_mira_checkpoint)
     trial_reminders = growth.run_trial_reminders(send=True)
+    radar_crawl: dict[str, Any] = {"ok": False, "skipped": True}
+    try:
+        # Bounded, best-effort public metadata index. Only touches grant_tool_audits/grant_radar_scan_runs (never mira_*).
+        from grant.radar import run_radar_crawl
+
+        radar_crawl = run_radar_crawl(limit=100)
+    except Exception as exc:
+        radar_crawl = {"ok": False, "error": type(exc).__name__}
     return JSONResponse(
-        {"ok": True, "mira": result, "trial_reminders": trial_reminders, "generated_at": iso()},
+        {
+            "ok": True,
+            "mira": result,
+            "trial_reminders": trial_reminders,
+            "radar_crawl": radar_crawl,
+            "generated_at": iso(),
+        },
         headers={"Cache-Control": NO_STORE_CACHE_CONTROL},
     )
 
