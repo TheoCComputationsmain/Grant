@@ -1,4 +1,4 @@
-"""Agent Web (v3.0): publish/search/browse + SSR pages.
+"""Agent Web (v3.1): publish/search/browse + multi-page sites + releases + citation graph.
 
 All DB access uses grant.db.connection() (pooled on Neon). No N+1 hot paths.
 """
@@ -23,6 +23,11 @@ from grant.sanitizer import sanitize_web_page_input, scan_content
 router = APIRouter()
 
 CATEGORIES = {"mcp-server", "skill", "website", "api", "agent", "tool"}
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9\-_]{1,62}$")
+PATH_RE = re.compile(r"^[a-z0-9][a-z0-9\-_/]{0,120}$")
+MAX_SUBPAGE_BYTES = 32 * 1024
+MAX_SUBPAGES_FREE = 15
+MAX_RELEASE_NOTES = 8 * 1024
 
 
 def _now() -> str:
@@ -50,17 +55,33 @@ def _json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=True, separators=(",", ":"))
 
 
+def _norm_name(value: str, *, label: str, max_len: int = 63) -> str:
+    v = str(value or "").strip().lower()[:max_len]
+    if not NAME_RE.match(v):
+        raise HTTPException(status_code=400, detail=f"Invalid {label}. Use lowercase letters, numbers, '-' or '_', 2-63 chars.")
+    return v
+
+
+def _norm_path(value: str) -> str:
+    v = str(value or "").strip().lower().strip("/")
+    if not v or not PATH_RE.match(v) or ".." in v or "//" in v:
+        raise HTTPException(status_code=400, detail="Invalid subpage path. Use lowercase letters, numbers, '-', '_', '/'.")
+    return v[:120]
+
+
 def _page_namespace(owner_label: str) -> str:
     return _slug(owner_label or "agent", 40) or "agent"
 
 
-def compute_grant_rank(*, has_verified_creator: bool, security_status: str, verified_receipt_users: int) -> int:
+def compute_grant_rank(*, has_verified_creator: bool, security_status: str, verified_receipt_users: int, inbound_citations: int = 0) -> int:
+    # v3.1 GrantRank v2 (0-100)
     score = 0
     if has_verified_creator:
-        score += 30
+        score += 25
     if security_status == "VERIFIED_SAFE":
-        score += 30
-    score += min(40, max(0, int(verified_receipt_users)))
+        score += 25
+    score += min(30, max(0, int(verified_receipt_users)))
+    score += min(20, max(0, int(inbound_citations)))
     return max(0, min(100, score))
 
 
@@ -78,6 +99,68 @@ def _verified_receipt_users_for_namespace(namespace: str) -> int:
         return 0
 
 
+def _inbound_citations_count(conn: Any, namespace: str, slug: str) -> int:
+    try:
+        row = conn.execute(
+            """SELECT COUNT(*) AS n FROM grant_web_links l
+               JOIN grant_web_pages src ON src.id = l.source_web_page_id
+               WHERE l.target_namespace=? AND l.target_slug=? AND src.status='ACTIVE' AND src.security_status='VERIFIED_SAFE'""",
+            (namespace, slug),
+        ).fetchone()
+        return int((row["n"] if row else 0) or 0)
+    except Exception:
+        return 0
+
+
+def _recompute_rank(conn: Any, page: dict[str, Any]) -> int:
+    citations = _inbound_citations_count(conn, str(page.get("namespace") or ""), str(page.get("slug") or ""))
+    return compute_grant_rank(
+        has_verified_creator=bool(page.get("owner_user_id") or page.get("kya_id")),
+        security_status=str(page.get("security_status") or "PENDING"),
+        verified_receipt_users=_verified_receipt_users_for_namespace(str(page.get("namespace") or "")),
+        inbound_citations=citations,
+    )
+
+
+def _extract_links(markdown: str) -> list[tuple[str, str, str]]:
+    # internal citations: /web/{ns}/{slug} or grant://{ns}/{slug}
+    text = str(markdown or "")[:MAX_SUBPAGE_BYTES]
+    found: list[tuple[str, str, str]] = []
+    for m in re.finditer(r"(?:https?://[^\s\)]*)?/web/([a-z0-9][a-z0-9\-_]{1,62})/([a-z0-9][a-z0-9\-_]{1,120})", text):
+        ns, slug = m.group(1), m.group(2)
+        found.append((ns, slug, f"/web/{ns}/{slug}"))
+    for m in re.finditer(r"grant://([a-z0-9][a-z0-9\-_]{1,62})/([a-z0-9][a-z0-9\-_]{1,120})", text):
+        ns, slug = m.group(1), m.group(2)
+        found.append((ns, slug, f"grant://{ns}/{slug}"))
+    # de-dup
+    out = []
+    seen = set()
+    for ns, slug, ctx in found:
+        k = (ns, slug)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append((ns, slug, ctx[:200]))
+    return out[:50]
+
+
+def _upsert_links(conn: Any, source_page_id: str, markdown: str) -> int:
+    links = _extract_links(markdown)
+    now = _now()
+    n = 0
+    for ns, slug, ctx in links:
+        # ignore self-links and invalid
+        row = conn.execute("SELECT id FROM grant_web_links WHERE source_web_page_id=? AND target_namespace=? AND target_slug=?", (source_page_id, ns, slug)).fetchone()
+        if row:
+            continue
+        conn.execute(
+            "INSERT INTO grant_web_links (id, source_web_page_id, target_namespace, target_slug, anchor_context, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (_id("lnk"), source_page_id, ns, slug, ctx, now),
+        )
+        n += 1
+    return n
+
+
 def create_pending_web_page(*, payload: dict[str, Any], owner_user_id: str, owner_org_id: str, owner_label: str, gate_session_id: str) -> dict[str, Any]:
     clean = sanitize_web_page_input(payload)
     title = clean["title"]
@@ -86,6 +169,8 @@ def create_pending_web_page(*, payload: dict[str, Any], owner_user_id: str, owne
     scan = scan_content(title, clean["tagline"], clean["readme_markdown"], clean["endpoint_url"], clean["repo_url"])
     namespace = _slug(payload.get("namespace") or _page_namespace(owner_label), 40)
     slug = _slug(payload.get("slug") or title, 80)
+    namespace = _norm_name(namespace, label="namespace", max_len=40)
+    slug = _norm_name(slug, label="slug", max_len=80)
     now = _now()
     content_hash = _sha256("\n".join([namespace, slug, title, clean["tagline"], clean["endpoint_url"], clean["repo_url"], clean["readme_markdown"]]))
     with connection() as conn:
@@ -97,20 +182,22 @@ def create_pending_web_page(*, payload: dict[str, Any], owner_user_id: str, owne
         if dup:
             dup = dict(dup)
             raise HTTPException(status_code=409, detail=f"Duplicate content already submitted ({dup.get('namespace')}/{dup.get('slug')}, {dup.get('status')}).")
-        # simple rate limit: max 20 pending/active pages per owner
-        cnt = conn.execute(
-            "SELECT COUNT(*) AS n FROM grant_web_pages WHERE owner_org_id=? AND status IN ('PENDING','ACTIVE')",
-            (owner_org_id or owner_user_id or "",),
-        ).fetchone()
-        cnt_n = int((cnt["n"] if cnt else 0) or 0)
-        if cnt_n >= 20:
-            raise HTTPException(status_code=429, detail="Rate limit: too many active/pending pages for this owner.")
+        # simple rate limit: max 50 pending/active pages per identified owner
+        owner_key = (owner_org_id or owner_user_id or "").strip()
+        if owner_key:
+            cnt = conn.execute(
+                "SELECT COUNT(*) AS n FROM grant_web_pages WHERE owner_org_id=? AND status IN ('PENDING','ACTIVE')",
+                (owner_key,),
+            ).fetchone()
+            cnt_n = int((cnt["n"] if cnt else 0) or 0)
+            if cnt_n >= 50:
+                raise HTTPException(status_code=429, detail="Rate limit: too many active/pending pages for this owner.")
 
         existing = conn.execute("SELECT id, status FROM grant_web_pages WHERE namespace=? AND slug=?", (namespace, slug)).fetchone()
         page_id = str(existing["id"]) if existing else _id("web")
         verified_users = _verified_receipt_users_for_namespace(namespace)
         has_creator = bool(owner_user_id)
-        rank = compute_grant_rank(has_verified_creator=has_creator, security_status=scan["security_status"], verified_receipt_users=verified_users)
+        rank = compute_grant_rank(has_verified_creator=has_creator, security_status=scan["security_status"], verified_receipt_users=verified_users, inbound_citations=0)
         status = "PENDING" if scan["security_status"] != "QUARANTINED" else "QUARANTINED"
         agent_card = {
             "schema": "grant.agent-card.v1",
@@ -136,8 +223,16 @@ def create_pending_web_page(*, payload: dict[str, Any], owner_user_id: str, owne
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?, ?, 0, 0, ?, ?)""",
                 (page_id, namespace, slug, title, clean["tagline"], clean["category"], clean["endpoint_url"], clean["repo_url"], clean["readme_markdown"], _json(agent_card), content_hash, owner_user_id or "", scan["security_status"], rank, owner_user_id or "", owner_org_id or "", gate_session_id, status, now, now),
             )
+        # extract citations from readme (only recorded; rank impact applied on active pages)
+        _upsert_links(conn, page_id, clean["readme_markdown"])
         row = conn.execute("SELECT * FROM grant_web_pages WHERE id=?", (page_id,)).fetchone()
-    return {"page": dict(row) if row else {"id": page_id, "namespace": namespace, "slug": slug}, "scan": scan, "namespace": namespace, "slug": slug}
+        page = dict(row) if row else {"id": page_id, "namespace": namespace, "slug": slug}
+        # recompute rank with citation graph
+        rank2 = _recompute_rank(conn, page)
+        if rank2 != int(page.get("grant_rank_score") or 0):
+            conn.execute("UPDATE grant_web_pages SET grant_rank_score=? WHERE id=?", (rank2, page_id))
+            page["grant_rank_score"] = rank2
+    return {"page": page, "scan": scan, "namespace": namespace, "slug": slug}
 
 
 def activate_web_page_for_gate(session_id: str, *, owner_user_id: str = "", owner_label: str = "") -> dict[str, Any] | None:
@@ -150,7 +245,7 @@ def activate_web_page_for_gate(session_id: str, *, owner_user_id: str = "", owne
         if page.get("security_status") == "QUARANTINED":
             conn.execute("UPDATE grant_web_pages SET status='QUARANTINED', updated_at=? WHERE id=?", (now, page["id"]))
             return {**page, "status": "QUARANTINED"}
-        rank = compute_grant_rank(has_verified_creator=bool(owner_user_id or page.get("owner_user_id")), security_status=str(page.get("security_status") or "PENDING"), verified_receipt_users=_verified_receipt_users_for_namespace(str(page.get("namespace") or "")))
+        rank = compute_grant_rank(has_verified_creator=bool(owner_user_id or page.get("owner_user_id")), security_status=str(page.get("security_status") or "PENDING"), verified_receipt_users=_verified_receipt_users_for_namespace(str(page.get("namespace") or "")), inbound_citations=_inbound_citations_count(conn, str(page.get("namespace") or ""), str(page.get("slug") or "")))
         conn.execute(
             "UPDATE grant_web_pages SET status='ACTIVE', owner_user_id=CASE WHEN ?<>'' THEN ? ELSE owner_user_id END, kya_id=CASE WHEN ?<>'' THEN ? ELSE kya_id END, grant_rank_score=?, updated_at=? WHERE id=?",
             (owner_user_id, owner_user_id, owner_user_id, owner_user_id, rank, now, page["id"]),
@@ -160,57 +255,136 @@ def activate_web_page_for_gate(session_id: str, *, owner_user_id: str = "", owne
 
 
 def get_web_page(namespace: str, slug: str) -> dict[str, Any] | None:
+    namespace = str(namespace or "").strip().lower()[:80]
+    slug = str(slug or "").strip().lower()[:120]
     with connection() as conn:
         row = conn.execute("SELECT * FROM grant_web_pages WHERE namespace=? AND slug=? LIMIT 1", (namespace, slug)).fetchone()
     return dict(row) if row else None
 
 
-def list_web_pages(*, q: str = "", category: str = "", limit: int = 30) -> list[dict[str, Any]]:
+def list_web_pages(*, q: str = "", category: str = "", limit: int = 30, sort_by: str = "rank", verified_only: bool = True, cursor: str = "") -> list[dict[str, Any]]:
     limit = max(1, min(int(limit or 30), 100))
     qnorm = f"%{str(q or '').strip().lower()}%"
     cat = str(category or "").strip().lower()
     params: list[Any] = []
-    where = ["status='ACTIVE'", "security_status='VERIFIED_SAFE'", "is_private=0"]
+    where = ["status='ACTIVE'", "is_private=0"]
+    if verified_only:
+        where.append("security_status='VERIFIED_SAFE'")
     if q:
         where.append("(LOWER(title) LIKE ? OR LOWER(tagline) LIKE ? OR LOWER(namespace) LIKE ? OR LOWER(slug) LIKE ?)")
         params.extend([qnorm, qnorm, qnorm, qnorm])
-    if cat and cat != "all":
+    if cat and cat not in ("all", ""):
         where.append("category=?")
         params.append(cat)
-    sql = f"SELECT namespace,slug,title,tagline,category,endpoint_url,repo_url,security_status,grant_rank_score,updated_at FROM grant_web_pages WHERE {' AND '.join(where)} ORDER BY grant_rank_score DESC, updated_at DESC LIMIT ?"
+    # cursor is simple rank/updated_at/id key encoded as "rank|updated_at|id"
+    if cursor:
+        try:
+            c_rank, c_updated, c_id = str(cursor).split("|", 2)
+            if sort_by == "recent":
+                where.append("(updated_at < ? OR (updated_at = ? AND id < ?))")
+                params.extend([c_updated, c_updated, c_id])
+            elif sort_by == "most_used":
+                where.append("(agent_call_count < ? OR (agent_call_count = ? AND id < ?))")
+                params.extend([int(c_rank), int(c_rank), c_id])
+            else:
+                where.append("(grant_rank_score < ? OR (grant_rank_score = ? AND updated_at < ?) OR (grant_rank_score = ? AND updated_at = ? AND id < ?))")
+                params.extend([int(c_rank), int(c_rank), c_updated, int(c_rank), c_updated, c_id])
+        except Exception:
+            pass
+    if sort_by == "recent":
+        order = "updated_at DESC, id DESC"
+    elif sort_by == "most_used":
+        order = "agent_call_count DESC, grant_rank_score DESC, id DESC"
+    else:
+        order = "grant_rank_score DESC, updated_at DESC, id DESC"
+    sql = f"SELECT id,namespace,slug,title,tagline,category,endpoint_url,repo_url,security_status,grant_rank_score,updated_at,agent_call_count FROM grant_web_pages WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?"
     params.append(limit)
     with connection() as conn:
         rows = conn.execute(sql, tuple(params)).fetchall()
     return [dict(r) for r in rows]
 
 
-def search_web_pages(*, q: str, category: str = "", limit: int = 10, org_id: str = "", plan: str = "free") -> dict[str, Any]:
+def _next_cursor(rows: list[dict[str, Any]], sort_by: str) -> str | None:
+    if not rows:
+        return None
+    last = rows[-1]
+    if sort_by == "most_used":
+        return f"{int(last.get('agent_call_count') or 0)}|{last.get('updated_at') or ''}|{last.get('id') or ''}"
+    return f"{int(last.get('grant_rank_score') or 0)}|{last.get('updated_at') or ''}|{last.get('id') or ''}"
+
+
+def _latest_release_map(conn: Any, page_ids: list[str]) -> dict[str, dict[str, Any]]:
+    if not page_ids:
+        return {}
+    # small IN list (limit <= 25) - safe
+    qmarks = ",".join(["?"] * len(page_ids))
+    rows = conn.execute(
+        f"""SELECT r.* FROM grant_web_releases r
+            JOIN (SELECT web_page_id, MAX(created_at) AS max_created FROM grant_web_releases WHERE web_page_id IN ({qmarks}) GROUP BY web_page_id) m
+              ON m.web_page_id=r.web_page_id AND m.max_created=r.created_at""",
+        tuple(page_ids),
+    ).fetchall()
+    out = {}
+    for r in rows:
+        d = dict(r)
+        out[str(d.get("web_page_id") or "")] = d
+    return out
+
+
+def search_web_pages(*, q: str, category: str = "", limit: int = 10, org_id: str = "", plan: str = "free", sort_by: str = "rank", verified_only: bool = True, cursor: str = "") -> dict[str, Any]:
     qclean = str(q or "").strip()[:200]
-    if not qclean:
-        return {"ok": False, "error": "query_required"}
+    sort_by = sort_by if sort_by in {"rank", "recent", "most_used"} else "rank"
+    limit = max(1, min(int(limit or 10), 25))
+    if not qclean and not category:
+        # allow browsing without query
+        pass
     quota = check_quota(org_id or "anon", plan, "network_search")
     if not quota.get("allowed"):
         return {"ok": False, "error": "QUOTA_EXCEEDED", "message": "Monthly network search quota exceeded.", "usage": quota, "upgrade_url": "/pricing#builder-pro"}
-    record_usage(org_id or "anon", "", "network_search", 1, idempotency_key=f"search:{org_id or 'anon'}:{_sha256(qclean.lower())}:{time.strftime('%Y%m%d%H%M', time.gmtime())}")
-    results = list_web_pages(q=qclean, category=category, limit=limit)
-    sponsored = select_sponsored(qclean, category=category, limit=2)
+    record_usage(org_id or "anon", "", "network_search", 1, idempotency_key=f"search:{org_id or 'anon'}:{_sha256((qclean.lower()+'|'+category+'|'+sort_by+'|'+cursor))}:{time.strftime('%Y%m%d%H%M', time.gmtime())}")
+    results = list_web_pages(q=qclean, category=category, limit=limit, sort_by=sort_by, verified_only=verified_only, cursor=cursor)
+    with connection() as conn:
+        latest = _latest_release_map(conn, [str(r.get("id") or "") for r in results])
+        # citation counts (small N <=25)
+        cite_map = {}
+        for r in results:
+            row = conn.execute("SELECT COUNT(*) AS n FROM grant_web_links WHERE target_namespace=? AND target_slug=?", (r.get("namespace"), r.get("slug"))).fetchone()
+            cite_map[(r.get("namespace"), r.get("slug"))] = int((row["n"] if row else 0) or 0)
+        # subpage paths (small N)
+        sub_map: dict[str, list[str]] = {}
+        for r in results:
+            srows = conn.execute("SELECT path FROM grant_web_subpages WHERE web_page_id=? AND security_status='VERIFIED_SAFE' ORDER BY path ASC LIMIT 10", (r.get("id"),)).fetchall()
+            sub_map[str(r.get("id"))] = [str(sr["path"]) for sr in srows]
+
     sponsored_out = []
-    for i, camp in enumerate(sponsored):
-        idem = f"adimp:{camp.get('id')}:{_sha256(qclean.lower())}:{time.strftime('%Y%m%d%H', time.gmtime())}"
+    sponsored = select_sponsored(qclean or category or "agent", category=category, limit=2)
+    for camp in sponsored:
+        idem = f"adimp:{camp.get('id')}:{_sha256((qclean or category).lower())}:{time.strftime('%Y%m%d%H', time.gmtime())}"
         record_impression_and_charge(camp, query=qclean, idempotency_key=idem)
         sponsored_out.append({
             "sponsored": True,
+            "label": "Sponsored • Verified Safe",
             "namespace": camp.get("namespace"), "slug": camp.get("slug"), "title": camp.get("title"),
             "tagline": camp.get("tagline"), "category": camp.get("page_category"), "url": f"/web/{camp.get('namespace')}/{camp.get('slug')}",
             "security_status": camp.get("security_status"), "grant_rank_score": camp.get("grant_rank_score"),
         })
-    return {"ok": True, "query": qclean, "category": category or "all", "sponsored": sponsored_out, "results": [
-        {"namespace": r["namespace"], "slug": r["slug"], "title": r["title"], "tagline": r["tagline"], "category": r["category"], "url": f"/web/{r['namespace']}/{r['slug']}", "security_status": r["security_status"], "grant_rank_score": r["grant_rank_score"]}
-        for r in results
-    ], "usage": quota}
+
+    cards = []
+    for r in results:
+        lr = latest.get(str(r.get("id") or "")) or {}
+        cards.append({
+            "namespace": r["namespace"], "slug": r["slug"], "title": r["title"], "tagline": r["tagline"], "category": r["category"],
+            "url": f"/web/{r['namespace']}/{r['slug']}", "security_status": r["security_status"], "grant_rank_score": r["grant_rank_score"],
+            "latest_version": lr.get("version_tag") or "",
+            "subpage_paths": sub_map.get(str(r.get("id")) , []),
+            "inbound_citations_count": cite_map.get((r.get("namespace"), r.get("slug")), 0),
+            "agent_card_url": f"/web/{r['namespace']}/{r['slug']}/agent-card.json",
+            "updated_at": r.get("updated_at"),
+        })
+    return {"ok": True, "query": qclean, "category": category or "all", "sort_by": sort_by, "verified_only": bool(verified_only), "sponsored": sponsored_out, "results": cards, "next_cursor": _next_cursor(results, sort_by), "usage": quota}
 
 
-def page_to_agent_card(page: dict[str, Any]) -> dict[str, Any]:
+def page_to_agent_card(page: dict[str, Any], *, latest_version: str = "", subpages: list[str] | None = None) -> dict[str, Any]:
     raw = page.get("agent_card_json") or "{}"
     try:
         card = json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
@@ -227,12 +401,141 @@ def page_to_agent_card(page: dict[str, Any]) -> dict[str, Any]:
         "security_status": page.get("security_status"),
         "grant_rank_score": page.get("grant_rank_score"),
         "page_url": f"/web/{page.get('namespace')}/{page.get('slug')}",
+        "latest_version": latest_version or card.get("latest_version") or "",
+        "subpages": subpages if subpages is not None else card.get("subpages") or [],
     })
     return card
 
 
+def list_subpages(page_id: str) -> list[dict[str, Any]]:
+    with connection() as conn:
+        rows = conn.execute("SELECT path,title,security_status,updated_at FROM grant_web_subpages WHERE web_page_id=? ORDER BY path ASC LIMIT 100", (page_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_subpage(page_id: str, path: str) -> dict[str, Any] | None:
+    with connection() as conn:
+        row = conn.execute("SELECT * FROM grant_web_subpages WHERE web_page_id=? AND path=? LIMIT 1", (page_id, path)).fetchone()
+    return dict(row) if row else None
+
+
+def list_releases(page_id: str, limit: int = 20) -> list[dict[str, Any]]:
+    with connection() as conn:
+        rows = conn.execute("SELECT id,version_tag,release_notes,release_sha256,published_by_user_id,created_at FROM grant_web_releases WHERE web_page_id=? ORDER BY created_at DESC LIMIT ?", (page_id, max(1, min(limit, 50)))).fetchall()
+    return [dict(r) for r in rows]
+
+
+def latest_release(page_id: str) -> dict[str, Any] | None:
+    with connection() as conn:
+        row = conn.execute("SELECT * FROM grant_web_releases WHERE web_page_id=? ORDER BY created_at DESC LIMIT 1", (page_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def publish_subpage(*, namespace: str, slug: str, path: str, title: str, content_markdown: str, owner_user_id: str = "") -> dict[str, Any]:
+    ns = _norm_name(namespace, label="namespace", max_len=40)
+    sl = _norm_name(slug, label="slug", max_len=80)
+    subpath = _norm_path(path)
+    title = str(title or "").strip()[:120] or subpath
+    content = str(content_markdown or "")
+    if len(content.encode("utf-8")) > MAX_SUBPAGE_BYTES:
+        raise HTTPException(status_code=413, detail=f"Subpage content too large (max {MAX_SUBPAGE_BYTES} bytes).")
+    scan = scan_content(title, content)
+    now = _now()
+    with connection() as conn:
+        page = conn.execute("SELECT * FROM grant_web_pages WHERE namespace=? AND slug=? LIMIT 1", (ns, sl)).fetchone()
+        if not page:
+            raise HTTPException(status_code=404, detail="Page not found.")
+        page = dict(page)
+        if page.get("status") != "ACTIVE":
+            raise HTTPException(status_code=409, detail="Page must be ACTIVE before publishing subpages.")
+        if owner_user_id and str(page.get("owner_user_id") or "") and str(page.get("owner_user_id")) != owner_user_id:
+            # allow if same owner; if no owner recorded, allow (gate-verified flow)
+            raise HTTPException(status_code=403, detail="Only the verified owner can publish subpages.")
+        cnt = conn.execute("SELECT COUNT(*) AS n FROM grant_web_subpages WHERE web_page_id=?", (page["id"],)).fetchone()
+        if int((cnt["n"] if cnt else 0) or 0) >= MAX_SUBPAGES_FREE:
+            # allow update of existing path
+            existing = conn.execute("SELECT id FROM grant_web_subpages WHERE web_page_id=? AND path=?", (page["id"], subpath)).fetchone()
+            if not existing:
+                raise HTTPException(status_code=429, detail=f"Subpage limit reached (max {MAX_SUBPAGES_FREE}).")
+        content_hash = _sha256(content)
+        existing = conn.execute("SELECT id FROM grant_web_subpages WHERE web_page_id=? AND path=?", (page["id"], subpath)).fetchone()
+        if existing:
+            conn.execute("UPDATE grant_web_subpages SET title=?, content_markdown=?, content_sha256=?, security_status=?, updated_at=? WHERE id=?",
+                         (title, content, content_hash, scan["security_status"], now, existing["id"]))
+            sub_id = str(existing["id"])
+        else:
+            sub_id = _id("sub")
+            conn.execute("""INSERT INTO grant_web_subpages (id,web_page_id,path,title,content_markdown,content_sha256,security_status,created_at,updated_at)
+                            VALUES (?,?,?,?,?,?,?,?,?)""", (sub_id, page["id"], subpath, title, content, content_hash, scan["security_status"], now, now))
+        _upsert_links(conn, page["id"], content)
+        # recompute rank for target of any new links? keep cheap: recompute this page only
+        rank = _recompute_rank(conn, page)
+        conn.execute("UPDATE grant_web_pages SET grant_rank_score=?, updated_at=? WHERE id=?", (rank, now, page["id"]))
+        row = conn.execute("SELECT * FROM grant_web_subpages WHERE id=?", (sub_id,)).fetchone()
+    return {"ok": True, "subpage": dict(row) if row else {"id": sub_id, "path": subpath}, "scan": scan, "url": f"/web/{ns}/{sl}/p/{subpath}"}
+
+
+def publish_release(*, namespace: str, slug: str, version_tag: str, release_notes: str, manifest_json: Any = None, published_by_user_id: str = "", gate_session_id: str = "") -> dict[str, Any]:
+    ns = _norm_name(namespace, label="namespace", max_len=40)
+    sl = _norm_name(slug, label="slug", max_len=80)
+    ver = str(version_tag or "").strip()[:40]
+    if not re.match(r"^v?[0-9A-Za-z][0-9A-Za-z._-]{0,38}$", ver):
+        raise HTTPException(status_code=400, detail="Invalid version_tag (use e.g. v1.0.0).")
+    notes = str(release_notes or "")[:MAX_RELEASE_NOTES]
+    scan = scan_content(ver, notes)
+    if scan["quarantined"]:
+        raise HTTPException(status_code=400, detail="Release notes failed content safety scan.")
+    manifest = manifest_json if isinstance(manifest_json, dict) else {}
+    manifest_str = _json(manifest)[:20000]
+    now = _now()
+    release_sha = _sha256("\n".join([ns, sl, ver, notes, manifest_str]))
+    with connection() as conn:
+        page = conn.execute("SELECT * FROM grant_web_pages WHERE namespace=? AND slug=? LIMIT 1", (ns, sl)).fetchone()
+        if not page:
+            raise HTTPException(status_code=404, detail="Page not found.")
+        page = dict(page)
+        if page.get("status") != "ACTIVE":
+            raise HTTPException(status_code=409, detail="Page must be ACTIVE before publishing releases.")
+        existing = conn.execute("SELECT id FROM grant_web_releases WHERE web_page_id=? AND version_tag=?", (page["id"], ver)).fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail="Version tag already exists for this page.")
+        rid = _id("rel")
+        conn.execute("""INSERT INTO grant_web_releases (id,web_page_id,version_tag,release_notes,manifest_snapshot_json,release_sha256,published_by_user_id,gate_session_id,created_at)
+                        VALUES (?,?,?,?,?,?,?,?,?)""", (rid, page["id"], ver, notes, manifest_str, release_sha, published_by_user_id or "", gate_session_id or "", now))
+        # update agent card latest_version pointer
+        card = page_to_agent_card(page, latest_version=ver)
+        conn.execute("UPDATE grant_web_pages SET agent_card_json=?, updated_at=? WHERE id=?", (_json(card), now, page["id"]))
+        row = conn.execute("SELECT * FROM grant_web_releases WHERE id=?", (rid,)).fetchone()
+    return {"ok": True, "release": dict(row) if row else {"id": rid, "version_tag": ver}, "latest_version": ver}
+
+
+def browse_web_page(*, namespace: str, slug: str, path: str = "") -> dict[str, Any]:
+    ns = str(namespace or "").strip().lower()[:80]
+    sl = str(slug or "").strip().lower()[:120]
+    row = get_web_page(ns, sl)
+    if not row or str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED":
+        return {"ok": False, "error": "NOT_FOUND", "message": "Page not found or not public."}
+    page = row
+    subpages = list_subpages(str(page["id"]))
+    rel = latest_release(str(page["id"]))
+    with connection() as conn:
+        inbound = _inbound_citations_count(conn, ns, sl)
+        out_links = conn.execute("SELECT target_namespace,target_slug,anchor_context FROM grant_web_links WHERE source_web_page_id=? ORDER BY created_at DESC LIMIT 20", (page["id"],)).fetchall()
+    out_links_list = [dict(r) for r in out_links]
+    if path:
+        sp = get_subpage(str(page["id"]), _norm_path(path))
+        if not sp or str(sp.get("security_status")) == "QUARANTINED":
+            return {"ok": False, "error": "NOT_FOUND", "message": "Subpage not found or quarantined."}
+        return {"ok": True, "page": _page_summary(page), "subpage": {"path": sp.get("path"), "title": sp.get("title"), "content_markdown": sp.get("content_markdown"), "security_status": sp.get("security_status"), "updated_at": sp.get("updated_at")}, "latest_version": (rel or {}).get("version_tag") or "", "pages": [{"path": s["path"], "title": s["title"]} for s in subpages if s.get("security_status") == "VERIFIED_SAFE"], "inbound_citations_count": inbound, "outbound_citations": out_links_list}
+    return {"ok": True, "page": _page_summary(page), "agent_card": page_to_agent_card(page, latest_version=(rel or {}).get("version_tag") or "", subpages=[s["path"] for s in subpages if s.get("security_status") == "VERIFIED_SAFE"]), "pages": [{"path": s["path"], "title": s["title"], "updated_at": s.get("updated_at")} for s in subpages if s.get("security_status") == "VERIFIED_SAFE"], "latest_version": (rel or {}).get("version_tag") or "", "releases": [{"version_tag": r.get("version_tag"), "release_sha256": r.get("release_sha256"), "created_at": r.get("created_at")} for r in list_releases(str(page["id"]), limit=10)], "inbound_citations_count": inbound, "outbound_citations": out_links_list}
+
+
+def _page_summary(page: dict[str, Any]) -> dict[str, Any]:
+    return {"namespace": page.get("namespace"), "slug": page.get("slug"), "title": page.get("title"), "tagline": page.get("tagline"), "category": page.get("category"), "endpoint_url": page.get("endpoint_url"), "repo_url": page.get("repo_url"), "security_status": page.get("security_status"), "grant_rank_score": page.get("grant_rank_score"), "status": page.get("status"), "url": f"/web/{page.get('namespace')}/{page.get('slug')}"}
+
+
 def render_web_index_html(*, q: str = "", category: str = "", base_url: str = "") -> str:
-    pages = list_web_pages(q=q, category=category, limit=60)
+    pages = list_web_pages(q=q, category=category, limit=60, sort_by="rank")
     cats = ["all", "mcp-server", "skill", "website", "api", "agent"]
     chips = "".join(
         f'<a class="chip{" active" if (category or "all")==c else ""}" href="/web?category={_esc(c)}&q={_esc(q)}">{_esc(c.replace("-", " ").title())}</a>'
@@ -317,6 +620,11 @@ def render_web_page_html(page: dict[str, Any], *, base_url: str = "") -> str:
     mcp_cfg = _esc(json.dumps({"mcpServers": {str(page.get("slug") or "agent"): {"url": str(page.get("endpoint_url") or base + "/api/mcp")}}}, indent=2))
     endpoint_link = f'<a href="{endpoint}">Endpoint</a>' if endpoint else ""
     repo_link = f'<a href="{repo}">Repository</a>' if repo else ""
+    # subpages/releases
+    subpages = list_subpages(str(page.get("id") or ""))
+    rels = list_releases(str(page.get("id") or ""), limit=10)
+    sub_html = "".join([f'<li><a href="/web/{ns}/{slug}/p/{_esc(s["path"])}">{_esc(s["title"] or s["path"])}</a> <span class="muted">/{_esc(s["path"])}</span></li>' for s in subpages if s.get("security_status") == "VERIFIED_SAFE"]) or '<li class="muted">No subpages yet.</li>'
+    rel_html = "".join([f'<li><strong>{_esc(r.get("version_tag"))}</strong> <span class="muted">{_esc((r.get("release_sha256") or "")[:16])}</span> <span class="muted">{_esc(r.get("created_at"))}</span></li>' for r in rels]) or '<li class="muted">No releases yet.</li>'
     return f"""<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} — Grant Web</title>
@@ -340,6 +648,56 @@ h1{{margin:10px 0 8px;font-size:clamp(28px,5vw,46px)}} .meta span{{margin-right:
   <p>{endpoint_link} {repo_link} <a href="{card_url}">agent-card.json</a></p>
 </div>
 <div class="panel"><h2>MCP / Agent config</h2><pre>{mcp_cfg}</pre></div>
+<div class="panel"><h2>Pages / Docs</h2><ul>{sub_html}</ul></div>
+<div class="panel"><h2>Releases</h2><ul>{rel_html}</ul></div>
 <div class="panel"><h2>README</h2><pre>{readme}</pre></div>
 <div class="panel muted">Verified by Grant KYA. Security status: {status}. Public pages are indexable; quarantined content is blocked.</div>
 </div></body></html>"""
+
+
+def render_web_subpage_html(page: dict[str, Any], sub: dict[str, Any], *, base_url: str = "") -> str:
+    base = (base_url or "https://grant-approve.vercel.app").rstrip("/")
+    ns = _esc(page.get("namespace"))
+    slug = _esc(page.get("slug"))
+    path = _esc(sub.get("path"))
+    title = _esc(sub.get("title") or sub.get("path"))
+    body = _esc(sub.get("content_markdown") or "")
+    parent_title = _esc(page.get("title"))
+    return f"""<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} — {parent_title} — Grant Web</title>
+<meta name="description" content="{title} on Grant Web">
+<style>
+:root{{--bg:#0b0f14;--panel:#121923;--line:#243142;--text:#eef4fb;--muted:#9db0c6;--accent:#7ee0a3}}
+*{{box-sizing:border-box}} body{{margin:0;font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;background:#0b0f14;color:var(--text)}}
+.wrap{{max-width:980px;margin:0 auto;padding:28px 20px 60px}} a{{color:#9ae6b4}}
+.panel{{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px;margin:14px 0}}
+.muted{{color:var(--muted)}} pre{{white-space:pre-wrap;word-break:break-word;background:#0f1620;border:1px solid var(--line);padding:14px;border-radius:12px;overflow:auto}}
+</style></head><body><div class="wrap">
+<div class="muted"><a href="/web">Grant Web</a> / <a href="/web/{ns}/{slug}">{parent_title}</a> / {path}</div>
+<div class="panel"><h1>{title}</h1><div class="muted">Subpage of <a href="/web/{ns}/{slug}">{parent_title}</a></div></div>
+<div class="panel"><pre>{body}</pre></div>
+</div></body></html>"""
+
+
+def list_sitemap_web_paths(limit: int = 5000) -> list[str]:
+    limit = max(1, min(int(limit or 5000), 5000))
+    out: list[str] = []
+    with connection() as conn:
+        pages = conn.execute(
+            "SELECT id,namespace,slug FROM grant_web_pages WHERE status='ACTIVE' AND security_status='VERIFIED_SAFE' AND is_private=0 ORDER BY grant_rank_score DESC, updated_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        for p in pages:
+            d = dict(p)
+            out.append(f"/web/{d['namespace']}/{d['slug']}")
+            if len(out) >= limit:
+                break
+            subs = conn.execute("SELECT path FROM grant_web_subpages WHERE web_page_id=? AND security_status='VERIFIED_SAFE' ORDER BY path ASC LIMIT 20", (d["id"],)).fetchall()
+            for s in subs:
+                out.append(f"/web/{d['namespace']}/{d['slug']}/p/{dict(s)['path']}")
+                if len(out) >= limit:
+                    break
+            if len(out) >= limit:
+                break
+    return out[:limit]

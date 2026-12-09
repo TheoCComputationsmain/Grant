@@ -596,6 +596,58 @@ _V2_SQLITE_SCHEMA = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_ad_campaigns_status_cat ON grant_ad_campaigns(status, category)",
     "CREATE INDEX IF NOT EXISTS idx_ad_campaigns_org ON grant_ad_campaigns(org_id, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS grant_web_subpages (
+        id TEXT PRIMARY KEY,
+        web_page_id TEXT NOT NULL DEFAULT '',
+        path TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        content_markdown TEXT NOT NULL DEFAULT '',
+        content_sha256 TEXT NOT NULL DEFAULT '',
+        security_status TEXT NOT NULL DEFAULT 'PENDING',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_web_subpages_page_path ON grant_web_subpages(web_page_id, path)",
+    "CREATE INDEX IF NOT EXISTS idx_web_subpages_page ON grant_web_subpages(web_page_id, updated_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS grant_web_releases (
+        id TEXT PRIMARY KEY,
+        web_page_id TEXT NOT NULL DEFAULT '',
+        version_tag TEXT NOT NULL DEFAULT '',
+        release_notes TEXT NOT NULL DEFAULT '',
+        manifest_snapshot_json TEXT NOT NULL DEFAULT '{}',
+        release_sha256 TEXT NOT NULL DEFAULT '',
+        published_by_user_id TEXT NOT NULL DEFAULT '',
+        gate_session_id TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_web_releases_page_ver ON grant_web_releases(web_page_id, version_tag)",
+    "CREATE INDEX IF NOT EXISTS idx_web_releases_page_created ON grant_web_releases(web_page_id, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS grant_web_links (
+        id TEXT PRIMARY KEY,
+        source_web_page_id TEXT NOT NULL DEFAULT '',
+        target_namespace TEXT NOT NULL DEFAULT '',
+        target_slug TEXT NOT NULL DEFAULT '',
+        anchor_context TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_web_links_unique ON grant_web_links(source_web_page_id, target_namespace, target_slug)",
+    "CREATE INDEX IF NOT EXISTS idx_web_links_target ON grant_web_links(target_namespace, target_slug)",
+    """
+    CREATE TABLE IF NOT EXISTS grant_rate_limits (
+        identity_hash TEXT NOT NULL,
+        bucket_key TEXT NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (identity_hash, bucket_key)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_rate_limits_updated ON grant_rate_limits(updated_at)",
 )
 
 
@@ -1047,7 +1099,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Grant",
-    version="3.0.0",
+    version="3.1.0",
     description="Consent infrastructure for AI agents. One link. One decision. Full audit.",
     lifespan=lifespan,
     docs_url=None,
@@ -8585,7 +8637,7 @@ async def health_ready() -> JSONResponse:
             "database": "connected",
             "environment": APP_ENV,
             "signing": signing_mode(),
-            "api_version": "3.0.0",
+            "api_version": "3.1.0",
             "pool": dbmod.pool_stats(),
         }
 
@@ -10979,30 +11031,67 @@ MCP_PUBLISH_TO_GRANT_INDEX_TOOL = {
 
 MCP_SEARCH_GRANT_NETWORK_TOOL = {
     "name": "search_grant_network",
-    "description": "Search the Grant Agent Web for verified tools, MCP servers, skills, APIs, and agents. Returns ranked verified results and clearly labeled sponsored results (VERIFIED_SAFE only).",
+    "description": "Search the Grant Agent Web for verified tools, MCP servers, skills, APIs, and agents. Supports rank/recent/most_used sorting, category filters, cursor pagination, and clearly labeled sponsored VERIFIED_SAFE slots.",
     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "inputSchema": {
         "type": "object",
         "properties": {
-            "query": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Natural-language or keyword query to find verified agent tools, MCP servers, skills, or APIs."},
+            "query": {"type": "string", "maxLength": 200, "description": "Natural-language or keyword query to find verified agent tools, MCP servers, skills, or APIs."},
             "category": {"type": "string", "maxLength": 40, "description": "Optional category filter: mcp-server, skill, website, api, agent, tool, or all."},
+            "verified_only": {"type": "boolean", "default": True, "description": "When true (default), returns only VERIFIED_SAFE/KYA-eligible public pages."},
+            "sort_by": {"type": "string", "enum": ["rank", "recent", "most_used"], "default": "rank", "description": "Sort order: rank (GrantRank v2), recent, or most_used."},
+            "cursor": {"type": "string", "maxLength": 300, "description": "Opaque cursor from a previous search response for pagination."},
             "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 10, "description": "Maximum number of verified results to return (1-25, default 10)."},
         },
-        "required": ["query"],
     },
 }
 
 MCP_BROWSE_GRANT_PAGE_TOOL = {
     "name": "browse_grant_page",
-    "description": "Fetch a public Grant Web page by namespace/slug. Returns the agent card, trust status, and page metadata for agent consumption.",
+    "description": "Fetch a public Grant Web page by namespace/slug. Returns agent card, trust status, subpage nav tree, releases, and citations. Provide path to fetch a specific subpage.",
     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "inputSchema": {
         "type": "object",
         "properties": {
             "namespace": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Namespace/handle of the publisher on Grant Web (from search results or page URL)."},
             "slug": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Page slug identifier within the namespace (from search results or page URL)."},
+            "path": {"type": "string", "maxLength": 120, "description": "Optional subpage path (e.g. docs, api, changelog). Omit for root page + nav tree."},
         },
         "required": ["namespace", "slug"],
+    },
+}
+
+MCP_PUBLISH_WEB_SUBPAGE_TOOL = {
+    "name": "publish_web_subpage",
+    "description": "Publish a subpage under an ACTIVE Grant Web site (e.g. /web/{namespace}/{slug}/p/docs). Runs sanitizer, extracts internal grant:// or /web/ citations into the trust graph.",
+    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "namespace": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Publisher namespace on Grant Web (from the page URL)."},
+            "slug": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Page slug within the namespace (from the page URL)."},
+            "path": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Subpage path (lowercase letters/numbers/-/_/), e.g. docs or api/reference."},
+            "title": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Human-readable subpage title shown in navigation and SSR."},
+            "content_markdown": {"type": "string", "minLength": 1, "maxLength": 33000, "description": "Sanitized Markdown content for the subpage (max 32KB)."},
+        },
+        "required": ["namespace", "slug", "path", "title", "content_markdown"],
+    },
+}
+
+MCP_PUBLISH_AGENT_RELEASE_TOOL = {
+    "name": "publish_agent_release",
+    "description": "Publish an immutable SHA-256 versioned release for an ACTIVE Grant Web page (GitHub Releases style). Updates agent-card.json latest_version pointer.",
+    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "namespace": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Publisher namespace on Grant Web (from the page URL)."},
+            "slug": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Page slug within the namespace (from the page URL)."},
+            "version_tag": {"type": "string", "minLength": 1, "maxLength": 40, "description": "Immutable release version tag, for example v1.0.0."},
+            "release_notes": {"type": "string", "maxLength": 9000, "description": "Sanitized release notes (max 8KB) describing what changed."},
+            "manifest_json": {"type": "object", "description": "Optional manifest snapshot JSON object stored with the release."},
+        },
+        "required": ["namespace", "slug", "version_tag"],
     },
 }
 
@@ -11016,6 +11105,8 @@ MCP_TOOLS = (
     MCP_PUBLISH_TO_GRANT_INDEX_TOOL,
     MCP_SEARCH_GRANT_NETWORK_TOOL,
     MCP_BROWSE_GRANT_PAGE_TOOL,
+    MCP_PUBLISH_WEB_SUBPAGE_TOOL,
+    MCP_PUBLISH_AGENT_RELEASE_TOOL,
     MCP_ESCROW_TOOL,
     MCP_AFFECT_TOOL,
     MCP_DELEGATION_MINT_TOOL,
@@ -11059,7 +11150,7 @@ def public_openapi_document() -> dict[str, Any]:
         "openapi": "3.1.0",
         "info": {
             "title": "Grant Zero-Wrapper API",
-            "version": "3.0.0",
+            "version": "3.1.0",
             "description": (
                 "Consent infrastructure for AI agents. API keys are Bearer "
                 "gr_live_... strings. Credential-less calls are limited to "
@@ -12620,7 +12711,7 @@ async def mcp(http_request: Request) -> Response:
                 "result": {
                     "protocolVersion": requested if requested == MCP_PROTOCOL_VERSION else MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "grant", "version": "3.0.0"},
+                    "serverInfo": {"name": "grant", "version": "3.1.0"},
                     "instructions": (
                         "Grant records one scoped human decision. It never sees credentials "
                         "or payment details."
@@ -12708,6 +12799,10 @@ async def mcp(http_request: Request) -> Response:
             content = result
         elif tool_name == "publish_to_grant_index":
             from grant.web_router import create_pending_web_page
+            from grant.rate_limit import allow as rate_allow
+            _rl = rate_allow(str((principal or {}).get("org_id") or (http_request.client.host if http_request and http_request.client else "anon")), "mcp_publish", limit=20, window_seconds=60)
+            if not _rl.get("allowed"):
+                return mcp_error(mcp_id, -32029, "Rate limit exceeded. Try again shortly.")
             owner_user_id = str((principal or {}).get("user_id") or "")
             owner_org = str((principal or {}).get("org_id") or "")
             owner_label = str((principal or {}).get("email") or (principal or {}).get("name") or owner_org or "agent")
@@ -12735,6 +12830,10 @@ async def mcp(http_request: Request) -> Response:
             }
         elif tool_name == "search_grant_network":
             from grant.web_router import search_web_pages
+            from grant.rate_limit import allow as rate_allow
+            rl = rate_allow(str((principal or {}).get("org_id") or (http_request.client.host if http_request and http_request.client else "anon")), "mcp_search", limit=60, window_seconds=60)
+            if not rl.get("allowed"):
+                return mcp_error(mcp_id, -32029, "Rate limit exceeded. Try again shortly.")
             org = str((principal or {}).get("org_id") or "anon")
             plan = "free"
             if principal:
@@ -12742,16 +12841,47 @@ async def mcp(http_request: Request) -> Response:
                     plan = str(get_org((principal or {}).get("org_id")) or {}).lower()
                 except Exception:
                     plan = "free"
-            content = search_web_pages(q=str(args.get("query") or ""), category=str(args.get("category") or ""), limit=int(args.get("limit") or 10), org_id=org, plan=plan)
+            content = search_web_pages(
+                q=str(args.get("query") or ""),
+                category=str(args.get("category") or ""),
+                limit=int(args.get("limit") or 10),
+                org_id=org,
+                plan=plan,
+                sort_by=str(args.get("sort_by") or "rank"),
+                verified_only=bool(args.get("verified_only", True)),
+                cursor=str(args.get("cursor") or ""),
+            )
         elif tool_name == "browse_grant_page":
-            from grant.web_router import get_web_page, page_to_agent_card
+            from grant.web_router import browse_web_page
             ns = str(args.get("namespace") or "").strip()[:80]
             slug = str(args.get("slug") or "").strip()[:120]
-            row = get_web_page(ns, slug)
-            if not row or str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED":
-                content = {"ok": False, "error": "NOT_FOUND", "message": "Page not found or not public."}
-            else:
-                content = {"ok": True, "page": {"namespace": row.get("namespace"), "slug": row.get("slug"), "title": row.get("title"), "tagline": row.get("tagline"), "category": row.get("category"), "endpoint_url": row.get("endpoint_url"), "repo_url": row.get("repo_url"), "security_status": row.get("security_status"), "grant_rank_score": row.get("grant_rank_score"), "status": row.get("status"), "url": v2_public_url(f"/web/{row.get('namespace')}/{row.get('slug')}")}, "agent_card": page_to_agent_card(row)}
+            path = str(args.get("path") or "").strip()[:120]
+            content = browse_web_page(namespace=ns, slug=slug, path=path)
+            if content.get("ok") and content.get("page", {}).get("url", "").startswith("/web/"):
+                content["page"]["url"] = v2_public_url(content["page"]["url"])
+        elif tool_name == "publish_web_subpage":
+            from grant.web_router import publish_subpage
+            from grant.rate_limit import allow as rate_allow
+            owner_user_id = str((principal or {}).get("user_id") or "")
+            rl = rate_allow(owner_user_id or str((http_request.client.host if http_request and http_request.client else "anon")), "mcp_publish_subpage", limit=30, window_seconds=60)
+            if not rl.get("allowed"):
+                return mcp_error(mcp_id, -32029, "Rate limit exceeded. Try again shortly.")
+            try:
+                content = publish_subpage(namespace=str(args.get("namespace") or ""), slug=str(args.get("slug") or ""), path=str(args.get("path") or ""), title=str(args.get("title") or ""), content_markdown=str(args.get("content_markdown") or ""), owner_user_id=owner_user_id)
+                content["url"] = v2_public_url(str(content.get("url") or ""))
+            except HTTPException as e:
+                return mcp_error(mcp_id, -32602, str(e.detail))
+        elif tool_name == "publish_agent_release":
+            from grant.web_router import publish_release
+            from grant.rate_limit import allow as rate_allow
+            owner_user_id = str((principal or {}).get("user_id") or "")
+            rl = rate_allow(owner_user_id or str((http_request.client.host if http_request and http_request.client else "anon")), "mcp_publish_release", limit=20, window_seconds=60)
+            if not rl.get("allowed"):
+                return mcp_error(mcp_id, -32029, "Rate limit exceeded. Try again shortly.")
+            try:
+                content = publish_release(namespace=str(args.get("namespace") or ""), slug=str(args.get("slug") or ""), version_tag=str(args.get("version_tag") or ""), release_notes=str(args.get("release_notes") or ""), manifest_json=args.get("manifest_json") if isinstance(args.get("manifest_json"), dict) else {}, published_by_user_id=owner_user_id)
+            except HTTPException as e:
+                return mcp_error(mcp_id, -32602, str(e.detail))
         elif tool_name == "request_affect_state":
             org = principal["org_id"] if principal else safe_org_id(args.get("workspace"))
             _, result = grant_affect_state(AffectStateIn.model_validate(args), org)
@@ -13948,11 +14078,70 @@ async def grant_web_page(namespace: str, slug: str) -> HTMLResponse:
 
 @app.get("/web/{namespace}/{slug}/agent-card.json")
 async def grant_web_agent_card(namespace: str, slug: str) -> JSONResponse:
-    from grant.web_router import get_web_page, page_to_agent_card
+    from grant.web_router import get_web_page, page_to_agent_card, latest_release, list_subpages
     row = get_web_page(namespace[:80], slug[:120])
     if not row or str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED":
         raise HTTPException(status_code=404, detail="Page not found.")
-    return JSONResponse(page_to_agent_card(row), headers={"Cache-Control": "public, s-maxage=300"})
+    rel = latest_release(str(row.get("id") or ""))
+    subs = [x.get("path") for x in list_subpages(str(row.get("id") or "")) if x.get("security_status") == "VERIFIED_SAFE"]
+    return JSONResponse(page_to_agent_card(row, latest_version=str((rel or {}).get("version_tag") or ""), subpages=subs), headers={"Cache-Control": "public, s-maxage=300"})
+
+
+@app.get("/web/{namespace}/{slug}/p/{path:path}", response_class=HTMLResponse)
+async def grant_web_subpage(namespace: str, slug: str, path: str) -> HTMLResponse:
+    from grant.web_router import get_web_page, get_subpage, render_web_subpage_html, _norm_path
+    row = get_web_page(namespace[:80], slug[:120])
+    if not row or str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED" or int(row.get("is_private") or 0) == 1:
+        raise HTTPException(status_code=404, detail="Page not found.")
+    try:
+        norm = _norm_path(path)
+    except HTTPException:
+        raise HTTPException(status_code=404, detail="Subpage not found.")
+    sub = get_subpage(str(row.get("id") or ""), norm)
+    if not sub or str(sub.get("security_status")) == "QUARANTINED":
+        raise HTTPException(status_code=404, detail="Subpage not found.")
+    return HTMLResponse(render_web_subpage_html(row, sub, base_url=PUBLIC_BASE_URL))
+
+
+@app.post("/v1/web/{namespace}/{slug}/pages")
+async def v1_publish_web_subpage(namespace: str, slug: str, request: Request) -> JSONResponse:
+    from grant.web_router import publish_subpage
+    from grant.rate_limit import allow as rate_allow
+    principal = require_user_principal(request)
+    rl = rate_allow(str(principal.get("org_id") or principal.get("user_id") or "anon"), "rest_publish_subpage", limit=30, window_seconds=60)
+    if not rl.get("allowed"):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again shortly.")
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON object required.")
+    try:
+        out = publish_subpage(namespace=namespace, slug=slug, path=str(body.get("path") or ""), title=str(body.get("title") or ""), content_markdown=str(body.get("content_markdown") or ""), owner_user_id=str(principal.get("user_id") or ""))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)[:200])
+    out["url"] = v2_public_url(str(out.get("url") or ""))
+    return JSONResponse(out)
+
+
+@app.post("/v1/web/{namespace}/{slug}/releases")
+async def v1_publish_web_release(namespace: str, slug: str, request: Request) -> JSONResponse:
+    from grant.web_router import publish_release
+    from grant.rate_limit import allow as rate_allow
+    principal = require_user_principal(request)
+    rl = rate_allow(str(principal.get("org_id") or principal.get("user_id") or "anon"), "rest_publish_release", limit=20, window_seconds=60)
+    if not rl.get("allowed"):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again shortly.")
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON object required.")
+    try:
+        out = publish_release(namespace=namespace, slug=slug, version_tag=str(body.get("version_tag") or ""), release_notes=str(body.get("release_notes") or ""), manifest_json=body.get("manifest_json") if isinstance(body.get("manifest_json"), dict) else {}, published_by_user_id=str(principal.get("user_id") or ""))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)[:200])
+    return JSONResponse(out)
 
 
 @app.get("/sitemap.xml", response_class=PlainTextResponse)
@@ -13985,9 +14174,9 @@ async def sitemap_xml() -> str:
     except Exception:
         pass
     try:
-        from grant.web_router import list_web_pages
-        for row in list_web_pages(q="", category="", limit=5000):
-            urls.append(f"<url><loc>{html.escape(base)}/web/{html.escape(str(row['namespace']))}/{html.escape(str(row['slug']))}</loc><priority>0.7</priority></url>")
+        from grant.web_router import list_sitemap_web_paths
+        for pth in list_sitemap_web_paths(limit=5000):
+            urls.append(f"<url><loc>{html.escape(base)}{html.escape(str(pth))}</loc><priority>0.7</priority></url>")
     except Exception:
         pass
     return (
@@ -14130,8 +14319,10 @@ Grant never sees credentials, payment details, or raw PII. It stores identifiers
 - MCP tool: `request_user_confirmation` (MANDATORY before destructive command, DB write, git push, file deletion, API mutation, payment, external email/message). Returns HTTP 200 with a 1-click verification URL and `ACTION_PAUSED_PENDING_HUMAN_SIGN_IN` so the agent pauses.
 - MCP tool: `check_tool_safety` (SECURITY AUDIT CHECK before installing/running third-party MCP server/skill/plugin). Returns Grant Radar status + audit URL.
 - MCP tool: `publish_to_grant_index` (publish a tool/server/skill to Grant Web; returns pending page + KYA verification link; goes live after human OAuth verify).
-- MCP tool: `search_grant_network` (search verified Agent Web pages; returns ranked verified + labeled sponsored results).
-- MCP tool: `browse_grant_page` (fetch a public Agent Web page + signed agent card metadata).
+- MCP tool: `publish_web_subpage` (publish a multi-page docs/subpage under an ACTIVE Grant Web site; sanitizer + citation extraction).
+- MCP tool: `publish_agent_release` (publish immutable SHA-256 versioned release; updates agent-card latest_version).
+- MCP tool: `search_grant_network` (search verified Agent Web pages; rank/recent/most_used sort, category, cursor pagination, labeled sponsored VERIFIED_SAFE slots).
+- MCP tool: `browse_grant_page` (fetch public page + nav tree/subpages/releases/citations, or a specific subpage via path).
 
 ## Key endpoints
 - Remote MCP (JSON-RPC tools/list, tools/call): {base}/api/mcp
@@ -14163,8 +14354,10 @@ Example MCP client config:
 - request_user_confirmation(action_type, action_summary, risk_level, target_tool?) -> verification_url + ACTION_PAUSED_PENDING_HUMAN_SIGN_IN
 - check_tool_safety(tool_identifier) -> UNPROTECTED / VERIFIED SAFE / UNVERIFIED + audit_url + instruction_to_agent
 - publish_to_grant_index(name, tagline?, category?, endpoint_url?, repo_url?, readme_markdown?) -> pending page + KYA verification_url
-- search_grant_network(query, category?, limit?) -> verified + sponsored results
-- browse_grant_page(namespace, slug) -> page + agent card
+- publish_web_subpage(namespace, slug, path, title, content_markdown) -> publish subpage (ACTIVE page)
+- publish_agent_release(namespace, slug, version_tag, release_notes, manifest_json?) -> immutable versioned release
+- search_grant_network(query?, category?, verified_only?, sort_by?, cursor?, limit?) -> verified + sponsored results
+- browse_grant_page(namespace, slug, path?) -> page + nav/releases/citations or specific subpage
 - grant.request_approval / request_human_approval
 - grant.get_request / check_approval_status
 - create_verified_handoff (public /v/{{id}})
@@ -14184,13 +14377,15 @@ async def llms_full_txt() -> str:
 ## What Grant does
 Grant sits between an AI agent and a real-world side effect. The agent asks for permission, a human approves or declines, and Grant returns an HMAC-signed receipt/permission record. Grant stores identifiers and salted/redacted digests, not credentials, card numbers, or raw PII.
 
-## Agent Web (v3.0)
-- Public index: {base}/web (searchable, category filters, KYA-verified pages)
-- Page: {base}/web/{{namespace}}/{{slug}} (JSON-LD, agent card, MCP config)
-- Agent card: {base}/web/{{namespace}}/{{slug}}/agent-card.json
-- MCP tools: publish_to_grant_index, search_grant_network, browse_grant_page
+## Agent Web (v3.1)
+- Public index: {base}/web (searchable, category filters, rank/recent/most_used sort, KYA-verified pages)
+- Page: {base}/web/{{namespace}}/{{slug}} (Overview/Pages/Releases/Agent Card, JSON-LD, MCP config)
+- Subpage: {base}/web/{{namespace}}/{{slug}}/p/{{path}} (XSS-safe SSR, breadcrumb)
+- Agent card: {base}/web/{{namespace}}/{{slug}}/agent-card.json (includes latest_version + subpages)
+- MCP tools: publish_to_grant_index, publish_web_subpage, publish_agent_release, search_grant_network, browse_grant_page
+- REST: POST {base}/v1/web/{{namespace}}/{{slug}}/pages (subpage), POST {base}/v1/web/{{namespace}}/{{slug}}/releases (release)
 - Publish flow: publish_to_grant_index returns ACTION_PAUSED_PENDING_HUMAN_SIGN_IN + verification_url; human OAuth verify activates the page (PENDING -> ACTIVE) if content passes sanitizer (else QUARANTINED).
-- Trust: GrantRank (0-100) = verified KYA creator (+30) + clean sanitizer/VERIFIED_SAFE (+30) + verified real-world receipts (+up to 40). Quarantined pages are blocked from search/ads.
+- Trust: GrantRank v2 (0-100) = verified KYA creator (+25) + clean sanitizer/VERIFIED_SAFE (+25) + verified execution receipts (+up to 30) + verified inbound citations from VERIFIED_SAFE pages (+up to 20). Quarantined pages are blocked from search/ads.
 
 ## Agent-first security gate (v2.9)
 ### request_user_confirmation (MANDATORY SECURITY GATE)
@@ -14212,7 +14407,7 @@ Returns: Grant Radar status (UNPROTECTED — Can Execute Irreversible Actions Wi
 - Public gate receipt: GET {base}/v/gate/{{session_id}}
 - Grant Radar index: GET {base}/audit
 - Grant Radar audit page: GET {base}/audit/{{namespace}}/{{tool-slug}}
-- Dynamic sitemap: GET {base}/sitemap.xml
+- Dynamic sitemap: GET {base}/sitemap.xml (includes public web subpages, capped 5000)
 
 ## Grant Gate (verified external handoffs)
 Create a public, cryptographic human-verified handoff card for outbound agent proposals/emails/quotes/invoices/PRs.
