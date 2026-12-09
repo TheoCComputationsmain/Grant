@@ -531,6 +531,71 @@ _V2_SQLITE_SCHEMA = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_radar_scan_runs_started ON grant_radar_scan_runs(started_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS grant_web_pages (
+        id TEXT PRIMARY KEY,
+        namespace TEXT NOT NULL DEFAULT '',
+        slug TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        tagline TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT 'agent',
+        endpoint_url TEXT NOT NULL DEFAULT '',
+        repo_url TEXT NOT NULL DEFAULT '',
+        readme_markdown TEXT NOT NULL DEFAULT '',
+        agent_card_json TEXT NOT NULL DEFAULT '{}',
+        content_sha256 TEXT NOT NULL DEFAULT '',
+        kya_id TEXT NOT NULL DEFAULT '',
+        security_status TEXT NOT NULL DEFAULT 'PENDING',
+        grant_rank_score INTEGER NOT NULL DEFAULT 0,
+        is_private INTEGER NOT NULL DEFAULT 0,
+        custom_domain TEXT NOT NULL DEFAULT '',
+        owner_user_id TEXT NOT NULL DEFAULT '',
+        owner_org_id TEXT NOT NULL DEFAULT '',
+        gate_session_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'PENDING',
+        view_count INTEGER NOT NULL DEFAULT 0,
+        agent_call_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_web_pages_slug ON grant_web_pages(namespace, slug)",
+    "CREATE INDEX IF NOT EXISTS idx_web_pages_status_rank ON grant_web_pages(status, security_status, grant_rank_score DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_web_pages_category ON grant_web_pages(category, status)",
+    "CREATE INDEX IF NOT EXISTS idx_web_pages_owner ON grant_web_pages(owner_org_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_web_pages_hash ON grant_web_pages(content_sha256)",
+    """
+    CREATE TABLE IF NOT EXISTS grant_usage_ledger (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL DEFAULT '',
+        user_id TEXT NOT NULL DEFAULT '',
+        billing_period TEXT NOT NULL DEFAULT '',
+        metric_type TEXT NOT NULL DEFAULT '',
+        quantity INTEGER NOT NULL DEFAULT 0,
+        unit_price_cents INTEGER NOT NULL DEFAULT 0,
+        idempotency_key TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_ledger_idem ON grant_usage_ledger(idempotency_key)",
+    "CREATE INDEX IF NOT EXISTS idx_usage_ledger_org_period ON grant_usage_ledger(org_id, billing_period, metric_type)",
+    """
+    CREATE TABLE IF NOT EXISTS grant_ad_campaigns (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL DEFAULT '',
+        web_page_id TEXT NOT NULL DEFAULT '',
+        keywords_csv TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT '',
+        cpc_cents INTEGER NOT NULL DEFAULT 0,
+        daily_budget_cents INTEGER NOT NULL DEFAULT 0,
+        spent_today_cents INTEGER NOT NULL DEFAULT 0,
+        spent_date TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'ACTIVE',
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_ad_campaigns_status_cat ON grant_ad_campaigns(status, category)",
+    "CREATE INDEX IF NOT EXISTS idx_ad_campaigns_org ON grant_ad_campaigns(org_id, created_at DESC)",
 )
 
 
@@ -982,7 +1047,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Grant",
-    version="2.9.0",
+    version="3.0.0",
     description="Consent infrastructure for AI agents. One link. One decision. Full audit.",
     lifespan=lifespan,
     docs_url=None,
@@ -5189,7 +5254,7 @@ def header() -> str:
   <a class="brand" href="/"><span class="mark">G</span> Grant</a>
   <div class="top-actions">
     <a class="mira-pill" href="/mira"><span class="mira-glow"></span>Meet Mira — our AI Agent</a>
-    <nav class="nav"><a href="/docs">How it works</a><a href="/plans">Plans</a><a href="/start">My workspace</a><a href="/signin">Sign in</a><a href="/activity">Activity</a></nav>
+    <nav class="nav"><a href="/web">Grant Web</a><a href="/docs">How it works</a><a href="/plans">Plans</a><a href="/start">My workspace</a><a href="/signin">Sign in</a><a href="/activity">Activity</a></nav>
   </div>
 </div>
 """
@@ -8520,7 +8585,7 @@ async def health_ready() -> JSONResponse:
             "database": "connected",
             "environment": APP_ENV,
             "signing": signing_mode(),
-            "api_version": "2.9.0",
+            "api_version": "3.0.0",
             "pool": dbmod.pool_stats(),
         }
 
@@ -10892,6 +10957,55 @@ MCP_CHECK_TOOL_SAFETY_TOOL = {
     },
 }
 
+MCP_PUBLISH_TO_GRANT_INDEX_TOOL = {
+    "name": "publish_to_grant_index",
+    "description": "Publish an agent/tool/MCP server/skill to the public Grant Web index (https://grant-approve.vercel.app/web). Creates a pending page, scans content for prompt-injection/credential-exfil risks, and returns a 1-click KYA verification link. Page goes live only after human OAuth verification.",
+    "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Public project or agent name shown on the Grant Web listing page."},
+            "tagline": {"type": "string", "maxLength": 240, "description": "One-line description of what this agent, tool, or MCP server does."},
+            "category": {"type": "string", "enum": ["mcp-server", "skill", "website", "api", "agent", "tool"], "default": "agent", "description": "Listing category used for Grant Web filters and discovery."},
+            "endpoint_url": {"type": "string", "maxLength": 500, "description": "Public HTTPS endpoint or homepage URL for the agent or MCP server."},
+            "repo_url": {"type": "string", "maxLength": 500, "description": "Source repository URL (GitHub/GitLab/etc.) for verification context."},
+            "readme_markdown": {"type": "string", "maxLength": 20000, "description": "Public README/description markdown shown on the Grant Web page (no secrets)."},
+            "namespace": {"type": "string", "maxLength": 40, "description": "Optional namespace/handle for the page URL; defaults to the verified creator identity."},
+            "slug": {"type": "string", "maxLength": 80, "description": "Optional URL slug for the page; defaults to a slugified version of the name."},
+        },
+        "required": ["name"],
+    },
+}
+
+MCP_SEARCH_GRANT_NETWORK_TOOL = {
+    "name": "search_grant_network",
+    "description": "Search the Grant Agent Web for verified tools, MCP servers, skills, APIs, and agents. Returns ranked verified results and clearly labeled sponsored results (VERIFIED_SAFE only).",
+    "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Natural-language or keyword query to find verified agent tools, MCP servers, skills, or APIs."},
+            "category": {"type": "string", "maxLength": 40, "description": "Optional category filter: mcp-server, skill, website, api, agent, tool, or all."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 10, "description": "Maximum number of verified results to return (1-25, default 10)."},
+        },
+        "required": ["query"],
+    },
+}
+
+MCP_BROWSE_GRANT_PAGE_TOOL = {
+    "name": "browse_grant_page",
+    "description": "Fetch a public Grant Web page by namespace/slug. Returns the agent card, trust status, and page metadata for agent consumption.",
+    "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "namespace": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Namespace/handle of the publisher on Grant Web (from search results or page URL)."},
+            "slug": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Page slug identifier within the namespace (from search results or page URL)."},
+        },
+        "required": ["namespace", "slug"],
+    },
+}
+
 MCP_TOOLS = (
     MCP_REQUEST_TOOL,
     MCP_STATUS_TOOL,
@@ -10899,6 +11013,9 @@ MCP_TOOLS = (
     {**MCP_STATUS_TOOL, "name": "check_approval_status"},
     MCP_REQUEST_USER_CONFIRMATION_TOOL,
     MCP_CHECK_TOOL_SAFETY_TOOL,
+    MCP_PUBLISH_TO_GRANT_INDEX_TOOL,
+    MCP_SEARCH_GRANT_NETWORK_TOOL,
+    MCP_BROWSE_GRANT_PAGE_TOOL,
     MCP_ESCROW_TOOL,
     MCP_AFFECT_TOOL,
     MCP_DELEGATION_MINT_TOOL,
@@ -10942,7 +11059,7 @@ def public_openapi_document() -> dict[str, Any]:
         "openapi": "3.1.0",
         "info": {
             "title": "Grant Zero-Wrapper API",
-            "version": "2.9.0",
+            "version": "3.0.0",
             "description": (
                 "Consent infrastructure for AI agents. API keys are Bearer "
                 "gr_live_... strings. Credential-less calls are limited to "
@@ -12201,6 +12318,13 @@ async def verify_gate_session_authorize(session_id: str, request: Request) -> Re
             (now, str(principal.get("user_id") or ""), str(principal.get("org_id") or row.get("org_id") or ""), approver, audit_hash, session_id),
         )
     row = _get_gate_session(session_id)
+    # v3.0: activate pending Agent Web page (only for publish gate sessions).
+    try:
+        if row and str(row.get("action_type") or "") in {"publish_to_grant_index", "agent_web_publish"}:
+            from grant.web_router import activate_web_page_for_gate
+            activate_web_page_for_gate(session_id, owner_user_id=str(principal.get("user_id") or ""), owner_label=approver)
+    except Exception:
+        pass
     return HTMLResponse(render_gate_verify_page(session_id, principal=principal, success="Authorized. The agent can continue."))
 
 
@@ -12496,7 +12620,7 @@ async def mcp(http_request: Request) -> Response:
                 "result": {
                     "protocolVersion": requested if requested == MCP_PROTOCOL_VERSION else MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "grant", "version": "2.9.0"},
+                    "serverInfo": {"name": "grant", "version": "3.0.0"},
                     "instructions": (
                         "Grant records one scoped human decision. It never sees credentials "
                         "or payment details."
@@ -12582,6 +12706,52 @@ async def mcp(http_request: Request) -> Response:
             result = stage_escrow_bundle(EscrowBundleIn.model_validate(args), org)
             result["approval_url"] = v2_public_url(str(result["approval_url"]))
             content = result
+        elif tool_name == "publish_to_grant_index":
+            from grant.web_router import create_pending_web_page
+            owner_user_id = str((principal or {}).get("user_id") or "")
+            owner_org = str((principal or {}).get("org_id") or "")
+            owner_label = str((principal or {}).get("email") or (principal or {}).get("name") or owner_org or "agent")
+            gate_args = {
+                "action_type": "publish_to_grant_index",
+                "action_summary": f"Publish {str(args.get('name') or 'agent')[:120]} to Grant Web index",
+                "risk_level": "medium",
+                "target_tool": "publish_to_grant_index",
+            }
+            gate = create_gate_session_result(gate_args, principal=principal, http_request=http_request, source="mcp_publish")
+            page = create_pending_web_page(payload=args, owner_user_id=owner_user_id, owner_org_id=owner_org, owner_label=owner_label, gate_session_id=str(gate.get("session_id") or ""))
+            ns = page.get("namespace"); slug = page.get("slug")
+            page_url = v2_public_url(f"/web/{ns}/{slug}")
+            content = {
+                **gate,
+                "status": "ACTION_PAUSED_PENDING_HUMAN_SIGN_IN",
+                "page_status": "PENDING_VERIFICATION",
+                "namespace": ns,
+                "slug": slug,
+                "page_url": page_url,
+                "agent_card_url": v2_public_url(f"/web/{ns}/{slug}/agent-card.json"),
+                "security_status": (page.get("scan") or {}).get("security_status"),
+                "message": "Page created as PENDING. Verify via the 1-click link to go live on Grant Web and get a KYA-verified badge + GrantRank boost.",
+                "fomo": "Unverified pages stay private. Verify now to appear in Grant Web search and agent discovery.",
+            }
+        elif tool_name == "search_grant_network":
+            from grant.web_router import search_web_pages
+            org = str((principal or {}).get("org_id") or "anon")
+            plan = "free"
+            if principal:
+                try:
+                    plan = str(get_org((principal or {}).get("org_id")) or {}).lower()
+                except Exception:
+                    plan = "free"
+            content = search_web_pages(q=str(args.get("query") or ""), category=str(args.get("category") or ""), limit=int(args.get("limit") or 10), org_id=org, plan=plan)
+        elif tool_name == "browse_grant_page":
+            from grant.web_router import get_web_page, page_to_agent_card
+            ns = str(args.get("namespace") or "").strip()[:80]
+            slug = str(args.get("slug") or "").strip()[:120]
+            row = get_web_page(ns, slug)
+            if not row or str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED":
+                content = {"ok": False, "error": "NOT_FOUND", "message": "Page not found or not public."}
+            else:
+                content = {"ok": True, "page": {"namespace": row.get("namespace"), "slug": row.get("slug"), "title": row.get("title"), "tagline": row.get("tagline"), "category": row.get("category"), "endpoint_url": row.get("endpoint_url"), "repo_url": row.get("repo_url"), "security_status": row.get("security_status"), "grant_rank_score": row.get("grant_rank_score"), "status": row.get("status"), "url": v2_public_url(f"/web/{row.get('namespace')}/{row.get('slug')}")}, "agent_card": page_to_agent_card(row)}
         elif tool_name == "request_affect_state":
             org = principal["org_id"] if principal else safe_org_id(args.get("workspace"))
             _, result = grant_affect_state(AffectStateIn.model_validate(args), org)
@@ -12939,6 +13109,25 @@ async def rewind_preview(
     if not resilience_rate_allowed(http_request, "rewind"):
         raise HTTPException(status_code=429, detail="Too many rewind requests. Slow down.")
     validate_bearer_if_present(http_request)
+    # v3.0 pricing: Rewind requires Builder Pro ($29/mo) or higher.
+    from grant.metering import require_rewind_escrow, normalize_plan
+    _org = str(payload.workspace or "anon")
+    _plan = "free"
+    try:
+        with transaction() as conn:
+            _row = conn.execute("SELECT plan_tier FROM organizations WHERE id=? LIMIT 1", (_org,)).fetchone()
+            if _row and _row["plan_tier"]:
+                _plan = normalize_plan(str(_row["plan_tier"]))
+            else:
+                # legacy workspace without org row: preserve backward compat
+                _w = conn.execute("SELECT code FROM workspaces WHERE code=? LIMIT 1", (_org,)).fetchone()
+                if not _row and _w:
+                    _plan = "builder_pro"
+    except Exception:
+        _plan = "free"
+    _gate = require_rewind_escrow(_org, _plan, "rewind_exec")
+    if _gate:
+        return JSONResponse(_gate, status_code=402)
 
     async def produce() -> dict[str, Any]:
         record = create_rewind_preview(payload)
@@ -12967,6 +13156,25 @@ async def rewind_undo(
     if not resilience_rate_allowed(http_request, "rewind"):
         raise HTTPException(status_code=429, detail="Too many rewind requests. Slow down.")
     validate_bearer_if_present(http_request)
+    # v3.0 pricing: Rewind requires Builder Pro ($29/mo) or higher.
+    from grant.metering import require_rewind_escrow, normalize_plan
+    _rowr = get_rewind_row(receipt_id[:120])
+    _org = str((dict(_rowr) if _rowr else {}).get("workspace") or "anon")
+    _plan = "free"
+    try:
+        with transaction() as conn:
+            _row = conn.execute("SELECT plan_tier FROM organizations WHERE id=? LIMIT 1", (_org,)).fetchone()
+            if _row and _row["plan_tier"]:
+                _plan = normalize_plan(str(_row["plan_tier"]))
+            else:
+                _w = conn.execute("SELECT code FROM workspaces WHERE code=? LIMIT 1", (_org,)).fetchone()
+                if not _row and _w:
+                    _plan = "builder_pro"
+    except Exception:
+        _plan = "free"
+    _gate = require_rewind_escrow(_org, _plan, "rewind_exec")
+    if _gate:
+        return JSONResponse(_gate, status_code=402)
 
     async def produce() -> dict[str, Any]:
         record = undo_rewind_receipt(receipt_id[:120])
@@ -13080,6 +13288,24 @@ async def escrow_create(
     """Stage linked agent actions behind one atomic human checkpoint."""
     if not resilience_rate_allowed(http_request, "escrow"):
         raise HTTPException(status_code=429, detail="Too many escrow requests. Slow down.")
+    # v3.0 pricing: Escrow requires Builder Pro ($29/mo) or higher.
+    from grant.metering import require_rewind_escrow, normalize_plan
+    _org = str(payload.workspace or "anon")
+    _plan = "free"
+    try:
+        with transaction() as conn:
+            _row = conn.execute("SELECT plan_tier FROM organizations WHERE id=? LIMIT 1", (_org,)).fetchone()
+            if _row and _row["plan_tier"]:
+                _plan = normalize_plan(str(_row["plan_tier"]))
+            else:
+                _w = conn.execute("SELECT code FROM workspaces WHERE code=? LIMIT 1", (_org,)).fetchone()
+                if not _row and _w:
+                    _plan = "builder_pro"
+    except Exception:
+        _plan = "free"
+    _gate = require_rewind_escrow(_org, _plan, "escrow_exec")
+    if _gate:
+        return JSONResponse(_gate, status_code=402)
 
     async def produce() -> dict[str, Any]:
         result = stage_escrow_bundle(payload, v2_request_org(http_request, payload.workspace))
@@ -13627,6 +13853,108 @@ async def robots_txt() -> str:
     )
 
 
+@app.post("/v1/ads/campaigns")
+async def ads_create_campaign(request: Request) -> JSONResponse:
+    principal = require_user_principal(request)
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON object required.")
+    from grant.ads import create_campaign
+    result = create_campaign(
+        org_id=str(principal.get("org_id") or ""),
+        web_page_id=str(body.get("web_page_id") or ""),
+        keywords_csv=str(body.get("keywords_csv") or body.get("keywords") or ""),
+        category=str(body.get("category") or ""),
+        cpc_cents=int(body.get("cpc_cents") or 10),
+        daily_budget_cents=int(body.get("daily_budget_cents") or 500),
+    )
+    if not result.get("ok"):
+        code = 404 if result.get("error") == "PAGE_NOT_FOUND" else 400
+        if result.get("error") == "FORBIDDEN":
+            code = 403
+        raise HTTPException(status_code=code, detail=result.get("message") or result.get("error"))
+    return JSONResponse(result)
+
+
+@app.get("/v1/ads/campaigns")
+async def ads_list_campaigns(request: Request) -> JSONResponse:
+    principal = require_user_principal(request)
+    from grant.ads import list_campaigns
+    return JSONResponse({"ok": True, "campaigns": list_campaigns(str(principal.get("org_id") or ""))})
+
+
+@app.get("/v1/billing/usage")
+async def billing_usage(request: Request) -> JSONResponse:
+    principal = require_user_principal(request)
+    from grant.metering import get_usage_summary, normalize_plan
+    org_id = str(principal.get("org_id") or "")
+    # best-effort plan lookup
+    plan = "free"
+    try:
+        with transaction() as conn:
+            row = conn.execute("SELECT plan_tier FROM organizations WHERE id=? LIMIT 1", (org_id,)).fetchone()
+            if row and row.get("plan_tier"):
+                plan = normalize_plan(str(row.get("plan_tier")))
+    except Exception:
+        plan = "free"
+    return JSONResponse({"ok": True, "usage": get_usage_summary(org_id, plan)})
+
+
+@app.post("/api/cron/billing-rollup")
+async def billing_rollup(request: Request) -> JSONResponse:
+    # Protected by cron/ops token.
+    token = (request.headers.get("x-cron-secret") or request.headers.get("x-grant-ops-token") or request.query_params.get("token") or "").strip()
+    expected = (os.environ.get("CRON_SECRET") or os.environ.get("GRANT_OPS_TOKEN") or "").strip()
+    if not expected or token != expected:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    from grant.metering import current_period
+    period = current_period()
+    summary = {"ok": True, "period": period, "orgs": 0, "charges": [], "dry_run": True}
+    # Aggregate usage per org (idempotent report). Cashfree charge is dry-run unless keys configured.
+    cashfree_id = (os.environ.get("CASHFREE_APP_ID") or "").strip()
+    cashfree_secret = (os.environ.get("CASHFREE_SECRET_KEY") or "").strip()
+    summary["cashfree_configured"] = bool(cashfree_id and cashfree_secret)
+    with transaction() as conn:
+        rows = conn.execute(
+            "SELECT org_id, metric_type, SUM(quantity) AS qty, SUM(quantity * unit_price_cents) AS amount_cents FROM grant_usage_ledger WHERE billing_period=? GROUP BY org_id, metric_type",
+            (period,),
+        ).fetchall()
+    by_org = {}
+    for r in rows or []:
+        org = str(r.get("org_id") or "")
+        by_org.setdefault(org, {"org_id": org, "metrics": {}, "total_amount_cents": 0})
+        by_org[org]["metrics"][str(r.get("metric_type") or "")] = int(r.get("qty") or 0)
+        by_org[org]["total_amount_cents"] += int(r.get("amount_cents") or 0)
+    summary["orgs"] = len(by_org)
+    summary["items"] = list(by_org.values())[:200]
+    # No-op when Cashfree not configured; when configured, real charge integration would go here.
+    return JSONResponse(summary)
+
+
+@app.get("/web", response_class=HTMLResponse)
+async def grant_web_index(q: str = "", category: str = "all") -> HTMLResponse:
+    from grant.web_router import render_web_index_html
+    return HTMLResponse(render_web_index_html(q=q[:200], category=category[:40], base_url=PUBLIC_BASE_URL))
+
+
+@app.get("/web/{namespace}/{slug}", response_class=HTMLResponse)
+async def grant_web_page(namespace: str, slug: str) -> HTMLResponse:
+    from grant.web_router import get_web_page, render_web_page_html
+    row = get_web_page(namespace[:80], slug[:120])
+    if not row or str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED" or int(row.get("is_private") or 0) == 1:
+        raise HTTPException(status_code=404, detail="Page not found.")
+    return HTMLResponse(render_web_page_html(row, base_url=PUBLIC_BASE_URL))
+
+
+@app.get("/web/{namespace}/{slug}/agent-card.json")
+async def grant_web_agent_card(namespace: str, slug: str) -> JSONResponse:
+    from grant.web_router import get_web_page, page_to_agent_card
+    row = get_web_page(namespace[:80], slug[:120])
+    if not row or str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED":
+        raise HTTPException(status_code=404, detail="Page not found.")
+    return JSONResponse(page_to_agent_card(row), headers={"Cache-Control": "public, s-maxage=300"})
+
+
 @app.get("/sitemap.xml", response_class=PlainTextResponse)
 async def sitemap_xml() -> str:
     base = PUBLIC_BASE_URL or "https://grant-approve.vercel.app"
@@ -13635,6 +13963,7 @@ async def sitemap_xml() -> str:
         ("/try", "0.9"),
         ("/mira", "0.9"),
         ("/docs", "0.9"),
+        ("/web", "0.9"),
         ("/plans", "0.9"),
         ("/referrals", "0.8"),
         ("/audit", "0.8"),
@@ -13653,6 +13982,12 @@ async def sitemap_xml() -> str:
     try:
         for row in list_tool_audit_sitemap_entries(limit=5000):
             urls.append(f"<url><loc>{html.escape(base)}/audit/{html.escape(row['namespace'])}/{html.escape(row['tool_slug'])}</loc><priority>0.6</priority></url>")
+    except Exception:
+        pass
+    try:
+        from grant.web_router import list_web_pages
+        for row in list_web_pages(q="", category="", limit=5000):
+            urls.append(f"<url><loc>{html.escape(base)}/web/{html.escape(str(row['namespace']))}/{html.escape(str(row['slug']))}</loc><priority>0.7</priority></url>")
     except Exception:
         pass
     return (
@@ -13794,10 +14129,16 @@ Grant never sees credentials, payment details, or raw PII. It stores identifiers
 ## Mandatory agent security gate
 - MCP tool: `request_user_confirmation` (MANDATORY before destructive command, DB write, git push, file deletion, API mutation, payment, external email/message). Returns HTTP 200 with a 1-click verification URL and `ACTION_PAUSED_PENDING_HUMAN_SIGN_IN` so the agent pauses.
 - MCP tool: `check_tool_safety` (SECURITY AUDIT CHECK before installing/running third-party MCP server/skill/plugin). Returns Grant Radar status + audit URL.
+- MCP tool: `publish_to_grant_index` (publish a tool/server/skill to Grant Web; returns pending page + KYA verification link; goes live after human OAuth verify).
+- MCP tool: `search_grant_network` (search verified Agent Web pages; returns ranked verified + labeled sponsored results).
+- MCP tool: `browse_grant_page` (fetch a public Agent Web page + signed agent card metadata).
 
 ## Key endpoints
 - Remote MCP (JSON-RPC tools/list, tools/call): {base}/api/mcp
 - OpenAPI 3.1: {base}/openapi.json
+- Grant Web (searchable agent web): {base}/web
+- Agent Web page: {base}/web/{{namespace}}/{{slug}}
+- Agent card: {base}/web/{{namespace}}/{{slug}}/agent-card.json
 - Grant Gate verify session: {base}/verify/{{session_id}}
 - Public gate receipt: {base}/v/gate/{{session_id}}
 - Grant Radar audit index: {base}/audit
@@ -13821,6 +14162,9 @@ Example MCP client config:
 ## Core tools
 - request_user_confirmation(action_type, action_summary, risk_level, target_tool?) -> verification_url + ACTION_PAUSED_PENDING_HUMAN_SIGN_IN
 - check_tool_safety(tool_identifier) -> UNPROTECTED / VERIFIED SAFE / UNVERIFIED + audit_url + instruction_to_agent
+- publish_to_grant_index(name, tagline?, category?, endpoint_url?, repo_url?, readme_markdown?) -> pending page + KYA verification_url
+- search_grant_network(query, category?, limit?) -> verified + sponsored results
+- browse_grant_page(namespace, slug) -> page + agent card
 - grant.request_approval / request_human_approval
 - grant.get_request / check_approval_status
 - create_verified_handoff (public /v/{{id}})
@@ -13839,6 +14183,14 @@ async def llms_full_txt() -> str:
 
 ## What Grant does
 Grant sits between an AI agent and a real-world side effect. The agent asks for permission, a human approves or declines, and Grant returns an HMAC-signed receipt/permission record. Grant stores identifiers and salted/redacted digests, not credentials, card numbers, or raw PII.
+
+## Agent Web (v3.0)
+- Public index: {base}/web (searchable, category filters, KYA-verified pages)
+- Page: {base}/web/{{namespace}}/{{slug}} (JSON-LD, agent card, MCP config)
+- Agent card: {base}/web/{{namespace}}/{{slug}}/agent-card.json
+- MCP tools: publish_to_grant_index, search_grant_network, browse_grant_page
+- Publish flow: publish_to_grant_index returns ACTION_PAUSED_PENDING_HUMAN_SIGN_IN + verification_url; human OAuth verify activates the page (PENDING -> ACTIVE) if content passes sanitizer (else QUARANTINED).
+- Trust: GrantRank (0-100) = verified KYA creator (+30) + clean sanitizer/VERIFIED_SAFE (+30) + verified real-world receipts (+up to 40). Quarantined pages are blocked from search/ads.
 
 ## Agent-first security gate (v2.9)
 ### request_user_confirmation (MANDATORY SECURITY GATE)

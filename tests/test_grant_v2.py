@@ -394,9 +394,11 @@ def test_v2_features_are_hard_gated_by_plan(api):
     escrow = api.post(
         "/v1/escrow/bundles", json=escrow_payload("Blocked", "v2_free"), headers=headers
     )
-    assert escrow.status_code == 403
-    assert escrow.json()["detail"]["code"] == "plan_upgrade_required"
-    assert escrow.json()["detail"]["required_tier"] == "pro"
+    assert escrow.status_code == 402
+    body = escrow.json()
+    assert body["error"] == "UPGRADE_REQUIRED"
+    assert body["required_plan"] == "builder_pro"
+    assert "$29" in body["message"]
 
     affect = api.post(
         "/v1/affect/state",

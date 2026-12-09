@@ -171,15 +171,16 @@ def test_escrow_idempotency_key_replays_original_bundle(api, anonymous_ip):
 
 def test_rewind_preview_undo_and_auto_repair_are_idempotent(api, anonymous_ip):
     preview_key = "v25-preview-" + uuid.uuid4().hex
+    auth = bearer("v25_rewind", "pro")
     first = api.post(
         "/v1/rewind/preview",
         json=rewind_payload("Rewind the demo refund"),
-        headers={"Idempotency-Key": preview_key},
+        headers={**auth, "Idempotency-Key": preview_key},
     )
     second = api.post(
         "/v1/rewind/preview",
         json=rewind_payload("Rewind the demo refund"),
-        headers={"Idempotency-Key": preview_key},
+        headers={**auth, "Idempotency-Key": preview_key},
     )
     assert first.status_code == 201
     assert second.status_code == 201
@@ -189,10 +190,10 @@ def test_rewind_preview_undo_and_auto_repair_are_idempotent(api, anonymous_ip):
 
     undo_key = "v25-undo-" + uuid.uuid4().hex
     undo = api.post(
-        f"/v1/rewind/{receipt_id}/undo", headers={"Idempotency-Key": undo_key}
+        f"/v1/rewind/{receipt_id}/undo", headers={**auth, "Idempotency-Key": undo_key}
     )
     replay = api.post(
-        f"/v1/rewind/{receipt_id}/undo", headers={"Idempotency-Key": undo_key}
+        f"/v1/rewind/{receipt_id}/undo", headers={**auth, "Idempotency-Key": undo_key}
     )
     assert undo.status_code == 201
     assert replay.status_code == 201
@@ -203,11 +204,11 @@ def test_rewind_preview_undo_and_auto_repair_are_idempotent(api, anonymous_ip):
     repair_key = "v25-repair-" + uuid.uuid4().hex
     repair = api.post(
         f"/v1/rewind/{receipt_id}/auto-repair",
-        headers={"Idempotency-Key": repair_key},
+        headers={**auth, "Idempotency-Key": repair_key},
     )
     replay = api.post(
         f"/v1/rewind/{receipt_id}/auto-repair",
-        headers={"Idempotency-Key": repair_key},
+        headers={**auth, "Idempotency-Key": repair_key},
     )
     assert repair.status_code == 201
     assert replay.json() == repair.json()
@@ -228,7 +229,7 @@ def test_rewind_preview_undo_and_auto_repair_are_idempotent(api, anonymous_ip):
 
 
 def test_rewind_never_returns_raw_arguments_or_pii(api, anonymous_ip):
-    created = api.post("/v1/rewind/preview", json=rewind_payload("Redacted undo", pii=True))
+    created = api.post("/v1/rewind/preview", json=rewind_payload("Redacted undo", pii=True), headers=bearer("v25_rewind", "pro"))
     assert created.status_code == 201
     body = created.json()
     assert "hidden-person@example.test" not in json.dumps(body)
@@ -391,12 +392,12 @@ def test_public_read_endpoints_are_cached(api):
     openapi = api.get("/openapi.json")
     assert openapi.status_code == 200
     assert openapi.headers["cache-control"].startswith("public")
-    assert openapi.json()["info"]["version"] == "2.9.0"
+    assert openapi.json()["info"]["version"] == "3.0.0"
 
     ready = api.get("/health/ready")
     assert ready.status_code == 200
     assert ready.headers["cache-control"].startswith("public")
-    assert ready.json()["api_version"] == "2.9.0"
+    assert ready.json()["api_version"] == "3.0.0"
     assert ready.json()["pool"]["max"] >= 0
 
     spec = api.post("/v1/robotics/verify-offline-spec")
@@ -423,9 +424,9 @@ def test_v25_metadata_and_mcp_tools_are_published(api):
 
     root = Path(__file__).resolve().parents[1]
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "2.9.0"
+    assert server["version"] == "3.0.0"
     assert len(server["description"]) <= 100
-    assert 'version = "2.9.0"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "3.0.0"' in (root / "pyproject.toml").read_text(encoding="utf-8")
 
     listing = api.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     tools = {tool["name"] for tool in listing.json()["result"]["tools"]}

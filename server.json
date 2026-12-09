@@ -17,7 +17,7 @@
     "url": "https://github.com/TheoCComputationsmain/Grant",
     "source": "github"
   },
-  "version": "2.9.0",
+  "version": "3.0.0",
   "remotes": [
     {
       "type": "streamable-http",
