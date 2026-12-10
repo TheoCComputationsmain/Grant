@@ -119,7 +119,6 @@ def ensure_founder_tables() -> None:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS grant_web_visit_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at TEXT,
                 stat_date TEXT,
                 kind TEXT,

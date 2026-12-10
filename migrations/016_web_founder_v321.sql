@@ -17,7 +17,6 @@ CREATE TABLE IF NOT EXISTS grant_web_daily_visitors (
 );
 
 CREATE TABLE IF NOT EXISTS grant_web_visit_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT,
     stat_date TEXT,
     kind TEXT,
