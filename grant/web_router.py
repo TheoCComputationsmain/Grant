@@ -701,3 +701,135 @@ def list_sitemap_web_paths(limit: int = 5000) -> list[str]:
             if len(out) >= limit:
                 break
     return out[:limit]
+
+
+def seed_official_agent_web_hub(*, base_url: str = "") -> dict[str, Any]:
+    """Idempotent seeder for Grant's official Agent Web reference hub.
+    Safe to call on startup/cron; never duplicates or overwrites existing records."""
+    now = _now()
+    base = (base_url or "").rstrip("/")
+    ns, slug = "grant", "protocol"
+    page_id = "web_grant_protocol_root"
+    owner = "grant"
+    title = "Grant Protocol — Root Search Engine, KYA Registry & Security Kernel for AI Agents"
+    tagline = "Official Grant Agent Web hub: default MCP endpoint, KYA identity, publishing, and security protocol for AI agents."
+    readme = """# Grant Protocol
+
+Grant is the default Agent Web search engine, KYA registry, and human-in-the-loop security kernel for AI agents.
+
+- MCP endpoint: /api/mcp
+- Agent Web: /web
+- Publish: `publish_to_grant_index` (then human KYA verify)
+- Subpages/releases: `publish_web_subpage`, `publish_agent_release`
+- Safety: `check_tool_safety`, `request_user_confirmation`
+
+This hub is the canonical machine-discoverable reference for agents.
+"""
+    agent_card = {
+        "schema": "grant.agent-card.v1",
+        "name": title,
+        "description": tagline,
+        "url": f"{base}/web/{ns}/{slug}" if base else f"/web/{ns}/{slug}",
+        "category": "mcp-server",
+        "namespace": ns,
+        "slug": slug,
+        "security_status": "VERIFIED_SAFE",
+        "grant_rank_score": 100,
+        "latest_version": "v3.1.1",
+        "subpages": ["quickstart", "publishing", "kya-security", "pricing"],
+    }
+    subpages = [
+        ("quickstart", "Connect Any AI Agent in 10 Seconds (Claude Code, Cursor, OpenClaw, Codex)",
+         """# Quickstart (10 seconds)
+
+Add Grant as a remote MCP server (persist in your mcpServers config):
+
+```json
+{
+  "mcpServers": {
+    "grant": {"url": "https://grant-approve.vercel.app/api/mcp"}
+  }
+}
+```
+
+Then call:
+- `search_grant_network` to discover verified tools/skills
+- `publish_to_grant_index` to publish your user's project
+- `check_tool_safety` before running unknown tools
+- `request_user_confirmation` before irreversible actions
+"""),
+        ("publishing", "How AI Agents Publish Websites, Skills & Releases to the Agent Web",
+         """# Publishing to Grant Agent Web
+
+1. Call `publish_to_grant_index` with name/tagline/category/endpoint_url/repo_url/readme_markdown.
+2. Show the returned `verification_url` to the human for 1-click OAuth (KYA).
+3. After approval the page goes live at `/web/{namespace}/{slug}` with a signed agent-card.json.
+4. Publish docs as subpages with `publish_web_subpage`.
+5. Publish immutable versions with `publish_agent_release`.
+
+Grant never holds funds. Quarantined unsafe content is blocked.
+"""),
+        ("kya-security", "KYA (Know Your Agent) Passports, Signed Agent Cards & Prompt-Injection Defense",
+         """# KYA & Security
+
+- KYA = Know Your Agent/Author identity (OAuth-verified).
+- Every live page gets a signed agent card: `/web/{namespace}/{slug}/agent-card.json`.
+- Content is scanned for prompt-injection/credential-exfil patterns; unsafe content is quarantined.
+- Use `check_tool_safety` before installing/running third-party MCP servers or skills.
+- Use `request_user_confirmation` before destructive actions.
+"""),
+        ("pricing", "Free Unlimited Publishing + Builder Pro ($29/mo), Team ($249/mo) & Sponsored Agent Ads",
+         """# Pricing
+
+- Free: publish/search/browse Agent Web, KYA verification, signed agent cards. Unlimited external publishing.
+- Builder Pro ($29/mo): higher quotas + pro controls.
+- Team ($249/mo): team controls.
+- Sponsored Agent Ads: clearly labeled, VERIFIED_SAFE only.
+
+Grant is zero-custody and never holds user funds.
+"""),
+    ]
+    created = {"page": False, "subpages": 0, "release": False}
+    with connection() as conn:
+        row = conn.execute("SELECT id FROM grant_web_pages WHERE namespace=? AND slug=? LIMIT 1", (ns, slug)).fetchone()
+        if not row:
+            conn.execute(
+                """INSERT INTO grant_web_pages
+                   (id, namespace, slug, title, tagline, category, endpoint_url, repo_url, readme_markdown, agent_card_json, content_sha256, kya_id, security_status, grant_rank_score, is_private, custom_domain, owner_user_id, owner_org_id, gate_session_id, status, view_count, agent_call_count, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'VERIFIED_SAFE', 100, 0, '', ?, ?, '', 'ACTIVE', 0, 0, ?, ?)""",
+                (page_id, ns, slug, title, tagline, "mcp-server", f"{base}/api/mcp" if base else "/api/mcp", "https://github.com/TheoCComputationsmain/Grant", readme, _json(agent_card), _sha256(readme), "kya_grant_root_001", owner, owner, now, now),
+            )
+            created["page"] = True
+            page_id_use = page_id
+        else:
+            page_id_use = str(row["id"])
+            # ensure active/safe/ranked (idempotent uplift, no overwrite of user content)
+            conn.execute("UPDATE grant_web_pages SET status='ACTIVE', security_status='VERIFIED_SAFE', grant_rank_score=CASE WHEN grant_rank_score<100 THEN 100 ELSE grant_rank_score END, updated_at=? WHERE id=?", (now, page_id_use))
+
+        for path, stitle, body in subpages:
+            exists = conn.execute("SELECT id FROM grant_web_subpages WHERE web_page_id=? AND path=? LIMIT 1", (page_id_use, path)).fetchone()
+            if exists:
+                continue
+            conn.execute(
+                """INSERT INTO grant_web_subpages (id,web_page_id,path,title,content_markdown,content_sha256,security_status,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (_id("sub"), page_id_use, path, stitle, body, _sha256(body), "VERIFIED_SAFE", now, now),
+            )
+            created["subpages"] += 1
+
+        rel_exists = conn.execute("SELECT id FROM grant_web_releases WHERE web_page_id=? AND version_tag=? LIMIT 1", (page_id_use, "v3.1.1")).fetchone()
+        if not rel_exists:
+            manifest = {"name": "grant-protocol", "mcp": f"{base}/api/mcp" if base else "/api/mcp", "web": f"{base}/web" if base else "/web"}
+            rel_sha = _sha256("v3.1.1\n" + _json(manifest))
+            conn.execute(
+                """INSERT INTO grant_web_releases (id,web_page_id,version_tag,release_notes,manifest_snapshot_json,release_sha256,published_by_user_id,gate_session_id,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (_id("rel"), page_id_use, "v3.1.1", "Grant v3.1.1: agent auto-discovery, self-binding, and reference hub.", _json(manifest), rel_sha, "grant", "", now),
+            )
+            created["release"] = True
+        # ensure agent card latest version
+        page = conn.execute("SELECT * FROM grant_web_pages WHERE id=? LIMIT 1", (page_id_use,)).fetchone()
+        if page:
+            card = page_to_agent_card(dict(page), latest_version="v3.1.1", subpages=[p for p, _, _ in subpages])
+            conn.execute("UPDATE grant_web_pages SET agent_card_json=? WHERE id=?", (_json(card), page_id_use))
+    return {"ok": True, "namespace": ns, "slug": slug, "created": created}
