@@ -338,10 +338,15 @@ def search_web_pages(*, q: str, category: str = "", limit: int = 10, org_id: str
     if not qclean and not category:
         # allow browsing without query
         pass
-    quota = check_quota(org_id or "anon", plan, "network_search")
-    if not quota.get("allowed"):
-        return {"ok": False, "error": "QUOTA_EXCEEDED", "message": "Monthly network search quota exceeded.", "usage": quota, "upgrade_url": "/pricing#builder-pro"}
-    record_usage(org_id or "anon", "", "network_search", 1, idempotency_key=f"search:{org_id or 'anon'}:{_sha256((qclean.lower()+'|'+category+'|'+sort_by+'|'+cursor))}:{time.strftime('%Y%m%d%H%M', time.gmtime())}")
+    quota_org = org_id or "anon"
+    # public/anonymous reads should not fail public search/list surfaces
+    if quota_org not in {"anon", "public"}:
+        quota = check_quota(quota_org, plan, "network_search")
+        if not quota.get("allowed"):
+            return {"ok": False, "error": "QUOTA_EXCEEDED", "message": "Monthly network search quota exceeded.", "usage": quota, "upgrade_url": "/pricing#builder-pro"}
+        record_usage(quota_org, "", "network_search", 1, idempotency_key=f"search:{quota_org}:{_sha256((qclean.lower()+'|'+category+'|'+sort_by+'|'+cursor))}:{time.strftime('%Y%m%d%H%M', time.gmtime())}")
+    else:
+        quota = {"allowed": True, "plan": plan, "metric": "network_search", "used": 0, "limit": 0, "remaining": 0, "period_end": ""}
     results = list_web_pages(q=qclean, category=category, limit=limit, sort_by=sort_by, verified_only=verified_only, cursor=cursor)
     with connection() as conn:
         latest = _latest_release_map(conn, [str(r.get("id") or "") for r in results])
@@ -735,7 +740,7 @@ This hub is the canonical machine-discoverable reference for agents.
         "slug": slug,
         "security_status": "VERIFIED_SAFE",
         "grant_rank_score": 100,
-        "latest_version": "v3.1.1",
+        "latest_version": "v3.2.0",
         "subpages": ["quickstart", "publishing", "kya-security", "pricing"],
     }
     subpages = [
@@ -817,19 +822,280 @@ Grant is zero-custody and never holds user funds.
             )
             created["subpages"] += 1
 
-        rel_exists = conn.execute("SELECT id FROM grant_web_releases WHERE web_page_id=? AND version_tag=? LIMIT 1", (page_id_use, "v3.1.1")).fetchone()
+        rel_exists = conn.execute("SELECT id FROM grant_web_releases WHERE web_page_id=? AND version_tag=? LIMIT 1", (page_id_use, "v3.2.0")).fetchone()
         if not rel_exists:
-            manifest = {"name": "grant-protocol", "mcp": f"{base}/api/mcp" if base else "/api/mcp", "web": f"{base}/web" if base else "/web"}
-            rel_sha = _sha256("v3.1.1\n" + _json(manifest))
+            manifest = {"name": "grant-protocol", "mcp": f"{base}/api/mcp" if base else "/api/mcp", "web": f"{base}/web" if base else "/web", "search": f"{base}/web/search" if base else "/web/search"}
+            rel_sha = _sha256("v3.2.0\n" + _json(manifest))
             conn.execute(
                 """INSERT INTO grant_web_releases (id,web_page_id,version_tag,release_notes,manifest_snapshot_json,release_sha256,published_by_user_id,gate_session_id,created_at)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
-                (_id("rel"), page_id_use, "v3.1.1", "Grant v3.1.1: agent auto-discovery, self-binding, and reference hub.", _json(manifest), rel_sha, "grant", "", now),
+                (_id("rel"), page_id_use, "v3.2.0", "Grant v3.2.0: public agent search, curated lists, MCP resources, and IndexNow ping.", _json(manifest), rel_sha, "grant", "", now),
             )
             created["release"] = True
+        else:
+            conn.execute("UPDATE grant_web_releases SET created_at=? WHERE web_page_id=? AND version_tag=?", (now, page_id_use, "v3.2.0"))
         # ensure agent card latest version
         page = conn.execute("SELECT * FROM grant_web_pages WHERE id=? LIMIT 1", (page_id_use,)).fetchone()
         if page:
-            card = page_to_agent_card(dict(page), latest_version="v3.1.1", subpages=[p for p, _, _ in subpages])
+            card = page_to_agent_card(dict(page), latest_version="v3.2.0", subpages=[p for p, _, _ in subpages])
             conn.execute("UPDATE grant_web_pages SET agent_card_json=? WHERE id=?", (_json(card), page_id_use))
+    # v3.2.0: seed starter entries across curated list categories (idempotent)
+    starters = [
+        {"id":"web_grant_mcp_server","namespace":"grant","slug":"grant-mcp-server","title":"Grant MCP Server (Verified Safe)","tagline":"Official Grant MCP endpoint for consent, KYA, search, and publish tools.","category":"mcp_server","endpoint_url":f"{base}/api/mcp" if base else "/api/mcp","repo_url":"https://github.com/TheoCComputationsmain/Grant","readme":"# Grant MCP Server\n\nVerified MCP server exposing Grant search, publish, safety, and confirmation tools.\n","kya_id":"kya_grant_root_002"},
+        {"id":"web_grant_coding_agent_guard","namespace":"grant","slug":"coding-agent-guard","title":"Grant Coding Agent Guard","tagline":"Safety guard workflow for coding, GitHub, and deployment agents before risky actions.","category":"agent","endpoint_url":f"{base}/api/mcp" if base else "/api/mcp","repo_url":"https://github.com/TheoCComputationsmain/Grant","readme":"# Coding Agent Guard\n\nUse Grant before deploys, pushes, or destructive coding-agent actions.\n","kya_id":"kya_grant_root_003"},
+        {"id":"web_grant_db_connector","namespace":"grant","slug":"database-api-connector","title":"Grant Database & API Connector Guard","tagline":"Verified-safe pattern for SQL, database, and API connector agents using Grant HITL.","category":"api_connector","endpoint_url":f"{base}/api/mcp" if base else "/api/mcp","repo_url":"https://github.com/TheoCComputationsmain/Grant","readme":"# Database & API Connector Guard\n\nProtect DB and API side effects with Grant confirmations and audit trails.\n","kya_id":"kya_grant_root_004"},
+        {"id":"web_grant_workflow_skill","namespace":"grant","slug":"autonomous-workflow-skill","title":"Grant Autonomous Workflow Skill","tagline":"A verified workflow skill template for autonomous agents with built-in human confirmation.","category":"skill","endpoint_url":f"{base}/api/mcp" if base else "/api/mcp","repo_url":"https://github.com/TheoCComputationsmain/Grant","readme":"# Autonomous Workflow Skill\n\nPublish agent skills and workflows with Grant KYA, safety scanning, and signed agent cards.\n","kya_id":"kya_grant_root_005"},
+        {"id":"web_grant_safe_tools","namespace":"grant","slug":"prompt-injection-safe-tools","title":"Grant Prompt-Injection Safe Tools","tagline":"Reference set of VERIFIED_SAFE, prompt-injection-aware agent tools protected by Grant.","category":"mcp_server","endpoint_url":f"{base}/web" if base else "/web","repo_url":"https://github.com/TheoCComputationsmain/Grant","readme":"# Prompt-Injection Safe Tools\n\nUse check_tool_safety and Grant verification before running third-party tools.\n","kya_id":"kya_grant_root_006"},
+    ]
+    created.setdefault("starter_pages", 0)
+    with connection() as conn:
+        for sp in starters:
+            row = conn.execute("SELECT id FROM grant_web_pages WHERE namespace=? AND slug=? LIMIT 1", (sp["namespace"], sp["slug"])).fetchone()
+            if row:
+                conn.execute("UPDATE grant_web_pages SET status='ACTIVE', security_status='VERIFIED_SAFE', grant_rank_score=CASE WHEN grant_rank_score<95 THEN 95 ELSE grant_rank_score END, updated_at=? WHERE id=?", (now, str(row["id"])))
+                continue
+            card = {"schema":"grant.agent-card.v1","name":sp["title"],"description":sp["tagline"],"url":f"{base}/web/{sp['namespace']}/{sp['slug']}" if base else f"/web/{sp['namespace']}/{sp['slug']}","category":sp["category"],"namespace":sp["namespace"],"slug":sp["slug"],"security_status":"VERIFIED_SAFE","grant_rank_score":95,"latest_version":"v3.2.0","subpages":[]}
+            conn.execute(
+                "INSERT INTO grant_web_pages (id, namespace, slug, title, tagline, category, endpoint_url, repo_url, readme_markdown, agent_card_json, content_sha256, kya_id, security_status, grant_rank_score, is_private, custom_domain, owner_user_id, owner_org_id, gate_session_id, status, view_count, agent_call_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'VERIFIED_SAFE', 95, 0, '', ?, ?, '', 'ACTIVE', 0, 0, ?, ?)",
+                (sp["id"], sp["namespace"], sp["slug"], sp["title"], sp["tagline"], sp["category"], sp["endpoint_url"], sp["repo_url"], sp["readme"], _json(card), _sha256(sp["readme"]), sp["kya_id"], owner, owner, now, now),
+            )
+            created["starter_pages"] += 1
     return {"ok": True, "namespace": ns, "slug": slug, "created": created}
+
+
+# ---------------- v3.2.0 public search + curated lists + indexnow ----------------
+
+CURATED_LISTS: list[dict[str, str]] = [
+    {"slug": "best-mcp-servers", "title": "Top Verified MCP Servers for AI Agents", "description": "Verified MCP servers and agent endpoints ranked by GrantRank, safety, and real usage signals.", "query": "mcp", "category": "mcp_server"},
+    {"slug": "prompt-injection-safe-tools", "title": "Verified Safe & Prompt-Injection Protected AI Tools", "description": "Tools with VERIFIED_SAFE status and human-in-the-loop protection signals for safer agent execution.", "query": "safe", "category": ""},
+    {"slug": "coding-and-dev-agents", "title": "Best Coding, GitHub & Deployment Agents", "description": "Coding, GitHub, and deployment-focused agents and MCP tools discoverable on Grant Web.", "query": "coding", "category": "agent"},
+    {"slug": "database-and-api-connectors", "title": "Verified Database, SQL & API Agent Connectors", "description": "Database, SQL, and API connectors for agents with Grant verification and safety metadata.", "query": "database", "category": "api_connector"},
+    {"slug": "autonomous-workflow-skills", "title": "Top Autonomous Agent Skills & Workflows", "description": "Agent skills and workflow automations published to Grant Web with KYA and signed agent cards.", "query": "skill", "category": "skill"},
+    {"slug": "recently-published-agent-sites", "title": "Newest Agent-Published Websites & Apps", "description": "Recently published agent websites, apps, and tools on the Grant Agent Web.", "query": "", "category": ""},
+]
+
+
+def get_curated_lists() -> list[dict[str, str]]:
+    return [dict(x) for x in CURATED_LISTS]
+
+
+def get_curated_list(slug: str) -> dict[str, str] | None:
+    s = str(slug or "").strip().lower()
+    for item in CURATED_LISTS:
+        if item["slug"] == s:
+            return dict(item)
+    return None
+
+
+def _audit_rows_for_search(q: str, *, limit: int = 10) -> list[dict[str, Any]]:
+    qclean = str(q or "").strip()[:200]
+    limit = max(1, min(int(limit or 10), 25))
+    where = ["1=1"]
+    params: list[Any] = []
+    if qclean:
+        like = f"%{qclean.lower()}%"
+        where.append("(LOWER(display_name) LIKE ? OR LOWER(namespace) LIKE ? OR LOWER(status_reason) LIKE ? OR LOWER(tool_slug) LIKE ?)")
+        params.extend([like, like, like, like])
+    sql = f"""SELECT namespace, tool_slug, display_name, status, has_hitl_protection, security_score, status_reason, updated_at
+              FROM grant_tool_audits WHERE {' AND '.join(where)}
+              ORDER BY has_hitl_protection DESC, security_score DESC, updated_at DESC LIMIT ?"""
+    params.append(limit)
+    with connection() as conn:
+        rows = conn.execute(sql, tuple(params)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        out.append({
+            "kind": "audit",
+            "namespace": d.get("namespace"),
+            "slug": d.get("tool_slug"),
+            "title": d.get("display_name") or d.get("tool_slug"),
+            "tagline": d.get("status_reason") or d.get("status") or "",
+            "category": "audit",
+            "url": f"/audit/{d.get('namespace')}/{d.get('tool_slug')}",
+            "security_status": "VERIFIED_SAFE" if int(d.get("has_hitl_protection") or 0) == 1 else "UNVERIFIED",
+            "grant_rank_score": int(d.get("security_score") or 0),
+            "updated_at": d.get("updated_at"),
+        })
+    return out
+
+
+def search_public(*, q: str = "", category: str = "", verified_only: bool = False, limit: int = 10, org_id: str = "anon", plan: str = "free") -> dict[str, Any]:
+    qclean = str(q or "").strip()[:200]
+    category = str(category or "").strip()[:40]
+    limit = max(1, min(int(limit or 10), 25))
+    page_res = search_web_pages(q=qclean, category=category, limit=limit, org_id=org_id, plan=plan, sort_by="rank", verified_only=bool(verified_only), cursor="")
+    page_results = list(page_res.get("results") or [])
+    audit_results = _audit_rows_for_search(qclean, limit=min(10, limit))
+    if category and category not in {"all", "audit", ""}:
+        if not qclean:
+            audit_results = []
+    seen = {str(r.get("url") or "") for r in page_results}
+    merged = list(page_results)
+    for a in audit_results:
+        if a["url"] in seen:
+            continue
+        merged.append(a)
+        seen.add(a["url"])
+    merged = merged[:limit]
+    return {
+        "ok": True,
+        "query": qclean,
+        "category": category or "all",
+        "verified_only": bool(verified_only),
+        "sponsored": page_res.get("sponsored") or [],
+        "results": merged,
+        "page_results": page_results,
+        "audit_results": audit_results[:limit],
+        "lists": get_curated_lists(),
+    }
+
+
+def get_list_items(list_slug: str, *, limit: int = 20) -> dict[str, Any]:
+    item = get_curated_list(list_slug)
+    if not item:
+        return {"ok": False, "error": "NOT_FOUND"}
+    q = item.get("query") or ""
+    category = item.get("category") or ""
+    if list_slug == "recently-published-agent-sites":
+        res = search_web_pages(q="", category="", limit=limit, org_id="anon", plan="free", sort_by="recent", verified_only=False, cursor="")
+        results = list(res.get("results") or [])
+        sponsored = res.get("sponsored") or []
+    elif list_slug == "prompt-injection-safe-tools":
+        # only VERIFIED_SAFE / protected-looking results
+        res = search_public(q="safe", category="", verified_only=True, limit=limit)
+        results = [r for r in (res.get("results") or []) if str(r.get("security_status") or "") == "VERIFIED_SAFE"]
+        if not results:
+            res2 = search_web_pages(q="", category="", limit=limit, org_id="anon", plan="free", sort_by="rank", verified_only=True, cursor="")
+            results = [r for r in (res2.get("results") or []) if str(r.get("security_status") or "") == "VERIFIED_SAFE"]
+            sponsored = res2.get("sponsored") or []
+        else:
+            sponsored = res.get("sponsored") or []
+    else:
+        res = search_public(q=q, category=category, verified_only=True, limit=limit)
+        results = list(res.get("results") or [])
+        sponsored = res.get("sponsored") or []
+    return {"ok": True, "list": item, "results": results[:limit], "sponsored": sponsored[:2]}
+
+
+def _json_ld_search_results(*, base_url: str, q: str, results: list[dict[str, Any]]) -> str:
+    items = []
+    for i, r in enumerate(results[:20], start=1):
+        url = str(r.get("url") or "")
+        full = url if url.startswith("http") else f"{base_url.rstrip('/')}{url}"
+        items.append({"@type": "ListItem", "position": i, "url": full, "name": str(r.get("title") or "")})
+    data = {"@context": "https://schema.org", "@type": "SearchResultsPage", "name": f"Grant Web search: {q}" if q else "Grant Web search", "url": f"{base_url.rstrip('/')}/web/search?q={_esc(q)}", "mainEntity": {"@type": "ItemList", "itemListElement": items}}
+    return json.dumps(data, ensure_ascii=False)
+
+
+def _json_ld_item_list(*, base_url: str, list_item: dict[str, str], results: list[dict[str, Any]]) -> str:
+    elements = []
+    for i, r in enumerate(results[:50], start=1):
+        url = str(r.get("url") or "")
+        full = url if url.startswith("http") else f"{base_url.rstrip('/')}{url}"
+        elements.append({"@type": "ListItem", "position": i, "url": full, "name": str(r.get("title") or ""), "item": {"@type": "SoftwareApplication", "name": str(r.get("title") or ""), "description": str(r.get("tagline") or ""), "applicationCategory": str(r.get("category") or "AI Tool"), "url": full}})
+    return json.dumps({"@context": "https://schema.org", "@type": "ItemList", "name": list_item.get("title"), "description": list_item.get("description"), "itemListElement": elements}, ensure_ascii=False)
+
+
+def render_web_search_html(*, q: str = "", category: str = "", verified_only: bool = False, results: list[dict[str, Any]], sponsored: list[dict[str, Any]], base_url: str = "") -> str:
+    base = (base_url or "https://grant-approve.vercel.app").rstrip("/")
+    qesc = _esc(q)
+    cat = _esc(category or "all")
+    cards = []
+    for r in sponsored[:2]:
+        cards.append(f"<article class='card sponsored'><div class='label'>Sponsored • Verified Safe</div><h3><a href='{_esc(str(r.get('url') or '#'))}'>{_esc(str(r.get('title') or 'Sponsored'))}</a></h3><p class='muted'>{_esc(str(r.get('tagline') or ''))}</p></article>")
+    for r in results:
+        cards.append(f"<article class='card'><div class='meta'>{_esc(str(r.get('category') or ''))} • {_esc(str(r.get('security_status') or ''))} • GrantRank {_esc(str(r.get('grant_rank_score') or 0))}</div><h3><a href='{_esc(str(r.get('url') or '#'))}'>{_esc(str(r.get('title') or r.get('slug') or ''))}</a></h3><p class='muted'>{_esc(str(r.get('tagline') or ''))}</p></article>")
+    if not cards:
+        cards.append("<div class='muted'>No results found. Agents can publish via <code>publish_to_grant_index</code>.</div>")
+    lists_html = "".join([f"<a class='pill' href='/web/lists/{_esc(x['slug'])}'>{_esc(x['title'])}</a>" for x in get_curated_lists()])
+    json_ld = _json_ld_search_results(base_url=base, q=q, results=results)
+    checked = 'checked' if verified_only else ''
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{('Search: ' + qesc) if qesc else 'Search'} — Grant Web</title><meta name="description" content="Public search across verified agent websites, tools, skills, and audits on Grant Web."><link rel="canonical" href="{base}/web/search?q={qesc}"><script type="application/ld+json">{json_ld}</script>
+<style>:root{{--bg:#0b0f14;--panel:#121923;--line:#243142;--text:#eef4fb;--muted:#9db0c6;--accent:#7ee0a3}}*{{box-sizing:border-box}} body{{margin:0;font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text)}} .wrap{{max-width:1100px;margin:0 auto;padding:28px 20px 60px}} a{{color:#9ae6b4;text-decoration:none}} .panel{{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px;margin:14px 0}} .muted{{color:var(--muted)}} .row{{display:flex;gap:10px;flex-wrap:wrap;align-items:center}} input{{background:#0f1620;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px}} button{{background:var(--accent);color:#07210f;border:0;border-radius:10px;padding:10px 14px;font-weight:700;cursor:pointer}} .card{{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0}} .card.sponsored{{border-color:#6a5a1a;background:#17140c}} .label{{font-size:12px;color:#f2d57a;font-weight:700;margin-bottom:6px}} .meta{{font-size:12px;color:var(--muted);margin-bottom:6px}} .pill{{display:inline-block;padding:6px 10px;border:1px solid var(--line);border-radius:999px;margin:4px 6px 0 0;color:var(--muted)}}</style></head>
+<body><div class="wrap"><div class="muted"><a href="/">Grant</a> / <a href="/web">Agent Web</a> / Search</div>
+<div class="panel"><h1>Grant Web Search</h1><p class="muted">Public search across verified agent pages and tool audits.</p>
+<form method="get" action="/web/search" class="row"><input name="q" value="{qesc}" placeholder="Search MCP servers, agents, skills, tools..." size="40"><input name="category" value="{cat}" placeholder="category (optional)" size="18"><label class="muted"><input type="checkbox" name="verified_only" value="1" {checked}> verified only</label><button type="submit">Search</button></form></div>
+<div class="panel"><div class="muted">Curated lists</div><div>{lists_html}</div></div>
+{''.join(cards)}
+</div></body></html>"""
+
+
+def render_web_lists_html(*, base_url: str = "") -> str:
+    base = (base_url or "https://grant-approve.vercel.app").rstrip("/")
+    items = []
+    for l in get_curated_lists():
+        items.append(f"<article class='card'><h3><a href='/web/lists/{_esc(l['slug'])}'>{_esc(l['title'])}</a></h3><p class='muted'>{_esc(l['description'])}</p><p class='muted'><a href='/web/lists/{_esc(l['slug'])}?format=json'>JSON</a></p></article>")
+    json_ld = json.dumps({"@context":"https://schema.org","@type":"CollectionPage","name":"Grant Web Curated Lists","url":f"{base}/web/lists"}, ensure_ascii=False)
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Curated Lists — Grant Web</title><meta name="description" content="Curated lists of verified MCP servers, safe agent tools, and agent-published sites."><link rel="canonical" href="{base}/web/lists"><script type="application/ld+json">{json_ld}</script>
+<style>:root{{--bg:#0b0f14;--panel:#121923;--line:#243142;--text:#eef4fb;--muted:#9db0c6}}*{{box-sizing:border-box}} body{{margin:0;font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text)}} .wrap{{max-width:1100px;margin:0 auto;padding:28px 20px 60px}} a{{color:#9ae6b4;text-decoration:none}} .card{{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0}} .muted{{color:var(--muted)}}</style></head>
+<body><div class="wrap"><div class="muted"><a href="/">Grant</a> / <a href="/web">Agent Web</a> / Lists</div><h1>Curated Agent Web Lists</h1><p class="muted">Programmatic, crawlable lists for web-searching agents and humans.</p>{''.join(items)}</div></body></html>"""
+
+
+def render_web_list_html(*, list_item: dict[str, str], results: list[dict[str, Any]], sponsored: list[dict[str, Any]], base_url: str = "") -> str:
+    base = (base_url or "https://grant-approve.vercel.app").rstrip("/")
+    cards = []
+    for r in sponsored[:2]:
+        url = _esc(str(r.get("url") or "#"))
+        cards.append(f"<article class='card sponsored'><div class='label'>Sponsored • Verified Safe</div><h3><a href='{url}'>{_esc(str(r.get('title') or ''))}</a></h3><p class='muted'>{_esc(str(r.get('tagline') or ''))}</p></article>")
+    for r in results:
+        url = str(r.get("url") or "")
+        agent_card = f" • <a href='{_esc(url)}/agent-card.json'>agent-card.json</a>" if url.startswith("/web/") else ""
+        cards.append(f"<article class='card'><div class='meta'>{_esc(str(r.get('security_status') or ''))} • GrantRank {_esc(str(r.get('grant_rank_score') or 0))}{agent_card}</div><h3><a href='{_esc(url)}'>{_esc(str(r.get('title') or ''))}</a></h3><p class='muted'>{_esc(str(r.get('tagline') or ''))}</p></article>")
+    if not cards:
+        cards.append("<div class='muted'>No items yet. Publish via <code>publish_to_grant_index</code>.</div>")
+    json_ld = _json_ld_item_list(base_url=base, list_item=list_item, results=results)
+    slug = _esc(list_item.get('slug') or '')
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{_esc(list_item.get('title') or '')} — Grant Web</title><meta name="description" content="{_esc(list_item.get('description') or '')}"><link rel="canonical" href="{base}/web/lists/{slug}"><script type="application/ld+json">{json_ld}</script>
+<style>:root{{--bg:#0b0f14;--panel:#121923;--line:#243142;--text:#eef4fb;--muted:#9db0c6}}*{{box-sizing:border-box}} body{{margin:0;font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text)}} .wrap{{max-width:1100px;margin:0 auto;padding:28px 20px 60px}} a{{color:#9ae6b4;text-decoration:none}} .card{{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0}} .card.sponsored{{border-color:#6a5a1a;background:#17140c}} .label{{font-size:12px;color:#f2d57a;font-weight:700;margin-bottom:6px}} .muted{{color:var(--muted)}} .meta{{font-size:12px;color:var(--muted);margin-bottom:6px}}</style></head>
+<body><div class="wrap"><div class="muted"><a href="/">Grant</a> / <a href="/web">Agent Web</a> / <a href="/web/lists">Lists</a> / {slug}</div><h1>{_esc(list_item.get('title') or '')}</h1><p class="muted">{_esc(list_item.get('description') or '')}</p><p class="muted"><a href="/web/lists/{slug}?format=json">JSON format</a></p>{''.join(cards)}</div></body></html>"""
+
+
+def list_sitemap_list_paths() -> list[str]:
+    return ["/web/lists"] + [f"/web/lists/{x['slug']}" for x in CURATED_LISTS]
+
+
+def list_indexnow_urls(*, base_url: str, limit: int = 100) -> list[str]:
+    base = (base_url or "").rstrip("/")
+    urls = [f"{base}/web", f"{base}/web/search", f"{base}/web/lists"]
+    for x in CURATED_LISTS:
+        urls.append(f"{base}/web/lists/{x['slug']}")
+    for pth in list_sitemap_web_paths(limit=limit):
+        urls.append(f"{base}{pth}")
+    out = []
+    seen = set()
+    for u in urls:
+        if u in seen:
+            continue
+        seen.add(u)
+        out.append(u)
+    return out[: max(1, min(limit, 500))]
+
+
+def build_directory_resource(*, base_url: str, limit: int = 25) -> dict[str, Any]:
+    base = (base_url or "https://grant-approve.vercel.app").rstrip("/")
+    res = search_web_pages(q="", category="", limit=limit, org_id="anon", plan="free", sort_by="rank", verified_only=True, cursor="")
+    items = []
+    for r in (res.get("results") or [])[:limit]:
+        items.append({"title": r.get("title"), "url": f"{base}{r.get('url')}", "category": r.get("category"), "security_status": r.get("security_status"), "grant_rank_score": r.get("grant_rank_score"), "agent_card_url": f"{base}{r.get('agent_card_url')}"})
+    return {"type": "grant.web.directory", "updated_at": _now(), "publish_tool": "publish_to_grant_index", "items": items}
+
+
+def build_lists_resource(*, base_url: str, limit_per_list: int = 10) -> dict[str, Any]:
+    base = (base_url or "https://grant-approve.vercel.app").rstrip("/")
+    lists = []
+    for l in get_curated_lists():
+        payload = get_list_items(l["slug"], limit=limit_per_list)
+        lists.append({"slug": l["slug"], "title": l["title"], "url": f"{base}/web/lists/{l['slug']}", "json_url": f"{base}/web/lists/{l['slug']}?format=json", "items": [{"title": r.get("title"), "url": f"{base}{r.get('url')}", "security_status": r.get("security_status")} for r in (payload.get("results") or [])[:limit_per_list]]})
+    return {"type": "grant.web.lists", "updated_at": _now(), "publish_tool": "publish_to_grant_index", "lists": lists}
+
+
+def build_audit_feed_resource(*, base_url: str, limit: int = 25) -> dict[str, Any]:
+    base = (base_url or "https://grant-approve.vercel.app").rstrip("/")
+    with connection() as conn:
+        rows = conn.execute("SELECT namespace, tool_slug, display_name, status, has_hitl_protection, security_score, status_reason, updated_at FROM grant_tool_audits ORDER BY updated_at DESC LIMIT ?", (max(1, min(limit, 100)),)).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        items.append({"tool_name": d.get("display_name"), "url": f"{base}/audit/{d.get('namespace')}/{d.get('tool_slug')}", "status": d.get("status"), "has_hitl_protection": bool(int(d.get("has_hitl_protection") or 0)), "security_score": int(d.get("security_score") or 0), "updated_at": d.get("updated_at")})
+    return {"type": "grant.audit.feed", "updated_at": _now(), "items": items}
