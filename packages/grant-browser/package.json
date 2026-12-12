@@ -1,6 +1,6 @@
 {
   "name": "grant-browser",
-  "version": "3.3.0",
+  "version": "3.3.1",
   "description": "Grant Agent-Native Browser CLI (stdio MCP proxy + installer)",
   "license": "Apache-2.0",
   "bin": {

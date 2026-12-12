@@ -243,7 +243,7 @@ def test_openapi_and_docs_and_surfaces_highlight_grant_gate(api):
     oas = api.get("/openapi.json")
     assert oas.status_code == 200
     doc = oas.json()
-    assert doc["info"]["version"] == "3.3.0"
+    assert doc["info"]["version"] == "3.3.1"
     assert "/v1/verified-handoffs" in doc["paths"]
     assert "/v1/verified-handoffs/{handoff_id}/counter-sign" in doc["paths"]
 

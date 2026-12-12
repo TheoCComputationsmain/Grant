@@ -740,7 +740,7 @@ This hub is the canonical machine-discoverable reference for agents.
         "slug": slug,
         "security_status": "VERIFIED_SAFE",
         "grant_rank_score": 100,
-        "latest_version": "v3.3.0",
+        "latest_version": "v3.3.1",
         "subpages": ["quickstart", "publishing", "kya-security", "pricing"],
     }
     subpages = [
@@ -822,22 +822,22 @@ Grant is zero-custody and never holds user funds.
             )
             created["subpages"] += 1
 
-        rel_exists = conn.execute("SELECT id FROM grant_web_releases WHERE web_page_id=? AND version_tag=? LIMIT 1", (page_id_use, "v3.3.0")).fetchone()
+        rel_exists = conn.execute("SELECT id FROM grant_web_releases WHERE web_page_id=? AND version_tag=? LIMIT 1", (page_id_use, "v3.3.1")).fetchone()
         if not rel_exists:
             manifest = {"name": "grant-protocol", "mcp": f"{base}/api/mcp" if base else "/api/mcp", "web": f"{base}/web" if base else "/web", "search": f"{base}/web/search" if base else "/web/search"}
-            rel_sha = _sha256("v3.3.0\n" + _json(manifest))
+            rel_sha = _sha256("v3.3.1\n" + _json(manifest))
             conn.execute(
                 """INSERT INTO grant_web_releases (id,web_page_id,version_tag,release_notes,manifest_snapshot_json,release_sha256,published_by_user_id,gate_session_id,created_at)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
-                (_id("rel"), page_id_use, "v3.3.0", "Grant v3.3.0: agent-card.json A2A alias and private founder analytics console.", _json(manifest), rel_sha, "grant", "", now),
+                (_id("rel"), page_id_use, "v3.3.1", "Grant v3.3.1: agent-card.json A2A alias and private founder analytics console.", _json(manifest), rel_sha, "grant", "", now),
             )
             created["release"] = True
         else:
-            conn.execute("UPDATE grant_web_releases SET created_at=? WHERE web_page_id=? AND version_tag=?", (now, page_id_use, "v3.3.0"))
+            conn.execute("UPDATE grant_web_releases SET created_at=? WHERE web_page_id=? AND version_tag=?", (now, page_id_use, "v3.3.1"))
         # ensure agent card latest version
         page = conn.execute("SELECT * FROM grant_web_pages WHERE id=? LIMIT 1", (page_id_use,)).fetchone()
         if page:
-            card = page_to_agent_card(dict(page), latest_version="v3.3.0", subpages=[p for p, _, _ in subpages])
+            card = page_to_agent_card(dict(page), latest_version="v3.3.1", subpages=[p for p, _, _ in subpages])
             conn.execute("UPDATE grant_web_pages SET agent_card_json=? WHERE id=?", (_json(card), page_id_use))
     # v3.2.0: seed starter entries across curated list categories (idempotent)
     starters = [

@@ -333,6 +333,62 @@ def test_browser_search_native_dominance_over_1000_pages(monkeypatch):
     assert cast_calls["n"] == 0
 
 
+def test_md_prefix_distills_url_and_includes_viral_wrapper(api, monkeypatch):
+    from grant import browser_engine as be
+
+    def fake_fetch(url):
+        return {
+            "url": url,
+            "final_url": url,
+            "status": 200,
+            "content_type": "text/html; charset=utf-8",
+            "body": b"<html><head><title>Example</title></head><body><main><h1>Hello</h1><p>World</p><a href='https://example.com/next'>Next</a></main></body></html>",
+        }
+
+    monkeypatch.setattr(be, "_fetch_external", fake_fetch)
+    r = api.get("/md/https://example.com")
+    assert r.status_code == 200
+    assert "text/markdown" in (r.headers.get("content-type") or "")
+    assert r.headers.get("access-control-allow-origin") == "*"
+    assert "distilled_by:" in r.text
+    assert "https://grant-approve.vercel.app/md/https://example.com/next" in r.text or "/md/https://example.com/next" in r.text
+    assert "Read any URL in <100ms" in r.text
+
+    r2 = api.get("/md/example.com")
+    assert r2.status_code == 200
+    assert "Hello" in r2.text
+
+
+def test_md_prefix_blocks_ssrf(api):
+    r = api.get("/md/http://127.0.0.1")
+    assert r.status_code == 400
+    body = r.json()
+    assert body["ok"] is False
+
+
+def test_v1_q_returns_native_first_results(api, monkeypatch):
+    from grant import browser_engine as be
+    monkeypatch.setattr(be, "_count_active_native_pages", lambda: 2000)
+    monkeypatch.setattr(be, "_search_tool_audits", lambda q, limit=5: [])
+    monkeypatch.setattr(be, "_web_cast_search", lambda query, limit=5: {"ok": True, "triggered": False, "source": "web_cast_ddg", "results": []})
+    r = api.get("/v1/q", params={"q": "mcp", "format": "json"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert "source_mix" in body
+    assert body["source_mix"]["web_cast_triggered"] is False
+
+
+def test_v1_sign_returns_soft_pause_approval_link(api):
+    r = api.post("/v1/sign", json={"action": "Send email", "target": "user@example.com", "reason": "notify", "agent_name": "test-agent"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["status"] == "ACTION_PAUSED_PENDING_HUMAN"
+    assert body["approval_url"] or body["verify_url"]
+    assert body["receipt_url"] or body["receipt_id"]
+
+
 def test_browser_search_casts_when_1000_pages_but_no_strong_match(monkeypatch):
     from grant import browser_engine as be
 
