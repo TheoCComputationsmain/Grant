@@ -41,7 +41,7 @@ def test_well_known_discovery_endpoints(api):
     assert mcp["links"]["agent_card"].endswith("/.well-known/agent.json")
     agent = api.get("/.well-known/agent.json").json()
     assert agent["mcp_endpoint"].endswith("/api/mcp")
-    assert agent["latest_version"] == "v3.2.1"
+    assert agent["latest_version"] == "v3.3.0"
 
 
 def test_discovery_link_headers(api):
@@ -140,7 +140,7 @@ def test_seed_official_agent_web_hub_idempotent_and_live(api):
     card = api.get("/web/grant/protocol/agent-card.json")
     assert card.status_code == 200
     body = card.json()
-    assert body.get("latest_version") == "v3.2.1"
+    assert body.get("latest_version") == "v3.3.0"
     assert body.get("security_status") == "VERIFIED_SAFE"
     assert body.get("namespace") == "grant"
     assert body.get("slug") == "protocol"
@@ -150,7 +150,7 @@ def test_seed_official_agent_web_hub_idempotent_and_live(api):
     with connection() as conn:
         n = conn.execute("SELECT COUNT(*) AS n FROM grant_web_pages WHERE namespace=? AND slug=?", ("grant", "protocol")).fetchone()["n"]
         s = conn.execute("SELECT COUNT(*) AS n FROM grant_web_subpages WHERE web_page_id=(SELECT id FROM grant_web_pages WHERE namespace=? AND slug=? LIMIT 1)", ("grant", "protocol")).fetchone()["n"]
-        r = conn.execute("SELECT COUNT(*) AS n FROM grant_web_releases WHERE web_page_id=(SELECT id FROM grant_web_pages WHERE namespace=? AND slug=? LIMIT 1) AND version_tag=?", ("grant", "protocol", "v3.2.1")).fetchone()["n"]
+        r = conn.execute("SELECT COUNT(*) AS n FROM grant_web_releases WHERE web_page_id=(SELECT id FROM grant_web_pages WHERE namespace=? AND slug=? LIMIT 1) AND version_tag=?", ("grant", "protocol", "v3.3.0")).fetchone()["n"]
     assert int(n) == 1
     assert int(s) >= 4
     assert int(r) == 1

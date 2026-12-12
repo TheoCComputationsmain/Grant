@@ -164,12 +164,13 @@ def classify_visit(path: str, user_agent: str, query: str = "") -> dict[str, Any
     ua = (user_agent or "")
     is_agent = is_agent_user_agent(ua)
     is_mcp = p.startswith("/api/mcp")
+    is_browser_api = p.startswith("/v1/browser/")
     is_well_known = p.startswith("/.well-known/")
     is_llms = p in {"/llms.txt", "/llms-full.txt"}
     is_agent_card = p.endswith("/agent-card.json") or p == "/.well-known/agent-card.json"
     is_json = "format=json" in (query or "").lower()
     is_search = p.startswith("/web/search") or p.startswith("/web/lists")
-    agent_visit = is_agent or is_mcp or is_well_known or is_llms or is_agent_card or (is_search and is_json)
+    agent_visit = is_agent or is_mcp or is_browser_api or is_well_known or is_llms or is_agent_card or (is_search and is_json)
     agent_search = is_search and (is_agent or is_json or is_mcp)
     human_page_view = (not agent_visit) and (p == "/" or p.startswith("/web") or p.startswith("/docs") or p.startswith("/pricing") or p.startswith("/audit") or p.startswith("/try"))
     return {

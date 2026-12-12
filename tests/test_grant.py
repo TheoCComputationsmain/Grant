@@ -1978,6 +1978,9 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         "publish_to_grant_index",
         "publish_web_subpage",
         "publish_agent_release",
+        "browser_home",
+        "browser_open",
+        "browser_act",
         "search_grant_network",
         "browse_grant_page",
         "create_escrow_bundle",
@@ -1995,7 +1998,8 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
 
     for tool in listing["result"]["tools"]:
         properties = tool["inputSchema"]["properties"]
-        assert properties, tool["name"]
+        if tool["name"] not in {"browser_home"}:
+            assert properties, tool["name"]
         for prop, definition in properties.items():
             description = definition.get("description")
             assert isinstance(description, str) and len(description) >= 40, (
@@ -2010,6 +2014,7 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
             "publish_to_grant_index",
             "publish_web_subpage",
             "publish_agent_release",
+            "browser_act",
             "create_escrow_bundle",
             "request_affect_state",
             "mint_subagent_delegation",
