@@ -14887,6 +14887,11 @@ def _normalize_md_target_url(raw: str) -> str:
     value = str(raw or "").strip()
     if not value:
         raise ValueError("url is required.")
+    # Repair edge-normalized forms like https:/example.com (missing one slash)
+    if value.startswith("https:/") and not value.startswith("https://"):
+        value = "https://" + value[len("https:/"):].lstrip("/")
+    elif value.startswith("http:/") and not value.startswith("http://"):
+        value = "http://" + value[len("http:/"):].lstrip("/")
     # allow full URLs; if scheme missing, default to https
     if "://" not in value:
         value = "https://" + value.lstrip("/")
