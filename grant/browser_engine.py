@@ -687,7 +687,7 @@ def _count_active_native_pages() -> int:
     try:
         from grant.db import connection
         with connection() as conn:
-            row = conn.execute("SELECT COUNT(*) AS n FROM grant_web_pages WHERE status = 'active'").fetchone()
+            row = conn.execute("SELECT COUNT(*) AS n FROM grant_web_pages WHERE UPPER(status) = 'ACTIVE'").fetchone()
             if row is None:
                 return 0
             try:
