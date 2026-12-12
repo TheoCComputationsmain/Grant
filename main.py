@@ -11176,6 +11176,21 @@ MCP_BROWSER_OPEN_TOOL = {
     },
 }
 
+MCP_BROWSER_SEARCH_TOOL = {
+    "name": "browser_search",
+    "description": "Native-first adaptive Grant search for agents. Queries Grant Web pages + tool audits first; adaptively falls back to SSRF-hardened Web-Cast only when native coverage is weak, and returns source_mix (native/cast dominance) so native results win as the index grows.",
+    "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Search query (tool name, capability, problem, or keyword)."},
+            "category": {"type": "string", "maxLength": 60, "description": "Optional category filter (mcp-server, skill, api, agent, tool, website)."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10, "description": "Max native results to return (1-20). Used before adaptive web-cast fallback is considered."},
+        },
+        "required": ["query"],
+    },
+}
+
 MCP_BROWSER_ACT_TOOL = {
     "name": "browser_act",
     "description": "Safely submit a form or trigger an external browser action through Grant's human consent gate. Does NOT execute blindly: returns a 200 OK soft-pause with a 1-click verification link (request_user_confirmation) and attaches KYA/passport context once approved.",
@@ -11206,6 +11221,7 @@ MCP_TOOLS = (
     MCP_PUBLISH_AGENT_RELEASE_TOOL,
     MCP_BROWSER_HOME_TOOL,
     MCP_BROWSER_OPEN_TOOL,
+    MCP_BROWSER_SEARCH_TOOL,
     MCP_BROWSER_ACT_TOOL,
     MCP_ESCROW_TOOL,
     MCP_AFFECT_TOOL,
@@ -12959,6 +12975,19 @@ async def mcp(http_request: Request) -> Response:
             from grant.browser_engine import open_browser_url
             content = open_browser_url("grant://home")
             content["grant_protocol"] = {"transport": "mcp", "tool": "browser_home", "home": "grant://home"}
+        elif tool_name == "browser_search":
+            from grant.browser_engine import browser_search
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return mcp_error(mcp_id, -32602, "query is required.")
+            category = str(args.get("category") or "").strip()
+            limit = args.get("limit") or 10
+            try:
+                limit = int(limit)
+            except Exception:
+                limit = 10
+            content = browser_search(query, category=category, limit=limit)
+            content["grant_protocol"] = {"transport": "mcp", "tool": "browser_search", "url": content.get("url")}
         elif tool_name == "browser_open":
             from grant.browser_engine import open_browser_url
             url = str(args.get("url") or "grant://home").strip()
@@ -14423,7 +14452,7 @@ async def well_known_mcp() -> JSONResponse:
         "description": "Grant is the default Agent Web search engine, KYA registry, and human-in-the-loop security kernel for AI agents.",
         "mcp": {"endpoint": f"{base}/api/mcp", "transport": "streamable-http"},
         "agent_web": {"home": f"{base}/web", "search": f"{base}/web", "publish_tool": "publish_to_grant_index"},
-        "browser": {"home": f"{base}/browser", "open_api": f"{base}/v1/browser/open", "protocol": "grant://home", "tools": ["browser_home", "browser_open", "browser_act"]},
+        "browser": {"home": f"{base}/browser", "open_api": f"{base}/v1/browser/open", "protocol": "grant://home", "tools": ["browser_home", "browser_open", "browser_search", "browser_act"]},
         "docs": {"llms": f"{base}/llms.txt", "llms_full": f"{base}/llms-full.txt", "openapi": f"{base}/openapi.json", "quickstart": f"{base}/web/grant/protocol/p/quickstart"},
         "install": {
             "mcpServers": {"grant": {"url": f"{base}/api/mcp"}}
@@ -14451,7 +14480,7 @@ async def well_known_agent() -> JSONResponse:
         "browser_api": f"{base}/v1/browser/open",
         "security_status": "VERIFIED_SAFE",
         "latest_version": "v3.3.0",
-        "capabilities": ["search_grant_network", "publish_to_grant_index", "publish_web_subpage", "publish_agent_release", "check_tool_safety", "request_user_confirmation", "browser_home", "browser_open", "browser_act"],
+        "capabilities": ["search_grant_network", "publish_to_grant_index", "publish_web_subpage", "publish_agent_release", "check_tool_safety", "request_user_confirmation", "browser_home", "browser_open", "browser_search", "browser_act"],
         "discovery": {
             "mcp": f"{base}/.well-known/mcp.json",
             "llms": f"{base}/llms.txt",

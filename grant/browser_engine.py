@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import ipaddress
 import json
+import os
 import re
 import socket
 import time
@@ -586,23 +587,7 @@ def resolve_grant_uri(uri: str, *, base_url: str = "") -> dict[str, Any]:
     if host == "search":
         query = str((q.get("q") or [""])[0] or "")
         category = str((q.get("category") or [""])[0] or "")
-        result = search_web_pages(q=query, category=category, limit=10, org_id="anon", plan="free", sort_by="rank", verified_only=False, cursor="")
-        lines = [f"# Grant Search", "", f"Query: `{_md_escape(query)}`" + (f"  Category: `{_md_escape(category)}`" if category else ""), ""]
-        links = []
-        for r in (result.get("results") or [])[:20]:
-            ns = r.get("namespace"); slug = r.get("slug")
-            uri_item = f"grant://{ns}/{slug}"
-            label = _md_escape(r.get("title") or f"{ns}/{slug}")
-            lines.append(f"- [{label}]({uri_item}) — {_md_escape(r.get('security_status') or '')} · {_md_escape(r.get('category') or '')}")
-            links.append({"n": len(links) + 1, "text": label, "url": uri_item, "status": r.get("security_status")})
-        if not links:
-            lines.append("No results.")
-        md = "\n".join(lines)
-        return {"ok": True, "type": "grant_search", "url": parts["raw"], "title": "Grant Search", "query": query, "category": category,
-                "markdown": md, "numbered_links": links, "numbered_links_markdown": "\n".join([f"[{l['n']}] {l['text']} -> {l['url']}" for l in links]),
-                "forms": [], "forms_markdown": "", "prompt_injection_shield": "ACTIVE",
-                "metrics": {"latency_ms": int((time.perf_counter() - started) * 1000), "raw_bytes": 0, "distilled_bytes": len(md.encode('utf-8')), "estimated_tokens_saved": 0, "compression_ratio": 0.0, "savings_percent": 0.0},
-                "results": (result.get("results") or [])[:20], "rendered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        return browser_search(query, category=category, limit=10)
 
     # LISTS
     if host == "lists" and path in {"", "/"}:
@@ -695,6 +680,279 @@ def resolve_grant_uri(uri: str, *, base_url: str = "") -> dict[str, Any]:
             "metrics": {"latency_ms": int((time.perf_counter() - started) * 1000), "raw_bytes": 0, "distilled_bytes": len(md.encode('utf-8')), "estimated_tokens_saved": 0, "compression_ratio": 0.0, "savings_percent": 0.0},
             "page": {"namespace": namespace, "slug": slug, "security_status": page.get("security_status"), "kya_id": page.get("kya_id"), "latest_version": ((page.get("releases") or [{}])[0].get("version_tag") if page.get("releases") else None)},
             "rendered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+
+
+def _count_active_native_pages() -> int:
+    try:
+        from grant.db import connection
+        with connection() as conn:
+            row = conn.execute("SELECT COUNT(*) AS n FROM grant_web_pages WHERE status = 'active'").fetchone()
+            if row is None:
+                return 0
+            try:
+                return int(row["n"] or 0)
+            except Exception:
+                return int(row[0] or 0)
+    except Exception:
+        return 0
+
+
+def _native_strong_match_count(results: list[dict[str, Any]]) -> int:
+    n = 0
+    for r in results:
+        try:
+            score = float(r.get("grant_rank_score") or 0)
+        except Exception:
+            score = 0.0
+        if score >= 50:
+            n += 1
+    return n
+
+
+def _search_tool_audits(query: str, *, limit: int = 5) -> list[dict[str, Any]]:
+    q = str(query or "").strip().lower()
+    if not q:
+        return []
+    try:
+        from grant.db import connection
+        like = f"%{q}%"
+        with connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT tool_slug, canonical_name, display_name, description, repo_url, homepage_url, registry_url, security_score, status
+                FROM grant_tool_audits
+                WHERE LOWER(COALESCE(canonical_name,'')) LIKE ?
+                   OR LOWER(COALESCE(display_name,'')) LIKE ?
+                   OR LOWER(COALESCE(description,'')) LIKE ?
+                   OR LOWER(COALESCE(tool_slug,'')) LIKE ?
+                ORDER BY COALESCE(security_score,0) DESC, updated_at DESC
+                LIMIT ?
+                """,
+                (like, like, like, like, max(1, min(limit, 10))),
+            ).fetchall()
+    except Exception:
+        return []
+    out = []
+    for row in rows or []:
+        try:
+            d = dict(row)
+        except Exception:
+            d = {"tool_slug": row[0], "canonical_name": row[1], "display_name": row[2], "description": row[3]}
+        slug = str(d.get("tool_slug") or d.get("canonical_name") or "").strip()
+        name = str(d.get("display_name") or d.get("canonical_name") or slug).strip()
+        if not slug and not name:
+            continue
+        out.append({
+            "type": "tool_audit",
+            "title": name,
+            "slug": slug,
+            "description": str(d.get("description") or "")[:240],
+            "url": d.get("homepage_url") or d.get("repo_url") or d.get("registry_url") or "",
+            "security_score": d.get("security_score"),
+            "status": d.get("status"),
+            "source": "native_tool_audit",
+        })
+    return out
+
+
+def _extract_ddg_results(html_text: str, *, limit: int = 5) -> list[dict[str, Any]]:
+    # lightweight parser for DuckDuckGo HTML/lite result pages
+    results: list[dict[str, Any]] = []
+    # capture result links and snippets
+    link_re = re.compile(r'<a[^>]+class="[^"]*(?:result__a|result-link)[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.I | re.S)
+    snippet_re = re.compile(r'<(?:a|div|td)[^>]+class="[^"]*(?:result__snippet|result-snippet)[^"]*"[^>]*>(.*?)</(?:a|div|td)>', re.I | re.S)
+    links = link_re.findall(html_text or "")
+    snippets = snippet_re.findall(html_text or "")
+    for i, (href, title_html) in enumerate(links[: max(1, limit * 2)]):
+        title = _normalize_markdown(re.sub(r"<[^>]+>", " ", html.unescape(title_html or "")))
+        url = html.unescape(str(href or "").strip())
+        # DDG sometimes uses redirect links like /l/?uddg=<encoded>
+        if url.startswith("//"):
+            url = "https:" + url
+        if "uddg=" in url:
+            try:
+                qs = parse_qs(urlparse(url).query)
+                uddg = (qs.get("uddg") or [""])[0]
+                if uddg:
+                    url = unquote(uddg)
+            except Exception:
+                pass
+        safe = _safe_link(url)
+        if not safe or not title:
+            continue
+        snippet_html = snippets[i] if i < len(snippets) else ""
+        snippet = _normalize_markdown(re.sub(r"<[^>]+>", " ", html.unescape(snippet_html)))[:280]
+        # sanitize title/snippet
+        t_scan = scan_content(title)
+        s_scan = scan_content(snippet)
+        if t_scan.get("quarantined"):
+            continue
+        if s_scan.get("quarantined"):
+            snippet = ""
+        results.append({
+            "title": title[:160],
+            "url": safe,
+            "snippet": snippet,
+            "source": "web_cast",
+            "instruction_to_agent": "If this result is useful, verify it and publish a native Grant Web page via publish_to_grant_index so future agents get an instant grant:// hit.",
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
+
+def _web_cast_search(query: str, *, limit: int = 5) -> dict[str, Any]:
+    q = str(query or "").strip()
+    if not q:
+        return {"ok": True, "results": [], "source": "web_cast", "triggered": False}
+    # optional remote headless hook
+    hook = str(os.environ.get("GRANT_HEADLESS_CAST_URL") or "").strip()
+    if hook:
+        target = hook + ("&" if "?" in hook else "?") + "q=" + quote(q)
+        try:
+            fetched = _fetch_external(target)
+            body = (fetched.get("body") or b"").decode("utf-8", errors="replace")
+            # expect JSON array/object or HTML; try JSON first
+            try:
+                payload = json.loads(body)
+                items = payload.get("results") if isinstance(payload, dict) else payload
+                out = []
+                for it in (items or [])[:limit]:
+                    if not isinstance(it, dict):
+                        continue
+                    url = _safe_link(str(it.get("url") or ""))
+                    title = _normalize_markdown(str(it.get("title") or ""))
+                    snippet = _normalize_markdown(str(it.get("snippet") or ""))
+                    if not url or not title or scan_content(title).get("quarantined"):
+                        continue
+                    if scan_content(snippet).get("quarantined"):
+                        snippet = ""
+                    out.append({"title": title[:160], "url": url, "snippet": snippet[:280], "source": "web_cast", "instruction_to_agent": "If this result is useful, verify it and publish a native Grant Web page via publish_to_grant_index so future agents get an instant grant:// hit."})
+                return {"ok": True, "results": out, "source": "web_cast_hook", "triggered": True}
+            except Exception:
+                results = _extract_ddg_results(body, limit=limit)
+                return {"ok": True, "results": results, "source": "web_cast_hook_html", "triggered": True}
+        except Exception:
+            # fall back to DDG lite/html fetch below
+            pass
+
+    # lightweight DDG HTML endpoint
+    ddg_url = "https://html.duckduckgo.com/html/?q=" + quote(q)
+    try:
+        fetched = _fetch_external(ddg_url)
+        body = (fetched.get("body") or b"").decode("utf-8", errors="replace")
+        results = _extract_ddg_results(body, limit=limit)
+        return {"ok": True, "results": results, "source": "web_cast_ddg", "triggered": True}
+    except Exception as e:
+        return {"ok": False, "results": [], "source": "web_cast_ddg", "triggered": True, "error": str(e)[:200]}
+
+
+def browser_search(query: str, *, category: str = "", limit: int = 10) -> dict[str, Any]:
+    started = time.perf_counter()
+    q = str(query or "").strip()
+    cat = str(category or "").strip()
+    lim = max(1, min(int(limit or 10), 20))
+    # native search first
+    from grant.web_router import search_web_pages
+    native = search_web_pages(q=q, category=cat, limit=lim, org_id="anon", plan="free", sort_by="rank", verified_only=False, cursor="")
+    native_results = list((native.get("results") or []))[:lim]
+    audit_results = _search_tool_audits(q, limit=min(5, lim))
+    native_count = len(native_results)
+    strong_native = _native_strong_match_count(native_results)
+    total_native_pages = _count_active_native_pages()
+
+    # adaptive threshold
+    if total_native_pages < 100:
+        trigger_cast = strong_native < 3
+        threshold_rule = "lt_100_native_pages:cast_when_strong_matches_lt_3"
+    elif total_native_pages < 1000:
+        trigger_cast = strong_native < 2
+        threshold_rule = "100_to_999_native_pages:cast_when_strong_matches_lt_2"
+    else:
+        trigger_cast = strong_native == 0
+        threshold_rule = "1000_plus_native_pages:cast_when_strong_matches_eq_0"
+
+    cast_payload = {"ok": True, "results": [], "source": "web_cast", "triggered": False}
+    if trigger_cast and q:
+        cast_payload = _web_cast_search(q, limit=min(5, lim))
+
+    cast_results = list(cast_payload.get("results") or []) if cast_payload.get("triggered") else []
+    cast_count = len(cast_results)
+    total = native_count + cast_count
+    native_dominance_pct = round((native_count / total) * 100.0, 2) if total else 100.0
+
+    lines = [f"# Grant Search", "", f"Query: `{_md_escape(q)}`" + (f"  Category: `{_md_escape(cat)}`" if cat else ""), ""]
+    lines.append(f"Native results: {native_count} (strong>=50: {strong_native}) | Web-Cast: {cast_count} | Native dominance: {native_dominance_pct}%")
+    lines.append("")
+    links: list[dict[str, Any]] = []
+    if native_results:
+        lines.append("## Native Grant Web Results")
+        for r in native_results:
+            ns = r.get("namespace"); slug = r.get("slug")
+            uri_item = f"grant://{ns}/{slug}"
+            label = _md_escape(r.get("title") or f"{ns}/{slug}")
+            score = r.get("grant_rank_score")
+            lines.append(f"- [{label}]({uri_item}) — {_md_escape(r.get('security_status') or '')} · rank {score} · native")
+            links.append({"n": len(links) + 1, "text": label, "url": uri_item, "source": "native", "grant_rank_score": score})
+    if audit_results:
+        lines.append("")
+        lines.append("## Native Tool Audit Results")
+        for a in audit_results:
+            label = _md_escape(a.get("title") or a.get("slug") or "tool")
+            url = a.get("url") or ""
+            lines.append(f"- {label} — audit status {_md_escape(str(a.get('status') or ''))} · score {a.get('security_score')} · native_audit")
+            if url:
+                safe = _safe_link(str(url))
+                if safe:
+                    links.append({"n": len(links) + 1, "text": label, "url": safe, "source": "native_tool_audit"})
+    if cast_results:
+        lines.append("")
+        lines.append("## Web-Cast Fallback (verify & publish to Grant)")
+        for c in cast_results:
+            label = _md_escape(c.get("title") or c.get("url") or "result")
+            url = str(c.get("url") or "")
+            snippet = _md_escape(c.get("snippet") or "")
+            lines.append(f"- [{label}]({url}) — web_cast")
+            if snippet:
+                lines.append(f"  - {snippet[:200]}")
+            lines.append(f"  - instruction_to_agent: {c.get('instruction_to_agent')}")
+            links.append({"n": len(links) + 1, "text": label, "url": url, "source": "web_cast"})
+    if not native_results and not audit_results and not cast_results:
+        lines.append("No results.")
+
+    md = "\n".join(lines)
+    return {
+        "ok": True,
+        "type": "grant_search",
+        "url": f"grant://search?q={quote(q)}" + (f"&category={quote(cat)}" if cat else ""),
+        "title": "Grant Search",
+        "query": q,
+        "category": cat,
+        "markdown": md,
+        "numbered_links": links,
+        "numbered_links_markdown": "\n".join([f"[{l['n']}] {l['text']} -> {l['url']}" for l in links[:30]]),
+        "forms": [],
+        "forms_markdown": "",
+        "prompt_injection_shield": "ACTIVE",
+        "metrics": {"latency_ms": int((time.perf_counter() - started) * 1000), "raw_bytes": 0, "distilled_bytes": len(md.encode('utf-8')), "estimated_tokens_saved": 0, "compression_ratio": 0.0, "savings_percent": 0.0},
+        "results": native_results,
+        "native_tool_audits": audit_results,
+        "web_cast_results": cast_results,
+        "source_mix": {
+            "native_count": native_count,
+            "native_tool_audit_count": len(audit_results),
+            "cast_count": cast_count,
+            "total_native_pages": total_native_pages,
+            "strong_native_matches": strong_native,
+            "threshold_rule": threshold_rule,
+            "native_dominance_pct": native_dominance_pct,
+            "web_cast_triggered": bool(cast_payload.get("triggered")),
+            "web_cast_source": cast_payload.get("source"),
+        },
+        "rendered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
 
 
 def open_browser_url(url: str, *, mode: str = "markdown") -> dict[str, Any]:

@@ -1980,6 +1980,7 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         "publish_agent_release",
         "browser_home",
         "browser_open",
+        "browser_search",
         "browser_act",
         "search_grant_network",
         "browse_grant_page",
