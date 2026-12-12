@@ -1,0 +1,35 @@
+{
+  "name": "grant-fetch",
+  "version": "1.0.0",
+  "description": "Zero-dependency MCP server that fetches any URL as clean, prompt-injection-safe Markdown and searches the web via Grant Browser.",
+  "license": "MIT",
+  "type": "commonjs",
+  "bin": {
+    "grant-fetch": "./bin/grant-fetch.js"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "mcp-server-fetch",
+    "fetch",
+    "markdown",
+    "web-search",
+    "ai-agents",
+    "claude-code",
+    "cursor",
+    "grant-browser"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TheoCComputationsmain/Grant.git",
+    "directory": "packages/grant-fetch"
+  }
+}

@@ -414,3 +414,54 @@ def test_browser_search_casts_when_1000_pages_but_no_strong_match(monkeypatch):
     assert r["source_mix"]["cast_count"] == 1
     assert r["source_mix"]["native_count"] == 1
     assert r["source_mix"]["native_dominance_pct"] == 50.0
+
+
+def test_grant_fetch_install_dry_run():
+    root = Path(__file__).resolve().parents[1]
+    script = root / "packages" / "grant-fetch" / "bin" / "grant-fetch.js"
+    r = subprocess.run(["node", str(script), "install", "--dry-run"], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    assert data["ok"] is True
+    assert data["mode"] == "dry-run"
+    assert data["server"]["fetch"]["command"] == "npx"
+    assert data["server"]["fetch"]["args"] == ["-y", "grant-fetch"]
+    names = [x["target"] for x in data["results"]]
+    for expected in ["Claude Code", "Cursor", "Windsurf", "OpenClaw", "Codex"]:
+        assert expected in names
+
+
+def test_grant_fetch_mcp_tools_list():
+    root = Path(__file__).resolve().parents[1]
+    script = root / "packages" / "grant-fetch" / "bin" / "grant-fetch.js"
+    proc = subprocess.Popen(["node", str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}
+        list_msg = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+        proc.stdin.write(json.dumps(init) + "\n")
+        proc.stdin.write(json.dumps(list_msg) + "\n")
+        proc.stdin.flush()
+        # read lines until we get id 2
+        out = None
+        for _ in range(10):
+            line = proc.stdout.readline()
+            if not line:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            if msg.get("id") == 2:
+                out = msg
+                break
+        assert out is not None, "no tools/list response"
+        tools = out["result"]["tools"]
+        names = [t["name"] for t in tools]
+        assert "fetch_url" in names
+        assert "web_search" in names
+    finally:
+        proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
