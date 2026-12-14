@@ -29,13 +29,15 @@ def test_well_known_agent_card_json_alias(api):
     assert r.status_code == 200
     assert r.headers.get("access-control-allow-origin") == "*"
     body = r.json()
-    assert body.get("name") == "Grant Protocol"
+    assert body.get("name") == "Grant Execution Mesh"
     assert body.get("schema") == "grant.agent-card.v1"
     assert body.get("mcp_endpoint") == "https://grant.test/api/mcp"
+    assert body.get("mesh_index") == "https://grant.test/v1/fn"
     # alias should match agent.json
     r2 = api.get("/.well-known/agent.json")
     assert r2.status_code == 200
     assert r2.json().get("mcp_endpoint") == body.get("mcp_endpoint")
+    assert r2.json().get("mesh_index") == body.get("mesh_index")
 
 
 def test_founder_console_auth_valid_invalid_and_logout(api):

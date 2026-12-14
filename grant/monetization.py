@@ -77,9 +77,27 @@ def ensure_tables() -> None:
                 PRIMARY KEY (kya_id, window_date)
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS grant_kya_referrals (
+                referrer_kya_id TEXT NOT NULL,
+                referred_kya_id TEXT PRIMARY KEY,
+                bonus_quota_granted INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS grant_referral_daily_caps (
+                referrer_kya_id TEXT NOT NULL,
+                window_date TEXT NOT NULL,
+                granted_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (referrer_kya_id, window_date)
+            )
+        """)
 
     # additive columns (safe if already exist)
     col_stmts = [
+        "ALTER TABLE grant_credit_wallets ADD COLUMN bonus_daily_quota INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE grant_mesh_functions ADD COLUMN is_verified_merchant BOOLEAN NOT NULL DEFAULT FALSE",
         "ALTER TABLE grant_mesh_functions ADD COLUMN merchant_kya_id TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE grant_mesh_functions ADD COLUMN priority_score INTEGER NOT NULL DEFAULT 0",
@@ -118,9 +136,10 @@ def get_wallet(kya_id: str) -> dict[str, Any]:
     kid = str(kya_id or "").strip() or "kya_anon"
     with transaction() as conn:
         _ensure_wallet(conn, kid)
-        row = conn.execute("SELECT kya_id, balance_paise, tier, updated_at FROM grant_credit_wallets WHERE kya_id=?", (kid,)).fetchone()
-    d = dict(row) if row else {"kya_id": kid, "balance_paise": 0, "tier": "free"}
+        row = conn.execute("SELECT kya_id, balance_paise, tier, bonus_daily_quota, updated_at FROM grant_credit_wallets WHERE kya_id=?", (kid,)).fetchone()
+    d = dict(row) if row else {"kya_id": kid, "balance_paise": 0, "tier": "free", "bonus_daily_quota": 0}
     d["balance_paise"] = int(d.get("balance_paise") or 0)
+    d["bonus_daily_quota"] = int(d.get("bonus_daily_quota") or 0)
     return d
 
 
@@ -165,6 +184,46 @@ def credit_wallet(*, kya_id: str, amount_paise: int, event_id: str, cf_order_id:
         row = conn.execute("SELECT balance_paise, tier FROM grant_credit_wallets WHERE kya_id=?", (kid,)).fetchone()
     bal = int((row["balance_paise"] if row else 0) or 0)
     return {"ok": True, "credited": bool(amt > 0), "duplicate": False, "event_id": eid, "kya_id": kid, "balance_paise": bal}
+
+
+REFERRAL_BONUS_QUOTA = int(os.environ.get("GRANT_REFERRAL_BONUS_QUOTA", "50") or "50")
+REFERRAL_DAILY_CAP = int(os.environ.get("GRANT_REFERRAL_DAILY_CAP", "5000") or "5000")
+
+
+def record_referral(*, referrer_kya_id: str, referred_kya_id: str) -> dict[str, Any]:
+    """Idempotent referral attribution. Credits +50 bonus daily burst requests to referrer once per unique referred KYA."""
+    ensure_tables()
+    referrer = str(referrer_kya_id or "").strip()[:120]
+    referred = str(referred_kya_id or "").strip()[:120]
+    if not referrer or not referred or referrer == referred:
+        return {"ok": False, "credited": False, "reason": "invalid_or_self"}
+    if not referrer.startswith("kya_"):
+        return {"ok": False, "credited": False, "reason": "invalid_referrer"}
+    now = _now()
+    day = _today()
+    with transaction() as conn:
+        _ensure_wallet(conn, referrer)
+        _ensure_wallet(conn, referred)
+        existing = conn.execute("SELECT referred_kya_id FROM grant_kya_referrals WHERE referred_kya_id=?", (referred,)).fetchone()
+        if existing:
+            return {"ok": True, "credited": False, "duplicate": True, "referrer_kya_id": referrer, "referred_kya_id": referred}
+        conn.execute("INSERT INTO grant_referral_daily_caps (referrer_kya_id, window_date, granted_count, updated_at) VALUES (?, ?, 0, ?) ON CONFLICT(referrer_kya_id, window_date) DO NOTHING", (referrer, day, now))
+        cap_row = conn.execute("SELECT granted_count FROM grant_referral_daily_caps WHERE referrer_kya_id=? AND window_date=?", (referrer, day)).fetchone()
+        granted_so_far = int((cap_row["granted_count"] if cap_row else 0) or 0)
+        bonus = REFERRAL_BONUS_QUOTA if granted_so_far < REFERRAL_DAILY_CAP else 0
+        conn.execute(
+            "INSERT INTO grant_kya_referrals (referrer_kya_id, referred_kya_id, bonus_quota_granted, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(referred_kya_id) DO NOTHING",
+            (referrer, referred, int(bonus), now),
+        )
+        inserted = conn.execute("SELECT referrer_kya_id, bonus_quota_granted FROM grant_kya_referrals WHERE referred_kya_id=?", (referred,)).fetchone()
+        if not inserted:
+            return {"ok": True, "credited": False, "duplicate": True, "referrer_kya_id": referrer, "referred_kya_id": referred}
+        if str(inserted["referrer_kya_id"]) != referrer:
+            return {"ok": True, "credited": False, "duplicate": True, "referrer_kya_id": referrer, "referred_kya_id": referred}
+        if bonus > 0:
+            conn.execute("UPDATE grant_credit_wallets SET bonus_daily_quota = COALESCE(bonus_daily_quota,0) + ?, updated_at=? WHERE kya_id=?", (int(bonus), now, referrer))
+            conn.execute("UPDATE grant_referral_daily_caps SET granted_count = granted_count + ?, updated_at=? WHERE referrer_kya_id=? AND window_date=?", (int(bonus), now, referrer, day))
+        return {"ok": True, "credited": bonus > 0, "duplicate": False, "referrer_kya_id": referrer, "referred_kya_id": referred, "bonus_quota_granted": int(bonus)}
 
 
 def deduct_credits(*, kya_id: str, amount_paise: int, reason: str) -> dict[str, Any]:
