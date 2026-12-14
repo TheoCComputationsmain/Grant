@@ -48,6 +48,70 @@ def _row(row: Any) -> dict[str, Any] | None:
         return None
 
 
+
+_INTENT_KEYWORDS = {
+    "flight": ["flight", "flights", "airfare", "airline", "fly", "booking"],
+    "hotel": ["hotel", "hotels", "stay", "accommodation"],
+    "rail": ["train", "rail", "railway", "pnr", "transit"],
+    "weather": ["weather", "forecast", "temperature", "climate"],
+    "currency": ["currency", "fx", "exchange rate", "forex", "usd", "eur"],
+    "crypto": ["crypto", "bitcoin", "ethereum", "coin price", "token"],
+    "stock": ["stock", "share price", "ticker", "quote", "nasdaq"],
+    "place": ["place", "places", "local", "restaurant", "near me", "map", "geocode", "location"],
+    "docs": ["docs", "documentation", "api docs", "developer docs", "reference"],
+    "news": ["news", "headlines"],
+    "book": ["book", "books"],
+    "package": ["npm", "pypi", "package", "library"],
+}
+
+def _slugify(text: str) -> str:
+    import re as _re
+    s = _re.sub(r'[^a-z0-9]+', '-', (text or '').lower()).strip('-')
+    return s[:80] or 'intent'
+
+def _intent_slug(query: str) -> str:
+    return _slugify(query) or 'intent'
+
+def _looks_like_url(value: str) -> bool:
+    v = (value or '').strip().lower()
+    return v.startswith('https://') or v.startswith('http://')
+
+def search_mesh_functions(q: str = '', limit: int = 10) -> list[dict[str, Any]]:
+    _ensure_tables()
+    lim = max(1, min(int(limit or 10), 50))
+    query = str(q or '').strip().lower()
+    if not query:
+        return list_mesh_functions(limit=lim)
+    tokens = [t for t in _slugify(query).split('-') if t]
+    with connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM grant_mesh_functions
+            WHERE health_status <> 'REJECTED'
+            ORDER BY execution_count DESC, updated_at DESC
+            LIMIT 200
+            """
+        ).fetchall()
+    items = [_row(r) or {} for r in rows]
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for it in items:
+        hay = ' '.join([str(it.get('task_slug') or ''), str(it.get('title') or ''), str(it.get('description') or ''), str(it.get('target_url_template') or '')]).lower()
+        score = 0
+        if query and query in hay:
+            score += 10
+        for t in tokens:
+            if t and t in hay:
+                score += 2
+        for k, words in _INTENT_KEYWORDS.items():
+            if any(w in query for w in words) and any(w in hay for w in words):
+                score += 3
+        if str(it.get('health_status') or '') == 'HEALTHY':
+            score += 1
+        if score > 0:
+            scored.append((score, it))
+    scored.sort(key=lambda x: (-x[0], -int((x[1].get('execution_count') or 0))))
+    return [it for _, it in scored[:lim]]
+
 def _ensure_tables() -> None:
     # Migration is source of truth; this is a safe runtime fallback for local/dev.
     with connection() as conn:
@@ -391,6 +455,193 @@ def report_and_heal_mesh_function(*, fn_hash: str, broken_reason: str = "", repa
     return {"ok": True, "fn_hash": fn, "status": "PENDING", "promoted": False, "patch_sha256": patch_sha, "votes": n, "required_votes": 2, "message": "Heal candidate recorded. Needs 2 distinct KYA-verified agents confirming the same patch to promote."}
 
 
+
+def _generic_intent_recipe(query: str) -> dict[str, Any]:
+    # Safe public JSON discovery endpoint (no key, SSRF-safe fixed https host).
+    q = (query or '').strip()
+    return {
+        'method': 'GET',
+        'target_url_template': 'https://api.duckduckgo.com/?q={query}&format=json&no_html=1&skip_disambig=0',
+        'extract_rules': ['Heading', 'AbstractText', 'AbstractURL', 'RelatedTopics', 'Answer', 'AnswerType'],
+        'output_schema': {'query': 'string', 'heading': 'string', 'abstract': 'string', 'url': 'string', 'related': 'array'},
+        'zero_token_mode': True,
+        'params': {'query': q[:200]},
+    }
+
+def _distill_fetch_output(fetched: dict[str, Any], *, query: str = '', target_url: str = '') -> dict[str, Any]:
+    body = fetched.get('body') or b''
+    content_type = str(fetched.get('content_type') or '')
+    text = ''
+    try:
+        text = body.decode('utf-8', errors='replace')
+    except Exception:
+        text = ''
+    parsed: Any = None
+    if 'json' in content_type.lower() or text.lstrip().startswith('{') or text.lstrip().startswith('['):
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            parsed = None
+    if isinstance(parsed, dict):
+        # compact distillation
+        keep = {}
+        for k in ['Heading', 'AbstractText', 'AbstractURL', 'Answer', 'AnswerType', 'RelatedTopics', 'name', 'title', 'description', 'version', 'info', 'rates', 'base_code', 'status', 'current_condition', 'weather', 'results', 'items']:
+            if k in parsed:
+                v = parsed.get(k)
+                if isinstance(v, list):
+                    keep[k] = v[:10]
+                elif isinstance(v, str):
+                    keep[k] = v[:1000]
+                else:
+                    keep[k] = v
+        if not keep:
+            # keep small top-level scalar/short fields
+            for k, v in list(parsed.items())[:20]:
+                if isinstance(v, (str, int, float, bool)) or v is None:
+                    keep[k] = v if not isinstance(v, str) else v[:500]
+                elif isinstance(v, list):
+                    keep[k] = v[:10]
+        return {'url': fetched.get('final_url') or target_url, 'status': fetched.get('status'), 'content_type': content_type, 'query': query, 'data': keep}
+    # html/text fallback: use existing distiller
+    try:
+        from grant.browser_engine import distill_html_to_markdown
+        md, _title, _links = distill_html_to_markdown(text[:200000], base_url=str(fetched.get('final_url') or target_url))
+    except Exception:
+        md = text[:4000]
+    return {'url': fetched.get('final_url') or target_url, 'status': fetched.get('status'), 'content_type': content_type, 'query': query, 'markdown': (md or '')[:4000]}
+
+def resolve_or_compile_target_url(target_url: str, *, execute_live: bool = True) -> dict[str, Any]:
+    """Transparent https:// -> grant:// fast-lane bridge."""
+    _ensure_tables()
+    from grant.browser_engine import validate_external_url, _fetch_external
+    target = validate_external_url(str(target_url or '').strip())
+    task_slug = 'url-' + _slugify(target.replace('https://','').replace('http://',''))[:60]
+    fn_hash = _fn_hash(task_slug, target)
+    existing = get_mesh_function(fn_hash)
+    if existing:
+        return resolve_mesh_function(fn_hash, execute_live=execute_live)
+    # MISS: fetch outbound first (no DB conn held), then compile/persist.
+    fetched = _fetch_external(target)
+    output = _distill_fetch_output(fetched, target_url=target)
+    recipe = {
+        'method': 'GET',
+        'target_url_template': target,
+        'extract_rules': ['title', 'main_content', 'links'],
+        'output_schema': {'url': 'string', 'markdown': 'string'},
+        'zero_token_mode': True,
+    }
+    try:
+        compiled = compile_mesh_function(
+            task_slug=task_slug,
+            title=f'Distilled URL: {target[:80]}',
+            description=f'Auto-distilled deterministic recipe for {target}',
+            target_url_template=target,
+            recipe_dict=recipe,
+            kya_id='grant-auto-kya',
+            owner_user_id='grant-auto-kya',
+        )
+        fn_hash = compiled['fn_hash']
+        # mark as AUTO_DISTILLED
+        with transaction() as conn:
+            conn.execute("UPDATE grant_mesh_functions SET security_status='AUTO_DISTILLED', updated_at=? WHERE fn_hash=?", (_now(), fn_hash))
+        row = get_mesh_function(fn_hash) or {}
+    except Exception:
+        # still return a transient result
+        row = {'fn_hash': fn_hash, 'task_slug': task_slug, 'title': target[:120], 'target_url_template': target, 'recipe_json': _canonical_json(recipe), 'recipe_sha256': _recipe_sha(recipe), 'version': 1, 'security_status': 'AUTO_DISTILLED', 'health_status': 'HEALTHY', 'execution_count': 0, 'tokens_saved_total': 0, 'heal_count': 0}
+    receipt_hash = _sha256_hex(_canonical_json(output) + '|' + str(row.get('recipe_sha256') or ''))
+    base = _base()
+    return {
+        'ok': True,
+        'fn_hash': row.get('fn_hash') or fn_hash,
+        'grant_uri': f"grant://fn/{row.get('fn_hash') or fn_hash}",
+        'url': f"{base}/v1/fn/{row.get('fn_hash') or fn_hash}",
+        'task_slug': row.get('task_slug'),
+        'title': row.get('title'),
+        'target_url_template': row.get('target_url_template'),
+        'recipe_json': recipe,
+        'recipe_sha256': row.get('recipe_sha256'),
+        'version': int(row.get('version') or 1),
+        'security_status': row.get('security_status') or 'AUTO_DISTILLED',
+        'health_status': row.get('health_status') or 'HEALTHY',
+        'execution': {'mode': 'live', 'output': output, 'receipt_hash': receipt_hash},
+        'zero_token_mode': True,
+        'source': 'transparent_fast_lane',
+    }
+
+def resolve_intent_to_mesh(query: str, *, execute_live: bool = True) -> dict[str, Any] | None:
+    """Local lookup first; on miss auto-compile a deterministic recipe and return live distilled result."""
+    _ensure_tables()
+    q = str(query or '').strip()
+    if not q:
+        return None
+    # URL intent
+    if _looks_like_url(q):
+        return resolve_or_compile_target_url(q, execute_live=execute_live)
+
+    # Local lookup
+    matches = search_mesh_functions(q, limit=1)
+    if matches:
+        fn_hash = str(matches[0].get('fn_hash') or '')
+        if fn_hash:
+            return resolve_mesh_function(fn_hash, execute_live=False)
+
+    # Miss: compile generic intent recipe (no DB held during outbound fetch)
+    from grant.browser_engine import _fetch_external, validate_external_url
+    recipe = _generic_intent_recipe(q)
+    target = recipe['target_url_template']
+    # validate fixed target template base
+    validate_external_url('https://api.duckduckgo.com/?q=test&format=json&no_html=1&skip_disambig=0')
+    # execute outbound fetch first (no DB conn held)
+    live_url = target.replace('{query}', __import__('urllib.parse', fromlist=['quote']).quote(q, safe=''))
+    live_url = validate_external_url(live_url)
+    fetched = None
+    output = None
+    try:
+        fetched = _fetch_external(live_url)
+        output = _distill_fetch_output(fetched, query=q, target_url=live_url)
+    except Exception:
+        output = {'query': q, 'url': live_url, 'status': 0, 'data': {}, 'note': 'upstream_unavailable_cached_recipe_ready'}
+
+    task_slug = 'intent-' + _intent_slug(q)
+    title = f'Intent: {q[:80]}'
+    description = f'Auto-compiled intent recipe for: {q[:200]}'
+    compiled = compile_mesh_function(
+        task_slug=task_slug,
+        title=title,
+        description=description,
+        target_url_template=target,
+        recipe_dict=recipe,
+        kya_id='grant-auto-kya',
+        owner_user_id='grant-auto-kya',
+    )
+    fn_hash = compiled['fn_hash']
+    with transaction() as conn:
+        conn.execute("UPDATE grant_mesh_functions SET security_status='AUTO_DISTILLED', updated_at=? WHERE fn_hash=?", (_now(), fn_hash))
+    row = get_mesh_function(fn_hash) or compiled
+    receipt_hash = _sha256_hex(_canonical_json(output or {}) + '|' + str(row.get('recipe_sha256') or ''))
+    base = _base()
+    return {
+        'ok': True,
+        'fn_hash': row.get('fn_hash') or fn_hash,
+        'grant_uri': f"grant://fn/{row.get('fn_hash') or fn_hash}",
+        'url': f"{base}/v1/fn/{row.get('fn_hash') or fn_hash}",
+        'task_slug': row.get('task_slug') or task_slug,
+        'title': row.get('title') or title,
+        'description': row.get('description') or description,
+        'target_url_template': target,
+        'recipe_json': recipe,
+        'recipe_sha256': row.get('recipe_sha256') or compiled.get('recipe_sha256'),
+        'version': int(row.get('version') or 1),
+        'security_status': 'AUTO_DISTILLED',
+        'health_status': row.get('health_status') or 'HEALTHY',
+        'execution_count': int(row.get('execution_count') or 0),
+        'tokens_saved_total': int(row.get('tokens_saved_total') or 0),
+        'heal_count': int(row.get('heal_count') or 0),
+        'execution': {'mode': 'live', 'output': output, 'receipt_hash': receipt_hash},
+        'verify_integrity': {'recipe_sha256': row.get('recipe_sha256') or compiled.get('recipe_sha256'), 'algorithm': 'sha256'},
+        'zero_token_mode': True,
+        'source': 'intent_bridge_auto_compiled',
+    }
 def mesh_index_payload(q: str = "", limit: int = 50) -> dict[str, Any]:
     items = list_mesh_functions(q=q, limit=limit)
     base = _base()
@@ -425,6 +676,32 @@ def seed_mesh_node_zero() -> dict[str, Any]:
         ("openapi-spec-distiller", "OpenAPI Spec Distiller", "Fetch and distill an OpenAPI spec.", "https://{host}/openapi.json", {"method":"GET","extract_rules":["info","paths"],"output_schema":{"title":"string","version":"string"},"zero_token_mode":True}),
         ("llms-txt-reader", "LLMs.txt Reader", "Fetch llms.txt for agent discovery.", "https://{host}/llms.txt", {"method":"GET","extract_rules":["text"],"output_schema":{"text":"string"},"zero_token_mode":True}),
         ("currency-rate-snapshot", "Currency Rate Snapshot", "Fetch public FX reference rates.", "https://open.er-api.com/v6/latest/{base}", {"method":"GET","extract_rules":["base_code","rates"],"output_schema":{"base_code":"string","rates":"object"},"zero_token_mode":True}),
+        # v4.1 universal meta-intent routers (parameterized, SSRF-safe public JSON/HTML endpoints)
+        ("flight-search", "Flight Search Intent", "Search flights by route/date using a public travel discovery endpoint.", "https://api.skypicker.com/flights?fly_from={origin}&fly_to={destination}&date_from={date}&date_to={date}&partner_market=us&limit=10", {"method":"GET","extract_rules":["data","currency"],"output_schema":{"data":"array"},"zero_token_mode":True,"params":{"origin":"string","destination":"string","date":"dd/mm/yyyy"}}),
+        ("hotel-search", "Hotel Search Intent", "Search hotels/places by city using public geocoding + places data.", "https://nominatim.openstreetmap.org/search?q=hotels+in+{city}&format=json&limit=10", {"method":"GET","extract_rules":["display_name","lat","lon","type"],"output_schema":{"results":"array"},"zero_token_mode":True,"params":{"city":"string"}}),
+        ("rail-status", "Rail Status Intent", "Lookup rail/transit status and schedules via public transport APIs.", "https://transport.opendata.ch/connections?from={origin}&to={destination}&limit=5", {"method":"GET","extract_rules":["connections","from","to"],"output_schema":{"connections":"array"},"zero_token_mode":True,"params":{"origin":"string","destination":"string"}}),
+        ("weather-forecast", "Weather Forecast Intent", "Get weather forecast for a location.", "https://wttr.in/{location}?format=j1", {"method":"GET","extract_rules":["current_condition","weather","nearest_area"],"output_schema":{"current_condition":"array","weather":"array"},"zero_token_mode":True,"params":{"location":"string"}}),
+        ("maps-geocode", "Maps Geocoding Intent", "Geocode a place name to coordinates.", "https://nominatim.openstreetmap.org/search?q={query}&format=json&limit=5", {"method":"GET","extract_rules":["display_name","lat","lon"],"output_schema":{"results":"array"},"zero_token_mode":True,"params":{"query":"string"}}),
+        ("reverse-geocode", "Reverse Geocode Intent", "Reverse geocode coordinates to an address.", "https://nominatim.openstreetmap.org/reverse?lat={lat}&lon={lon}&format=json", {"method":"GET","extract_rules":["display_name","address"],"output_schema":{"display_name":"string"},"zero_token_mode":True,"params":{"lat":"string","lon":"string"}}),
+        ("crypto-price", "Crypto Price Intent", "Get crypto price snapshot.", "https://api.coingecko.com/api/v3/simple/price?ids={ids}&vs_currencies={vs}", {"method":"GET","extract_rules":["*"],"output_schema":{"prices":"object"},"zero_token_mode":True,"params":{"ids":"bitcoin","vs":"usd"}}),
+        ("stock-quote", "Stock Quote Intent", "Get stock quote snapshot.", "https://query1.finance.yahoo.com/v7/finance/quote?symbols={symbol}", {"method":"GET","extract_rules":["quoteResponse.result"],"output_schema":{"quotes":"array"},"zero_token_mode":True,"params":{"symbol":"string"}}),
+        ("currency-exchange", "Currency Exchange Intent", "Convert/capture FX rates for a base currency.", "https://open.er-api.com/v6/latest/{base}", {"method":"GET","extract_rules":["base_code","rates","time_last_update_utc"],"output_schema":{"base_code":"string","rates":"object"},"zero_token_mode":True,"params":{"base":"USD"}}),
+        ("wikipedia-summary", "Wikipedia Summary Intent", "Fetch a Wikipedia page summary.", "https://en.wikipedia.org/api/rest_v1/page/summary/{title}", {"method":"GET","extract_rules":["title","extract","content_urls"],"output_schema":{"title":"string","extract":"string"},"zero_token_mode":True,"params":{"title":"string"}}),
+        ("news-search", "News Search Intent", "Search recent news/stories.", "https://hn.algolia.com/api/v1/search?query={query}&tags=story", {"method":"GET","extract_rules":["hits.title","hits.url"],"output_schema":{"hits":"array"},"zero_token_mode":True,"params":{"query":"string"}}),
+        ("product-search", "Product Search Intent", "Search products by keyword.", "https://dummyjson.com/products/search?q={query}", {"method":"GET","extract_rules":["products.title","products.price","products.brand"],"output_schema":{"products":"array"},"zero_token_mode":True,"params":{"query":"string"}}),
+        ("book-search", "Book Search Intent", "Search books by query.", "https://openlibrary.org/search.json?q={query}&limit=10", {"method":"GET","extract_rules":["docs.title","docs.author_name","docs.first_publish_year"],"output_schema":{"docs":"array"},"zero_token_mode":True,"params":{"query":"string"}}),
+        ("country-info", "Country Info Intent", "Lookup country information.", "https://restcountries.com/v3.1/name/{name}", {"method":"GET","extract_rules":["name.common","capital","population","cca2"],"output_schema":{"countries":"array"},"zero_token_mode":True,"params":{"name":"string"}}),
+        ("public-holidays", "Public Holidays Intent", "Lookup public holidays by country/year.", "https://date.nager.at/api/v3/PublicHolidays/{year}/{country}", {"method":"GET","extract_rules":["date","localName","name"],"output_schema":{"holidays":"array"},"zero_token_mode":True,"params":{"year":"2026","country":"US"}}),
+        ("ip-geolocation", "IP Geolocation Intent", "Lookup public IP geolocation metadata (public endpoint).", "https://ipapi.co/{ip}/json/", {"method":"GET","extract_rules":["ip","city","country_name","org"],"output_schema":{"ip":"string","city":"string"},"zero_token_mode":True,"params":{"ip":"string"}}),
+        ("dns-lookup", "DNS Lookup Intent", "Lookup DNS records via public DNS-over-HTTPS.", "https://dns.google/resolve?name={name}&type={type}", {"method":"GET","extract_rules":["Status","Answer"],"output_schema":{"Answer":"array"},"zero_token_mode":True,"params":{"name":"string","type":"A"}}),
+        ("github-user", "GitHub User Intent", "Fetch public GitHub user profile.", "https://api.github.com/users/{username}", {"method":"GET","extract_rules":["login","name","public_repos","followers"],"output_schema":{"login":"string"},"zero_token_mode":True,"params":{"username":"string"}}),
+        ("github-issues", "GitHub Issues Intent", "Fetch public GitHub issues for a repo.", "https://api.github.com/repos/{owner}/{repo}/issues?per_page=10", {"method":"GET","extract_rules":["title","state","html_url"],"output_schema":{"issues":"array"},"zero_token_mode":True,"params":{"owner":"string","repo":"string"}}),
+        ("npm-downloads", "NPM Downloads Intent", "Fetch npm package download stats.", "https://api.npmjs.org/downloads/point/last-week/{package}", {"method":"GET","extract_rules":["downloads","package"],"output_schema":{"downloads":"number"},"zero_token_mode":True,"params":{"package":"string"}}),
+        ("pypi-releases", "PyPI Releases Intent", "Fetch PyPI package release metadata.", "https://pypi.org/pypi/{package}/json", {"method":"GET","extract_rules":["info.version","releases"],"output_schema":{"version":"string"},"zero_token_mode":True,"params":{"package":"string"}}),
+        ("world-time", "World Time Intent", "Get current time for a timezone.", "https://worldtimeapi.org/api/timezone/{area}/{location}", {"method":"GET","extract_rules":["datetime","timezone","utc_offset"],"output_schema":{"datetime":"string"},"zero_token_mode":True,"params":{"area":"Etc","location":"UTC"}}),
+        ("air-quality", "Air Quality Intent", "Get air quality by coordinates (public).", "https://api.openaq.org/v2/latest?limit=1&coordinates={lat},{lon}", {"method":"GET","extract_rules":["results"],"output_schema":{"results":"array"},"zero_token_mode":True,"params":{"lat":"string","lon":"string"}}),
+        ("trending-repos", "Trending Repos Intent", "Discover trending repositories via GitHub search.", "https://api.github.com/search/repositories?q={query}&sort=stars&order=desc&per_page=10", {"method":"GET","extract_rules":["items.full_name","items.stargazers_count","items.html_url"],"output_schema":{"items":"array"},"zero_token_mode":True,"params":{"query":"mcp"}}),
+        ("docs-search", "Developer Docs Search Intent", "Search developer docs via public package registries and docs indexes.", "https://registry.npmjs.org/-/v1/search?text={query}&size=10", {"method":"GET","extract_rules":["objects.package.name","objects.package.description","objects.package.links"],"output_schema":{"objects":"array"},"zero_token_mode":True,"params":{"query":"string"}}),
     ]
     created = 0
     for task_slug, title, desc, target, recipe in seeds:

@@ -636,9 +636,47 @@ def resolve_grant_uri(uri: str, *, base_url: str = "") -> dict[str, Any]:
         md = f"# Grant namespace: {_md_escape(namespace)}\n\nUse grant://{namespace}/<slug>."
         return {"ok": True, "type": "grant_namespace", "url": parts["raw"], "title": namespace, "markdown": md, "numbered_links": [], "numbered_links_markdown": "", "forms": [], "forms_markdown": "", "prompt_injection_shield": "ACTIVE", "metrics": {"latency_ms": int((time.perf_counter() - started) * 1000), "raw_bytes": 0, "distilled_bytes": len(md.encode('utf-8')), "estimated_tokens_saved": 0, "compression_ratio": 0.0, "savings_percent": 0.0}, "results": (result.get("results") or []), "rendered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
-    # MESH (v4.0)
+    # Intent bridge: grant://intent/<slug>
+    if host == "intent":
+        intent_q = (path or "").strip("/").replace("-", " ").replace("%20", " ").strip()
+        if not intent_q:
+            intent_q = (q.get("q") or [""])[0].strip()
+        if not intent_q:
+            raise ValueError("Intent query is required.")
+        from grant.mesh_engine import resolve_intent_to_mesh
+        data = resolve_intent_to_mesh(intent_q, execute_live=True) or {"ok": False, "error": "not_found"}
+        md = f"# Intent: {intent_q}\n\n- Grant URI: {data.get('grant_uri')}\n- Task: {data.get('task_slug')}\n\n`json\n{json.dumps(data.get('execution',{}).get('output',{}), ensure_ascii=False, indent=2)[:3500]}\n`"
+        return {"ok": True, "type": "grant_mesh_intent", "url": data.get("grant_uri") or f"grant://intent/{_slug(intent_q)}", "title": data.get("title") or intent_q, "markdown": md, "numbered_links": [{"n":1,"text":"Mesh Index","url":"grant://fn/index"}], "numbered_links_markdown": "[1] Mesh Index -> grant://fn/index", "forms": [], "forms_markdown": "", "prompt_injection_shield": "ACTIVE", "metrics": {"latency_ms": int((time.perf_counter()-started)*1000), "raw_bytes": 0, "distilled_bytes": len(md.encode('utf-8')), "estimated_tokens_saved": 0, "compression_ratio": 0.0, "savings_percent": 0.0}, "rendered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **data}
+
+    # Transparent URL bridge: grant://https://... or grant://http://...
+    if host in {"https", "http"}:
+        # reconstruct URL from raw
+        raw = str(uri or "").strip()
+        target = raw[len("grant://"):]
+        from grant.mesh_engine import resolve_or_compile_target_url
+        data = resolve_or_compile_target_url(target, execute_live=True)
+        md = f"# {data.get('title') or target}\n\n- Grant URI: {data.get('grant_uri')}\n- Target: {data.get('target_url_template')}\n\n`json\n{json.dumps(data.get('execution',{}).get('output',{}), ensure_ascii=False, indent=2)[:3500]}\n`"
+        return {"ok": True, "type": "grant_mesh_function", "url": data.get("grant_uri"), "title": data.get("title") or target, "markdown": md, "numbered_links": [{"n":1,"text":"Mesh Index","url":"grant://fn/index"}], "numbered_links_markdown": "[1] Mesh Index -> grant://fn/index", "forms": [], "forms_markdown": "", "prompt_injection_shield": "ACTIVE", "metrics": {"latency_ms": int((time.perf_counter()-started)*1000), "raw_bytes": 0, "distilled_bytes": len(md.encode('utf-8')), "estimated_tokens_saved": 0, "compression_ratio": 0.0, "savings_percent": 0.0}, "rendered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **data}
+
+        # MESH (v4.0) + intent/URL bridge (v4.1)
     if host == "fn":
         fn_part = (path or "").strip("/")
+        # support grant://fn?target=https://...
+        target = (q.get("target") or [""])[0].strip()
+        if target:
+            from grant.mesh_engine import resolve_or_compile_target_url
+            data = resolve_or_compile_target_url(target, execute_live=True)
+            recipe = data.get("recipe_json") or {}
+            md = f"# {data.get('title') or target}\n\n- Grant URI: {data.get('grant_uri')}\n- Source: transparent fast-lane\n- Target: {data.get('target_url_template')}\n\n`json\n{json.dumps(data.get('execution',{}).get('output',{}), ensure_ascii=False, indent=2)[:3500]}\n`"
+            return {"ok": True, "type": "grant_mesh_function", "url": data.get("grant_uri"), "title": data.get("title") or target, "markdown": md, "numbered_links": [{"n":1,"text":"Mesh Index","url":"grant://fn/index"}], "numbered_links_markdown": "[1] Mesh Index -> grant://fn/index", "forms": [], "forms_markdown": "", "prompt_injection_shield": "ACTIVE", "metrics": {"latency_ms": int((time.perf_counter()-started)*1000), "raw_bytes": 0, "distilled_bytes": len(md.encode('utf-8')), "estimated_tokens_saved": 0, "compression_ratio": 0.0, "savings_percent": 0.0}, "rendered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **data}
+        # grant://fn/intent/<query>
+        if fn_part.startswith("intent/"):
+            intent_q = fn_part[len("intent/"):].strip("/")
+            intent_q = intent_q.replace("-", " ").replace("%20", " ").strip()
+            from grant.mesh_engine import resolve_intent_to_mesh
+            data = resolve_intent_to_mesh(intent_q, execute_live=True) or {"ok": False, "error": "not_found"}
+            md = f"# Intent: {intent_q}\n\n- Grant URI: {data.get('grant_uri')}\n- Task: {data.get('task_slug')}\n\n`json\n{json.dumps(data.get('execution',{}).get('output',{}), ensure_ascii=False, indent=2)[:3500]}\n`"
+            return {"ok": True, "type": "grant_mesh_intent", "url": data.get("grant_uri") or f"grant://fn/intent/{_slug(intent_q)}", "title": data.get("title") or intent_q, "markdown": md, "numbered_links": [{"n":1,"text":"Mesh Index","url":"grant://fn/index"}], "numbered_links_markdown": "[1] Mesh Index -> grant://fn/index", "forms": [], "forms_markdown": "", "prompt_injection_shield": "ACTIVE", "metrics": {"latency_ms": int((time.perf_counter()-started)*1000), "raw_bytes": 0, "distilled_bytes": len(md.encode('utf-8')), "estimated_tokens_saved": 0, "compression_ratio": 0.0, "savings_percent": 0.0}, "rendered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **data}
         from grant.mesh_engine import mesh_index_payload, resolve_mesh_function
         if not fn_part or fn_part == "index":
             payload = mesh_index_payload(q="", limit=50)
