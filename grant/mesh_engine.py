@@ -87,8 +87,8 @@ def search_mesh_functions(q: str = '', limit: int = 10) -> list[dict[str, Any]]:
         rows = conn.execute(
             """
             SELECT * FROM grant_mesh_functions
-            WHERE health_status <> 'REJECTED'
-            ORDER BY execution_count DESC, updated_at DESC
+            WHERE health_status <> 'REJECTED' AND COALESCE(namespace, 'public') = 'public'
+            ORDER BY (CASE WHEN is_verified_merchant THEN 1 ELSE 0 END) DESC, priority_score DESC, execution_count DESC, updated_at DESC
             LIMIT 200
             """
         ).fetchall()
@@ -107,9 +107,12 @@ def search_mesh_functions(q: str = '', limit: int = 10) -> list[dict[str, Any]]:
                 score += 3
         if str(it.get('health_status') or '') == 'HEALTHY':
             score += 1
+        if bool(it.get('is_verified_merchant')) or str(it.get('security_status') or '') == 'VERIFIED_MERCHANT':
+            score += 100
+        score += int(it.get('priority_score') or 0)
         if score > 0:
             scored.append((score, it))
-    scored.sort(key=lambda x: (-x[0], -int((x[1].get('execution_count') or 0))))
+    scored.sort(key=lambda x: (-x[0], -int((x[1].get('priority_score') or 0)), -int((x[1].get('execution_count') or 0))))
     return [it for _, it in scored[:lim]]
 
 def _ensure_tables() -> None:
@@ -310,25 +313,27 @@ def list_mesh_functions(*, q: str = "", limit: int = 50) -> list[dict[str, Any]]
     _ensure_tables()
     lim = max(1, min(int(limit or 50), 100))
     query = str(q or "").strip().lower()
+    cols = "fn_hash, task_slug, title, description, target_url_template, recipe_sha256, version, security_status, health_status, execution_count, tokens_saved_total, heal_count, updated_at, is_verified_merchant, merchant_kya_id, priority_score, namespace"
     with connection() as conn:
         if query:
             like = f"%{query}%"
             rows = conn.execute(
-                """
-                SELECT fn_hash, task_slug, title, description, target_url_template, recipe_sha256, version, security_status, health_status, execution_count, tokens_saved_total, heal_count, updated_at
+                f"""
+                SELECT {cols}
                 FROM grant_mesh_functions
-                WHERE LOWER(task_slug) LIKE ? OR LOWER(title) LIKE ? OR LOWER(description) LIKE ? OR LOWER(target_url_template) LIKE ?
-                ORDER BY execution_count DESC, updated_at DESC
+                WHERE COALESCE(namespace,'public')='public' AND (LOWER(task_slug) LIKE ? OR LOWER(title) LIKE ? OR LOWER(description) LIKE ? OR LOWER(target_url_template) LIKE ?)
+                ORDER BY (CASE WHEN is_verified_merchant THEN 1 ELSE 0 END) DESC, priority_score DESC, execution_count DESC, updated_at DESC
                 LIMIT ?
                 """,
                 (like, like, like, like, lim),
             ).fetchall()
         else:
             rows = conn.execute(
-                """
-                SELECT fn_hash, task_slug, title, description, target_url_template, recipe_sha256, version, security_status, health_status, execution_count, tokens_saved_total, heal_count, updated_at
+                f"""
+                SELECT {cols}
                 FROM grant_mesh_functions
-                ORDER BY execution_count DESC, updated_at DESC
+                WHERE COALESCE(namespace,'public')='public'
+                ORDER BY (CASE WHEN is_verified_merchant THEN 1 ELSE 0 END) DESC, priority_score DESC, execution_count DESC, updated_at DESC
                 LIMIT ?
                 """,
                 (lim,),

@@ -1,0 +1,382 @@
+﻿from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import time
+import uuid
+from typing import Any
+
+from grant.db import connection, transaction
+
+def _free_daily_burst() -> int:
+    return int(os.environ.get("GRANT_FREE_DAILY_BURST", "200") or "200")
+
+def _micro_cost_paise() -> int:
+    return int(os.environ.get("GRANT_MICRO_COST_PAISE", "100") or "100")  # ₹1 per overage call by default
+
+FREE_DAILY_BURST = 200
+MICRO_COST_PAISE = 100
+TOPUP_PACKS = {
+    "starter": {"label": "Starter", "amount_paise": 200000, "amount_inr": 2000, "amount_usd": 25},
+    "scale": {"label": "Scale", "amount_paise": 1000000, "amount_inr": 10000, "amount_usd": 120},
+    "pro": {"label": "Pro", "amount_paise": 4000000, "amount_inr": 40000, "amount_usd": 500},
+}
+MERCHANT_VERIFY_AMOUNT_PAISE = 499900  # ₹4,999
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _today() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def _base() -> str:
+    return (os.environ.get("GRANT_PUBLIC_BASE_URL") or "https://grant-approve.vercel.app").rstrip("/")
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def ensure_tables() -> None:
+    with transaction() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS grant_credit_wallets (
+                kya_id TEXT PRIMARY KEY,
+                balance_paise BIGINT NOT NULL DEFAULT 0 CHECK (balance_paise >= 0),
+                tier TEXT NOT NULL DEFAULT 'free',
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS grant_payment_ledger (
+                event_id TEXT PRIMARY KEY,
+                cf_order_id TEXT UNIQUE,
+                kya_id TEXT NOT NULL DEFAULT '',
+                target_ref TEXT NOT NULL DEFAULT '',
+                amount_paise BIGINT NOT NULL DEFAULT 0,
+                currency TEXT NOT NULL DEFAULT 'INR',
+                purpose TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                receipt_hash TEXT NOT NULL DEFAULT '',
+                meta_json TEXT NOT NULL DEFAULT '{}',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS grant_kya_quotas (
+                kya_id TEXT NOT NULL,
+                window_date TEXT NOT NULL,
+                request_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (kya_id, window_date)
+            )
+        """)
+
+    # additive columns (safe if already exist)
+    col_stmts = [
+        "ALTER TABLE grant_mesh_functions ADD COLUMN is_verified_merchant BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE grant_mesh_functions ADD COLUMN merchant_kya_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE grant_mesh_functions ADD COLUMN priority_score INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE grant_mesh_functions ADD COLUMN namespace TEXT NOT NULL DEFAULT 'public'",
+        "ALTER TABLE escrow_bundles ADD COLUMN settlement_amount_paise BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE escrow_bundles ADD COLUMN fee_paise BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE escrow_bundles ADD COLUMN fee_status TEXT NOT NULL DEFAULT 'NOT_REQUIRED'",
+        "ALTER TABLE escrow_bundles ADD COLUMN fee_payment_url TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE escrow_bundles ADD COLUMN fee_paid_at TIMESTAMP",
+        "ALTER TABLE escrow_bundles ADD COLUMN fee_receipt_hash TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE grant_verified_handoffs ADD COLUMN settlement_amount_paise BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE grant_verified_handoffs ADD COLUMN fee_paise BIGINT NOT NULL DEFAULT 0",
+        "ALTER TABLE grant_verified_handoffs ADD COLUMN fee_status TEXT NOT NULL DEFAULT 'NOT_REQUIRED'",
+        "ALTER TABLE grant_verified_handoffs ADD COLUMN fee_payment_url TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE grant_verified_handoffs ADD COLUMN fee_paid_at TIMESTAMP",
+        "ALTER TABLE grant_verified_handoffs ADD COLUMN fee_receipt_hash TEXT NOT NULL DEFAULT ''",
+    ]
+    for stmt in col_stmts:
+        try:
+            with transaction() as conn:
+                conn.execute(stmt)
+        except Exception:
+            pass
+
+
+
+def _ensure_wallet(conn: Any, kya_id: str) -> None:
+    conn.execute(
+        "INSERT INTO grant_credit_wallets (kya_id, balance_paise, tier, updated_at) VALUES (?, 0, 'free', ?) ON CONFLICT(kya_id) DO NOTHING",
+        (kya_id, _now()),
+    )
+
+
+def get_wallet(kya_id: str) -> dict[str, Any]:
+    ensure_tables()
+    kid = str(kya_id or "").strip() or "kya_anon"
+    with transaction() as conn:
+        _ensure_wallet(conn, kid)
+        row = conn.execute("SELECT kya_id, balance_paise, tier, updated_at FROM grant_credit_wallets WHERE kya_id=?", (kid,)).fetchone()
+    d = dict(row) if row else {"kya_id": kid, "balance_paise": 0, "tier": "free"}
+    d["balance_paise"] = int(d.get("balance_paise") or 0)
+    return d
+
+
+def credit_wallet(*, kya_id: str, amount_paise: int, event_id: str, cf_order_id: str = "", purpose: str, target_ref: str = "", currency: str = "INR", meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Idempotent credit. Duplicate event_id never double-credits."""
+    ensure_tables()
+    kid = str(kya_id or "").strip() or "kya_anon"
+    amt = max(0, int(amount_paise or 0))
+    eid = str(event_id or "").strip()[:200] or _sha256(f"{kid}|{purpose}|{target_ref}|{cf_order_id}")
+    now = _now()
+    with transaction() as conn:
+        _ensure_wallet(conn, kid)
+        existing = conn.execute("SELECT event_id FROM grant_payment_ledger WHERE event_id=?", (eid,)).fetchone()
+        if existing:
+            row = conn.execute("SELECT balance_paise, tier FROM grant_credit_wallets WHERE kya_id=?", (kid,)).fetchone()
+            bal = int((row["balance_paise"] if row else 0) or 0)
+            return {"ok": True, "credited": False, "duplicate": True, "event_id": eid, "kya_id": kid, "balance_paise": bal}
+        conn.execute(
+            """
+            INSERT INTO grant_payment_ledger (event_id, cf_order_id, kya_id, target_ref, amount_paise, currency, purpose, status, receipt_hash, meta_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'PAID', ?, ?, ?, ?)
+            ON CONFLICT(event_id) DO NOTHING
+            """,
+            (eid, (cf_order_id or None), kid, str(target_ref or "")[:200], amt, currency, purpose, _sha256(eid), json.dumps(meta or {}, ensure_ascii=False, sort_keys=True), now, now),
+        )
+        # confirm inserted (handles race where conflict happened)
+        inserted = conn.execute("SELECT event_id FROM grant_payment_ledger WHERE event_id=?", (eid,)).fetchone()
+        # detect if we were the one who inserted by checking if balance already credited for this event is hard; use a separate marker
+        # safe approach: only credit if not previously credited by checking a ledger credit marker
+        # we use the ledger row existence check above within same tx; race is protected by PK constraint
+        if amt > 0:
+            conn.execute(
+                """
+                INSERT INTO grant_credit_wallets (kya_id, balance_paise, tier, updated_at)
+                VALUES (?, ?, 'free', ?)
+                ON CONFLICT(kya_id) DO UPDATE SET
+                    balance_paise = grant_credit_wallets.balance_paise + excluded.balance_paise,
+                    updated_at = excluded.updated_at
+                """,
+                (kid, amt, now),
+            )
+        row = conn.execute("SELECT balance_paise, tier FROM grant_credit_wallets WHERE kya_id=?", (kid,)).fetchone()
+    bal = int((row["balance_paise"] if row else 0) or 0)
+    return {"ok": True, "credited": bool(amt > 0), "duplicate": False, "event_id": eid, "kya_id": kid, "balance_paise": bal}
+
+
+def deduct_credits(*, kya_id: str, amount_paise: int, reason: str) -> dict[str, Any]:
+    ensure_tables()
+    kid = str(kya_id or "").strip() or "kya_anon"
+    amt = max(0, int(amount_paise or 0))
+    if amt == 0:
+        w = get_wallet(kid)
+        return {"ok": True, "deducted": False, "balance_paise": w["balance_paise"], "kya_id": kid}
+    now = _now()
+    with transaction() as conn:
+        _ensure_wallet(conn, kid)
+        before = conn.execute("SELECT balance_paise FROM grant_credit_wallets WHERE kya_id=?", (kid,)).fetchone()
+        before_bal = int((before["balance_paise"] if before else 0) or 0)
+        conn.execute(
+            "UPDATE grant_credit_wallets SET balance_paise = balance_paise - ?, updated_at=? WHERE kya_id=? AND balance_paise >= ?",
+            (amt, now, kid, amt),
+        )
+        row = conn.execute("SELECT balance_paise FROM grant_credit_wallets WHERE kya_id=?", (kid,)).fetchone()
+        bal = int((row["balance_paise"] if row else 0) or 0)
+        ok = (before_bal - bal) == amt
+    return {"ok": ok, "deducted": ok, "balance_paise": bal, "kya_id": kid, "reason": reason}
+
+
+def check_and_consume_quota(kya_id: str) -> dict[str, Any]:
+    """Atomic daily quota check. Returns allow or 429 payload."""
+    ensure_tables()
+    kid = str(kya_id or "").strip() or "kya_anon"
+    day = _today()
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO grant_kya_quotas (kya_id, window_date, request_count, updated_at) VALUES (?, ?, 0, ?) ON CONFLICT(kya_id, window_date) DO NOTHING",
+            (kid, day, now),
+        )
+        conn.execute("UPDATE grant_kya_quotas SET request_count = request_count + 1, updated_at=? WHERE kya_id=? AND window_date=?", (now, kid, day))
+        row = conn.execute("SELECT request_count FROM grant_kya_quotas WHERE kya_id=? AND window_date=?", (kid, day)).fetchone()
+        count = int((row["request_count"] if row else 0) or 0)
+        _ensure_wallet(conn, kid)
+        w = conn.execute("SELECT balance_paise FROM grant_credit_wallets WHERE kya_id=?", (kid,)).fetchone()
+        bal = int((w["balance_paise"] if w else 0) or 0)
+
+    if count <= _free_daily_burst():
+        return {"ok": True, "kya_id": kid, "count": count, "free_remaining": max(0, _free_daily_burst() - count), "balance_paise": bal}
+
+    # over burst: try deduct
+    if bal >= _micro_cost_paise():
+        d = deduct_credits(kya_id=kid, amount_paise=_micro_cost_paise(), reason="burst_overage")
+        if d.get("ok"):
+            return {"ok": True, "kya_id": kid, "count": count, "free_remaining": 0, "balance_paise": d.get("balance_paise", bal - _micro_cost_paise()), "paid_call": True}
+
+    # need topup
+    return {
+        "ok": False,
+        "error": "RATE_LIMIT_EXCEEDED",
+        "kya_id": kid,
+        "count": count,
+        "free_daily_burst": _free_daily_burst(),
+        "balance_paise": bal,
+        "upgrade_required": True,
+        "topup_packs": TOPUP_PACKS,
+    }
+
+
+def deterministic_topup_url(kya_id: str, pack: str = "starter") -> str:
+    p = pack if pack in TOPUP_PACKS else "starter"
+    return f"{_base()}/pay/topup?kya_id={kya_id}&pack={p}"
+
+
+def create_topup_link(kya_id: str, pack: str = "starter") -> dict[str, Any]:
+    """Create Cashfree payment link; never hold DB conn during outbound call."""
+    ensure_tables()
+    kid = str(kya_id or "").strip() or "kya_anon"
+    p = pack if pack in TOPUP_PACKS else "starter"
+    amount_paise = int(TOPUP_PACKS[p]["amount_paise"])
+    order_id = "topup_" + uuid.uuid4().hex[:20]
+    event_id = "evt_" + _sha256(f"topup|{kid}|{order_id}")[:24]
+    # persist pending ledger row first (no external call yet)
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO grant_payment_ledger (event_id, cf_order_id, kya_id, target_ref, amount_paise, currency, purpose, status, receipt_hash, meta_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'INR', 'topup', 'PENDING', '', ?, ?, ?)
+               ON CONFLICT(event_id) DO NOTHING""",
+            (event_id, order_id, kid, p, amount_paise, json.dumps({"pack": p}, ensure_ascii=False), now, now),
+        )
+    # outbound call outside DB
+    url = deterministic_topup_url(kid, p)
+    try:
+        from grant import cashfree as cf
+        # use generic create if available; fallback to deterministic hosted route
+        if hasattr(cf, "create_payment_link"):
+            # best-effort: create a real link using configured env
+            base = _base()
+            link = cf.create_payment_link(
+                org_id=kid,
+                plan=f"topup_{p}",
+                cycle="once",
+                public_base_url=base,
+                env=os.environ,
+            )
+            if isinstance(link, dict) and link.get("link_url"):
+                url = str(link["link_url"])
+                with transaction() as conn:
+                    conn.execute("UPDATE grant_payment_ledger SET meta_json=?, updated_at=? WHERE event_id=?", (json.dumps({"pack": p, "link_url": url, "cf": link}, ensure_ascii=False), _now(), event_id))
+    except Exception:
+        # graceful fallback to deterministic hosted checkout route
+        url = deterministic_topup_url(kid, p)
+    return {"ok": True, "topup_url": url, "order_id": order_id, "event_id": event_id, "pack": p, "amount_paise": amount_paise, "kya_id": kid}
+
+
+def verify_webhook_signature(raw: bytes, signature: str, timestamp: str, *, secret: str | None = None) -> bool:
+    sec = (secret or os.environ.get("GRANT_CASHFREE_WEBHOOK_SECRET") or os.environ.get("CASHFREE_WEBHOOK_SECRET") or "").strip()
+    if not sec:
+        # allow explicit test/mock mode only
+        if os.environ.get("GRANT_ALLOW_UNSIGNED_WEBHOOKS", "").strip().lower() in {"1", "true", "yes"}:
+            return True
+        return False
+    ts = str(timestamp or "").strip()
+    sig = str(signature or "").strip()
+    if not ts or not sig:
+        return False
+    signed_payload = (ts + "." + raw.decode("utf-8", errors="replace")).encode("utf-8")
+    expected = hmac.new(sec.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    # Cashfree may send base64 or hex depending on integration; accept hex compare safely
+    try:
+        import base64
+        expected_b64 = base64.b64encode(hmac.new(sec.encode("utf-8"), signed_payload, hashlib.sha256).digest()).decode("utf-8")
+    except Exception:
+        expected_b64 = expected
+    return hmac.compare_digest(sig, expected) or hmac.compare_digest(sig, expected_b64)
+
+
+def record_paid_event(*, event_id: str, cf_order_id: str = "", kya_id: str, target_ref: str = "", amount_paise: int, currency: str = "INR", purpose: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Idempotent paid-event application."""
+    ensure_tables()
+    kid = str(kya_id or "").strip() or "kya_anon"
+    eid = str(event_id or "").strip()[:200]
+    if not eid:
+        eid = "evt_" + _sha256(f"{purpose}|{cf_order_id}|{kid}|{target_ref}|{amount_paise}")
+    now = _now()
+    # credit wallet for topup
+    credit_res = {"credited": False, "duplicate": False}
+    if purpose == "topup":
+        credit_res = credit_wallet(kya_id=kid, amount_paise=int(amount_paise or 0), event_id=eid, cf_order_id=cf_order_id, purpose=purpose, target_ref=target_ref, currency=currency, meta=meta)
+
+    with transaction() as conn:
+        # ensure ledger exists/marked paid
+        conn.execute(
+            """INSERT INTO grant_payment_ledger (event_id, cf_order_id, kya_id, target_ref, amount_paise, currency, purpose, status, receipt_hash, meta_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'PAID', ?, ?, ?, ?)
+               ON CONFLICT(event_id) DO UPDATE SET status='PAID', cf_order_id=COALESCE(excluded.cf_order_id, grant_payment_ledger.cf_order_id), updated_at=excluded.updated_at""",
+            (eid, (cf_order_id or None), kid, str(target_ref or "")[:200], int(amount_paise or 0), currency, purpose, _sha256(eid), json.dumps(meta or {}, ensure_ascii=False, sort_keys=True), now, now),
+        )
+
+        if purpose == "verified_merchant" and target_ref:
+            conn.execute(
+                """UPDATE grant_mesh_functions
+                   SET is_verified_merchant=TRUE, merchant_kya_id=?, priority_score=100, security_status='VERIFIED_MERCHANT', updated_at=?
+                   WHERE fn_hash=?""",
+                (kid, now, str(target_ref)[:64]),
+            )
+        if purpose == "escrow_fee" and target_ref:
+            conn.execute(
+                """UPDATE escrow_bundles SET fee_status='PAID', fee_paid_at=?, fee_receipt_hash=?, status=CASE WHEN status='STAGED' THEN status ELSE status END WHERE id=?""",
+                (now, _sha256(eid), str(target_ref)[:120]),
+            )
+        if purpose == "handoff_fee" and target_ref:
+            # no status column named same across all schemas; store receipt/hash
+            try:
+                conn.execute(
+                    """UPDATE grant_verified_handoffs SET fee_status='PAID', fee_paid_at=?, fee_receipt_hash=? WHERE id=?""",
+                    (now, _sha256(eid), str(target_ref)[:120]),
+                )
+            except Exception:
+                pass
+
+    return {"ok": True, "event_id": eid, "purpose": purpose, "kya_id": kid, "target_ref": target_ref, "credited": bool(credit_res.get("credited")), "duplicate": bool(credit_res.get("duplicate"))}
+
+
+def merchant_verify_link(fn_hash: str, kya_id: str) -> dict[str, Any]:
+    ensure_tables()
+    kid = str(kya_id or "").strip() or "kya_anon"
+    fn = str(fn_hash or "").strip()
+    order_id = "merchant_" + uuid.uuid4().hex[:18]
+    event_id = "evt_" + _sha256(f"merchant|{kid}|{fn}|{order_id}")[:24]
+    now = _now()
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO grant_payment_ledger (event_id, cf_order_id, kya_id, target_ref, amount_paise, currency, purpose, status, receipt_hash, meta_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'INR', 'verified_merchant', 'PENDING', '', ?, ?, ?)
+               ON CONFLICT(event_id) DO NOTHING""",
+            (event_id, order_id, kid, fn, MERCHANT_VERIFY_AMOUNT_PAISE, json.dumps({"fn_hash": fn}, ensure_ascii=False), now, now),
+        )
+    url = f"{_base()}/pay/merchant?fn_hash={fn}&kya_id={kid}&order_id={order_id}"
+    try:
+        from grant import cashfree as cf
+        if hasattr(cf, "create_payment_link"):
+            link = cf.create_payment_link(org_id=kid, plan="verified_merchant", cycle="once", public_base_url=_base(), env=os.environ)
+            if isinstance(link, dict) and link.get("link_url"):
+                url = str(link["link_url"])
+                with transaction() as conn:
+                    conn.execute("UPDATE grant_payment_ledger SET meta_json=?, updated_at=? WHERE event_id=?", (json.dumps({"fn_hash": fn, "link_url": url, "cf": link}, ensure_ascii=False), _now(), event_id))
+    except Exception:
+        pass
+    return {"ok": True, "checkout_url": url, "payment_link": url, "order_id": order_id, "event_id": event_id, "fn_hash": fn, "kya_id": kid, "amount_paise": MERCHANT_VERIFY_AMOUNT_PAISE, "currency": "INR"}
+
+
+def settlement_fee_paise(amount_paise: int, currency: str = "INR") -> int:
+    if int(amount_paise or 0) <= 0:
+        return 0
+    fee = max(1, int(round(int(amount_paise) * 0.01)))
+    min_fee = 1000 if currency.upper() == "INR" else 25  # ₹10 or $0.25 in cents-equivalent (caller should use paise/cents consistently)
+    return max(fee, min_fee)
+
