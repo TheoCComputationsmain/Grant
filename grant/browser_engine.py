@@ -636,6 +636,39 @@ def resolve_grant_uri(uri: str, *, base_url: str = "") -> dict[str, Any]:
         md = f"# Grant namespace: {_md_escape(namespace)}\n\nUse grant://{namespace}/<slug>."
         return {"ok": True, "type": "grant_namespace", "url": parts["raw"], "title": namespace, "markdown": md, "numbered_links": [], "numbered_links_markdown": "", "forms": [], "forms_markdown": "", "prompt_injection_shield": "ACTIVE", "metrics": {"latency_ms": int((time.perf_counter() - started) * 1000), "raw_bytes": 0, "distilled_bytes": len(md.encode('utf-8')), "estimated_tokens_saved": 0, "compression_ratio": 0.0, "savings_percent": 0.0}, "results": (result.get("results") or []), "rendered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
+    # MESH (v4.0)
+    if host == "fn":
+        fn_part = (path or "").strip("/")
+        from grant.mesh_engine import mesh_index_payload, resolve_mesh_function
+        if not fn_part or fn_part == "index":
+            payload = mesh_index_payload(q="", limit=50)
+            lines = ["# Grant Execution Mesh (grant://fn/index)", "", "Deterministic 2KB recipes for zero-token agent execution.", ""]
+            for it in (payload.get("items") or [])[:50]:
+                lines.append(f"- [{it.get('title') or it.get('fn_hash')}](grant://fn/{it.get('fn_hash')}) — {it.get('task_slug')} · v{it.get('version')} · exec {it.get('execution_count')} · saved {it.get('tokens_saved_total')} tokens")
+            md = "\n".join(lines)
+            links = [{"n": i+1, "text": it.get("title") or it.get("fn_hash"), "url": f"grant://fn/{it.get('fn_hash')}"} for i, it in enumerate((payload.get("items") or [])[:50])]
+            return {"ok": True, "type": "grant_mesh_index", "url": "grant://fn/index", "title": "Grant Execution Mesh", "markdown": md, "numbered_links": links, "numbered_links_markdown": "\n".join([f"[{l['n']}] {l['text']} -> {l['url']}" for l in links]), "forms": [], "forms_markdown": "", "prompt_injection_shield": "ACTIVE", "metrics": {"latency_ms": int((time.perf_counter()-started)*1000), "raw_bytes": 0, "distilled_bytes": len(md.encode('utf-8')), "estimated_tokens_saved": 0, "compression_ratio": 0.0, "savings_percent": 0.0}, "rendered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **payload}
+        fn_hash = fn_part.split("/")[0]
+        data = resolve_mesh_function(fn_hash, execute_live=False)
+        recipe = data.get("recipe_json") or {}
+        md = "\n".join([
+            f"# {data.get('title') or fn_hash}",
+            "",
+            f"- Grant URI: grant://fn/{data.get('fn_hash')}",
+            f"- Task: {data.get('task_slug')}",
+            f"- Version: {data.get('version')}",
+            f"- Health: {data.get('health_status')}",
+            f"- Recipe SHA256: {data.get('recipe_sha256')}",
+            f"- Executions: {data.get('execution_count')}",
+            f"- Tokens saved: {data.get('tokens_saved_total')}",
+            "",
+            "## Recipe (2KB deterministic)",
+            "```json",
+            json.dumps(recipe, ensure_ascii=False, indent=2)[:3800],
+            "```",
+        ])
+        return {"ok": True, "type": "grant_mesh_function", "url": f"grant://fn/{data.get('fn_hash')}", "title": data.get("title") or fn_hash, "markdown": md, "numbered_links": [{"n":1,"text":"Mesh Index","url":"grant://fn/index"}], "numbered_links_markdown": "[1] Mesh Index -> grant://fn/index", "forms": [], "forms_markdown": "", "prompt_injection_shield": "ACTIVE", "metrics": {"latency_ms": int((time.perf_counter()-started)*1000), "raw_bytes": len(json.dumps(recipe).encode('utf-8')), "distilled_bytes": len(json.dumps(recipe).encode('utf-8')), "estimated_tokens_saved": 0, "compression_ratio": 1.0, "savings_percent": 0.0}, "rendered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **data}
+
     segs = [s for s in rest.split("/") if s]
     slug = segs[0]
     subpath = ""

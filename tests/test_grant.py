@@ -1982,6 +1982,9 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         "browser_open",
         "browser_search",
         "browser_act",
+        "compile_mesh_function",
+        "run_mesh_function",
+        "heal_mesh_function",
         "search_grant_network",
         "browse_grant_page",
         "create_escrow_bundle",
@@ -2030,6 +2033,10 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         elif tool["name"] in {"compile_policy", "undo_rewind", "emit_auto_repair"}:
             assert annotations["idempotentHint"] is True
             assert annotations["destructiveHint"] in {True, False}
+        elif tool["name"] in {"compile_mesh_function", "heal_mesh_function"}:
+            assert annotations["readOnlyHint"] is False
+            assert annotations["openWorldHint"] is False
+            assert annotations["destructiveHint"] is False
         else:
             assert annotations["readOnlyHint"] is True
             assert annotations["idempotentHint"] is True
