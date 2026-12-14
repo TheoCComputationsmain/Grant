@@ -662,7 +662,7 @@ def mesh_index_payload(q: str = "", limit: int = 50) -> dict[str, Any]:
         "total_tokens_saved": total_saved,
         "total_self_heals": total_heals,
         "items": [{**i, "grant_uri": f"grant://fn/{i['fn_hash']}", "url": f"{base}/v1/fn/{i['fn_hash']}"} for i in items],
-        "_grant_route": {"mesh": "grant://fn/index", "zero_token_endpoint": f"{base}/v1/fn", "compile_tool": "compile_mesh_function", "tip": "Compile repeated web tasks once into a 2KB grant://fn/<hash> recipe for <50ms zero-token execution across all future agents."},
+        "_grant_route": {"mesh": "grant://fn/index", "zero_token_endpoint": f"{base}/v1/fn", "compile_tool": "compile_mesh_function", "mcp_url": f"{base}/api/mcp", "openapi_url": f"{base}/openapi.json", "canonical_mesh_url": f"{base}/v1/fn", "tip": "Compile repeated web tasks once into a 2KB grant://fn/<hash> recipe for <50ms zero-token execution across all future agents."},
     }
 
 

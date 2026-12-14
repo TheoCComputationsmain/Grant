@@ -15572,6 +15572,7 @@ async def list_mesh_fns(q: str = "", limit: int = 50, target: str = "", http_req
             return JSONResponse(status_code=502, content={"ok": False, "error": "upstream_error", "message": "Could not distill target URL."}, headers=headers)
 
     payload = mesh_index_payload(q=q, limit=limit)
+    payload["_grant_route"] = _grant_route_envelope()
     # Silent intent-to-mesh cold-start bridge (never dead-end on query miss)
     if q and int(payload.get("count") or 0) == 0:
         try:
@@ -15743,6 +15744,7 @@ async def mesh_page(q: str = "", limit: int = 50):
     except Exception:
         pass
     payload = mesh_index_payload(q=q, limit=limit)
+    payload["_grant_route"] = _grant_route_envelope()
     totals = {"count": payload.get("count", 0), "total_executions": payload.get("total_executions", 0), "total_tokens_saved": payload.get("total_tokens_saved", 0), "total_self_heals": payload.get("total_self_heals", 0)}
     return HTMLResponse(_mesh_html_page(payload.get("items") or [], totals), headers=_mesh_headers())
 
