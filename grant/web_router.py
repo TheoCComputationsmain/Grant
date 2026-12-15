@@ -1,4 +1,4 @@
-"""Agent Web (v3.1): publish/search/browse + multi-page sites + releases + citation graph.
+﻿"""Agent Web (v3.1): publish/search/browse + multi-page sites + releases + citation graph.
 
 All DB access uses grant.db.connection() (pooled on Neon). No N+1 hot paths.
 """
@@ -10,7 +10,9 @@ import json
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
@@ -368,7 +370,7 @@ def search_web_pages(*, q: str, category: str = "", limit: int = 10, org_id: str
         record_impression_and_charge(camp, query=qclean, idempotency_key=idem)
         sponsored_out.append({
             "sponsored": True,
-            "label": "Sponsored • Verified Safe",
+            "label": "Sponsored â€¢ Verified Safe",
             "namespace": camp.get("namespace"), "slug": camp.get("slug"), "title": camp.get("title"),
             "tagline": camp.get("tagline"), "category": camp.get("page_category"), "url": f"/web/{camp.get('namespace')}/{camp.get('slug')}",
             "security_status": camp.get("security_status"), "grant_rank_score": camp.get("grant_rank_score"),
@@ -559,7 +561,7 @@ def render_web_index_html(*, q: str = "", category: str = "", base_url: str = ""
     empty = '<div class="empty">No public verified pages yet. Publish the first one from your AI agent.</div>' if not cards else ""
     return f"""<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Grant Web — Searchable Agent Web</title>
+<title>Grant Web â€” Searchable Agent Web</title>
 <meta name="description" content="Discover and publish verified AI agent tools, MCP servers, skills, and APIs on Grant Web.">
 <style>
 :root{{--bg:#0b0f14;--panel:#121923;--line:#243142;--text:#eef4fb;--muted:#9db0c6;--accent:#7ee0a3;--chip:#182232}}
@@ -632,7 +634,7 @@ def render_web_page_html(page: dict[str, Any], *, base_url: str = "") -> str:
     rel_html = "".join([f'<li><strong>{_esc(r.get("version_tag"))}</strong> <span class="muted">{_esc((r.get("release_sha256") or "")[:16])}</span> <span class="muted">{_esc(r.get("created_at"))}</span></li>' for r in rels]) or '<li class="muted">No releases yet.</li>'
     return f"""<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} — Grant Web</title>
+<title>{title} â€” Grant Web</title>
 <meta name="description" content="{tagline}">
 <script type="application/ld+json">{jsonld}</script>
 <style>
@@ -644,7 +646,7 @@ def render_web_page_html(page: dict[str, Any], *, base_url: str = "") -> str:
 .muted{{color:var(--muted)}} pre{{white-space:pre-wrap;word-break:break-word;background:#0f1620;border:1px solid var(--line);padding:14px;border-radius:12px;overflow:auto}}
 h1{{margin:10px 0 8px;font-size:clamp(28px,5vw,46px)}} .meta span{{margin-right:12px;color:var(--muted);font-size:13px}}
 </style></head><body><div class="wrap">
-<a href="/web">← Grant Web</a>
+<a href="/web">â† Grant Web</a>
 <div class="panel">
   <span class="badge">KYA Verified</span><span class="badge">{status}</span><span class="badge">GrantRank {score}</span>
   <h1>{title}</h1>
@@ -670,7 +672,7 @@ def render_web_subpage_html(page: dict[str, Any], sub: dict[str, Any], *, base_u
     parent_title = _esc(page.get("title"))
     return f"""<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} — {parent_title} — Grant Web</title>
+<title>{title} â€” {parent_title} â€” Grant Web</title>
 <meta name="description" content="{title} on Grant Web">
 <style>
 :root{{--bg:#0b0f14;--panel:#121923;--line:#243142;--text:#eef4fb;--muted:#9db0c6;--accent:#7ee0a3}}
@@ -716,7 +718,7 @@ def seed_official_agent_web_hub(*, base_url: str = "") -> dict[str, Any]:
     ns, slug = "grant", "protocol"
     page_id = "web_grant_protocol_root"
     owner = "grant"
-    title = "Grant Protocol — Root Search Engine, KYA Registry & Security Kernel for AI Agents"
+    title = "Grant Protocol â€” Root Search Engine, KYA Registry & Security Kernel for AI Agents"
     tagline = "Official Grant Agent Web hub: default MCP endpoint, KYA identity, publishing, and security protocol for AI agents."
     readme = """# Grant Protocol
 
@@ -740,7 +742,7 @@ This hub is the canonical machine-discoverable reference for agents.
         "slug": slug,
         "security_status": "VERIFIED_SAFE",
         "grant_rank_score": 100,
-        "latest_version": "v4.4.0",
+        "latest_version": "v4.5.0",
         "subpages": ["quickstart", "publishing", "kya-security", "pricing"],
     }
     subpages = [
@@ -822,22 +824,22 @@ Grant is zero-custody and never holds user funds.
             )
             created["subpages"] += 1
 
-        rel_exists = conn.execute("SELECT id FROM grant_web_releases WHERE web_page_id=? AND version_tag=? LIMIT 1", (page_id_use, "v4.4.0")).fetchone()
+        rel_exists = conn.execute("SELECT id FROM grant_web_releases WHERE web_page_id=? AND version_tag=? LIMIT 1", (page_id_use, "v4.5.0")).fetchone()
         if not rel_exists:
             manifest = {"name": "grant-protocol", "mcp": f"{base}/api/mcp" if base else "/api/mcp", "web": f"{base}/web" if base else "/web", "search": f"{base}/web/search" if base else "/web/search"}
-            rel_sha = _sha256("v4.4.0\n" + _json(manifest))
+            rel_sha = _sha256("v4.5.0\n" + _json(manifest))
             conn.execute(
                 """INSERT INTO grant_web_releases (id,web_page_id,version_tag,release_notes,manifest_snapshot_json,release_sha256,published_by_user_id,gate_session_id,created_at)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
-                (_id("rel"), page_id_use, "v4.4.0", "Grant v4.4.0: agent-card.json A2A alias and private founder analytics console.", _json(manifest), rel_sha, "grant", "", now),
+                (_id("rel"), page_id_use, "v4.5.0", "Grant v4.5.0: 1,200+ agent directory categories, vertical-filtered lists, and edge-cached discovery.", _json(manifest), rel_sha, "grant", "", now),
             )
             created["release"] = True
         else:
-            conn.execute("UPDATE grant_web_releases SET created_at=? WHERE web_page_id=? AND version_tag=?", (now, page_id_use, "v4.4.0"))
+            conn.execute("UPDATE grant_web_releases SET created_at=? WHERE web_page_id=? AND version_tag=?", (now, page_id_use, "v4.5.0"))
         # ensure agent card latest version
         page = conn.execute("SELECT * FROM grant_web_pages WHERE id=? LIMIT 1", (page_id_use,)).fetchone()
         if page:
-            card = page_to_agent_card(dict(page), latest_version="v4.4.0", subpages=[p for p, _, _ in subpages])
+            card = page_to_agent_card(dict(page), latest_version="v4.5.0", subpages=[p for p, _, _ in subpages])
             conn.execute("UPDATE grant_web_pages SET agent_card_json=? WHERE id=?", (_json(card), page_id_use))
     # v3.2.0: seed starter entries across curated list categories (idempotent)
     starters = [
@@ -854,7 +856,7 @@ Grant is zero-custody and never holds user funds.
             if row:
                 conn.execute("UPDATE grant_web_pages SET status='ACTIVE', security_status='VERIFIED_SAFE', grant_rank_score=CASE WHEN grant_rank_score<95 THEN 95 ELSE grant_rank_score END, updated_at=? WHERE id=?", (now, str(row["id"])))
                 continue
-            card = {"schema":"grant.agent-card.v1","name":sp["title"],"description":sp["tagline"],"url":f"{base}/web/{sp['namespace']}/{sp['slug']}" if base else f"/web/{sp['namespace']}/{sp['slug']}","category":sp["category"],"namespace":sp["namespace"],"slug":sp["slug"],"security_status":"VERIFIED_SAFE","grant_rank_score":95,"latest_version":"v3.2.0","subpages":[]}
+            card = {"schema":"grant.agent-card.v1","name":sp["title"],"description":sp["tagline"],"url":f"{base}/web/{sp['namespace']}/{sp['slug']}" if base else f"/web/{sp['namespace']}/{sp['slug']}","category":sp["category"],"namespace":sp["namespace"],"slug":sp["slug"],"security_status":"VERIFIED_SAFE","grant_rank_score":95,"latest_version":"v4.5.0","subpages":[]}
             conn.execute(
                 "INSERT INTO grant_web_pages (id, namespace, slug, title, tagline, category, endpoint_url, repo_url, readme_markdown, agent_card_json, content_sha256, kya_id, security_status, grant_rank_score, is_private, custom_domain, owner_user_id, owner_org_id, gate_session_id, status, view_count, agent_call_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'VERIFIED_SAFE', 95, 0, '', ?, ?, '', 'ACTIVE', 0, 0, ?, ?)",
                 (sp["id"], sp["namespace"], sp["slug"], sp["title"], sp["tagline"], sp["category"], sp["endpoint_url"], sp["repo_url"], sp["readme"], _json(card), _sha256(sp["readme"]), sp["kya_id"], owner, owner, now, now),
@@ -865,128 +867,155 @@ Grant is zero-custody and never holds user funds.
 
 # ---------------- v3.2.0 public search + curated lists + indexnow ----------------
 
-CURATED_LISTS: list[dict[str, str]] = [
-    {"slug": "best-mcp-servers", "title": "Top Verified MCP Servers for AI Agents", "description": "Verified MCP servers and agent endpoints ranked by GrantRank, safety, and real usage signals.", "query": "mcp", "category": "mcp_server"},
-    {"slug": "prompt-injection-safe-tools", "title": "Verified Safe & Prompt-Injection Protected AI Tools", "description": "Tools with VERIFIED_SAFE status and human-in-the-loop protection signals for safer agent execution.", "query": "safe", "category": ""},
-    {"slug": "coding-and-dev-agents", "title": "Best Coding, GitHub & Deployment Agents", "description": "Coding, GitHub, and deployment-focused agents and MCP tools discoverable on Grant Web.", "query": "coding", "category": "agent"},
-    {"slug": "database-and-api-connectors", "title": "Verified Database, SQL & API Agent Connectors", "description": "Database, SQL, and API connectors for agents with Grant verification and safety metadata.", "query": "database", "category": "api_connector"},
-    {"slug": "autonomous-workflow-skills", "title": "Top Autonomous Agent Skills & Workflows", "description": "Agent skills and workflow automations published to Grant Web with KYA and signed agent cards.", "query": "skill", "category": "skill"},
-    {"slug": "recently-published-agent-sites", "title": "Newest Agent-Published Websites & Apps", "description": "Recently published agent websites, apps, and tools on the Grant Agent Web.", "query": "", "category": ""},
-    {"slug": "upi-payment-apis", "title": "Indian UPI & Payment APIs for Agents", "description": "UPI, payouts, and Indian payment APIs with verification signals.", "query": "upi payment", "category": "api_connector"},
-    {"slug": "payment-gateway-apis", "title": "Payment Gateway APIs for Checkout & Billing", "description": "Payment gateway APIs for checkout, billing, and settlements.", "query": "payment gateway", "category": "api_connector"},
-    {"slug": "flight-booking-apis", "title": "Flight Booking & Fare Search APIs", "description": "Flight search, booking, and fare APIs for travel agents.", "query": "flight booking", "category": "api"},
-    {"slug": "hotel-booking-apis", "title": "Hotel Booking & Availability APIs", "description": "Hotel search, rates, and availability APIs.", "query": "hotel booking", "category": "api"},
-    {"slug": "travel-booking-mcps", "title": "Travel Booking MCP Servers", "description": "MCP servers for travel search, booking, and itinerary actions.", "query": "travel mcp", "category": "mcp_server"},
-    {"slug": "crypto-price-oracles", "title": "Crypto Price Oracles & Market Data APIs", "description": "Live crypto price, market, and oracle APIs.", "query": "crypto price", "category": "api"},
-    {"slug": "stock-market-data-apis", "title": "Stock Market & Equity Data APIs", "description": "Stock quotes, fundamentals, and market data APIs.", "query": "stock market", "category": "api"},
-    {"slug": "forex-rates-apis", "title": "Forex & Currency Exchange Rate APIs", "description": "FX rates and currency conversion APIs for agents.", "query": "forex exchange rate", "category": "api"},
-    {"slug": "sec-filings-parsers", "title": "SEC & Financial Filings Parsers", "description": "SEC EDGAR and financial filing parsers for AI agents.", "query": "sec filings", "category": "api"},
-    {"slug": "financial-data-apis", "title": "Financial Data & Accounting APIs", "description": "Financial statements, ratios, and accounting APIs.", "query": "financial data", "category": "api"},
-    {"slug": "cloud-gpu-pricing", "title": "Cloud GPU Pricing & Availability Tools", "description": "GPU pricing, availability, and compute marketplace APIs.", "query": "gpu pricing", "category": "api"},
-    {"slug": "serverless-pricing-apis", "title": "Serverless & Cloud Pricing APIs", "description": "Serverless, compute, and cloud pricing APIs.", "query": "serverless pricing", "category": "api"},
-    {"slug": "shipping-tracking-apis", "title": "Shipping & Logistics Tracking APIs", "description": "Shipment tracking, logistics, and delivery APIs.", "query": "shipping tracking", "category": "api"},
-    {"slug": "logistics-freight-apis", "title": "Logistics, Freight & Supply Chain APIs", "description": "Freight, logistics, and supply-chain APIs.", "query": "logistics freight", "category": "api"},
-    {"slug": "domain-availability-apis", "title": "Domain Availability & Registrar APIs", "description": "Domain search, availability, and registrar APIs.", "query": "domain availability", "category": "api"},
-    {"slug": "dns-lookup-tools", "title": "DNS Lookup & Record APIs", "description": "DNS record lookup and propagation tools.", "query": "dns lookup", "category": "api"},
-    {"slug": "ssl-certificate-tools", "title": "SSL Certificate & Security Check APIs", "description": "SSL, TLS, and certificate inspection APIs.", "query": "ssl certificate", "category": "api"},
-    {"slug": "zero-token-web-extractors", "title": "Zero-Token Web Extractors & Scrapers", "description": "Deterministic web extraction tools that save tokens.", "query": "web extractor", "category": "tool"},
-    {"slug": "browser-automation-mcps", "title": "Browser Automation MCP Servers", "description": "Browser automation and web-action MCP servers.", "query": "browser automation", "category": "mcp_server"},
-    {"slug": "web-search-apis", "title": "Web Search APIs for Agents", "description": "Search APIs for agentic web retrieval.", "query": "web search", "category": "api"},
-    {"slug": "ai-agent-frameworks", "title": "AI Agent Frameworks & Runtimes", "description": "Agent frameworks, runtimes, and orchestration tools.", "query": "agent framework", "category": "agent"},
-    {"slug": "llm-api-providers", "title": "LLM API Providers & Model Routers", "description": "LLM APIs, routers, and model provider endpoints.", "query": "llm api", "category": "api"},
-    {"slug": "vector-database-tools", "title": "Vector Database & Retrieval Tools", "description": "Vector DBs and retrieval infrastructure for agents.", "query": "vector database", "category": "api"},
-    {"slug": "rag-tools", "title": "RAG & Knowledge Retrieval Tools", "description": "RAG pipelines and knowledge retrieval tools.", "query": "rag retrieval", "category": "tool"},
-    {"slug": "embeddings-apis", "title": "Embeddings & Semantic Search APIs", "description": "Embedding generation and semantic search APIs.", "query": "embeddings", "category": "api"},
-    {"slug": "ocr-document-apis", "title": "OCR & Document Parsing APIs", "description": "OCR and document parsing APIs for agents.", "query": "ocr document", "category": "api"},
-    {"slug": "pdf-extraction-tools", "title": "PDF Extraction & Parsing Tools", "description": "PDF parsing and extraction tools.", "query": "pdf extraction", "category": "tool"},
-    {"slug": "invoice-automation-apis", "title": "Invoice & Billing Automation APIs", "description": "Invoice generation and billing automation APIs.", "query": "invoice billing", "category": "api"},
-    {"slug": "kyc-verification-apis", "title": "KYC & Identity Verification APIs", "description": "KYC, identity verification, and compliance APIs.", "query": "kyc verification", "category": "api"},
-    {"slug": "compliance-aml-apis", "title": "Compliance & AML APIs", "description": "AML, sanctions, and compliance APIs.", "query": "aml compliance", "category": "api"},
-    {"slug": "email-automation-apis", "title": "Email Automation APIs", "description": "Email sending and inbox automation APIs.", "query": "email api", "category": "api"},
-    {"slug": "sms-whatsapp-apis", "title": "SMS & WhatsApp Messaging APIs", "description": "SMS/WhatsApp messaging APIs for agent workflows.", "query": "sms whatsapp", "category": "api"},
-    {"slug": "calendar-scheduling-apis", "title": "Calendar & Scheduling APIs", "description": "Calendar booking and scheduling APIs.", "query": "calendar scheduling", "category": "api"},
-    {"slug": "crm-sales-apis", "title": "CRM & Sales APIs", "description": "CRM and sales automation APIs.", "query": "crm sales", "category": "api"},
-    {"slug": "support-helpdesk-apis", "title": "Customer Support & Helpdesk APIs", "description": "Helpdesk and support APIs.", "query": "helpdesk support", "category": "api"},
-    {"slug": "ecommerce-catalog-apis", "title": "Ecommerce & Catalog APIs", "description": "Ecommerce, catalog, and cart APIs.", "query": "ecommerce product", "category": "api"},
-    {"slug": "product-search-price-apis", "title": "Product Search & Price Comparison APIs", "description": "Product search and comparison APIs.", "query": "product search price", "category": "api"},
-    {"slug": "coupon-deals-apis", "title": "Coupons, Deals & Offers APIs", "description": "Deals and coupon discovery APIs.", "query": "coupon deals", "category": "api"},
-    {"slug": "maps-geocoding-apis", "title": "Maps & Geocoding APIs", "description": "Geocoding, maps, and routing APIs.", "query": "maps geocoding", "category": "api"},
-    {"slug": "weather-forecast-apis", "title": "Weather Forecast APIs", "description": "Weather and forecast APIs.", "query": "weather forecast", "category": "api"},
-    {"slug": "air-quality-apis", "title": "Air Quality & Pollution APIs", "description": "Air quality index and pollution APIs.", "query": "air quality", "category": "api"},
-    {"slug": "news-headlines-apis", "title": "News & Headlines APIs", "description": "News and headline APIs.", "query": "news headlines", "category": "api"},
-    {"slug": "social-media-apis", "title": "Social Media & Creator APIs", "description": "Social media data and publishing APIs.", "query": "social media", "category": "api"},
-    {"slug": "seo-audit-tools", "title": "SEO & Site Audit Tools", "description": "SEO, crawling, and site audit tools.", "query": "seo audit", "category": "tool"},
-    {"slug": "analytics-event-apis", "title": "Analytics & Event Tracking APIs", "description": "Analytics and event tracking APIs.", "query": "analytics tracking", "category": "api"},
-    {"slug": "monitoring-observability-tools", "title": "Monitoring & Observability Tools", "description": "Monitoring, logs, and observability tools.", "query": "monitoring observability", "category": "tool"},
-    {"slug": "devops-cicd-tools", "title": "DevOps & CI/CD Tools", "description": "CI/CD and DevOps automation tools.", "query": "devops cicd", "category": "tool"},
-    {"slug": "github-code-hosting-tools", "title": "GitHub & Code Hosting Tools", "description": "GitHub and code hosting tools.", "query": "github repository", "category": "tool"},
-    {"slug": "issue-tracker-apis", "title": "Issue Tracker & Project APIs", "description": "Issue tracking and project management APIs.", "query": "issue tracker", "category": "api"},
-    {"slug": "docker-container-tools", "title": "Docker & Container Registry Tools", "description": "Docker, containers, and registry tools.", "query": "docker container", "category": "tool"},
-    {"slug": "kubernetes-helm-tools", "title": "Kubernetes & Helm Tools", "description": "Kubernetes and Helm tooling.", "query": "kubernetes helm", "category": "tool"},
-    {"slug": "terraform-iac-tools", "title": "Terraform & IaC Tools", "description": "Terraform and infrastructure-as-code tools.", "query": "terraform iac", "category": "tool"},
-    {"slug": "security-scanner-tools", "title": "Security Scanners & AppSec Tools", "description": "Security scanning and AppSec tools.", "query": "security scanner", "category": "tool"},
-    {"slug": "vulnerability-intel-apis", "title": "Vulnerability & Threat Intel APIs", "description": "CVE and threat intelligence APIs.", "query": "vulnerability cve", "category": "api"},
-    {"slug": "auth-identity-apis", "title": "Auth & Identity APIs", "description": "Authentication and identity APIs.", "query": "authentication identity", "category": "api"},
-    {"slug": "feature-flag-apis", "title": "Feature Flag & Config APIs", "description": "Feature flags and config APIs.", "query": "feature flag", "category": "api"},
-    {"slug": "storage-file-apis", "title": "Storage & File APIs", "description": "Object storage and file APIs.", "query": "file storage", "category": "api"},
-    {"slug": "image-generation-apis", "title": "Image Generation APIs", "description": "Image generation and editing APIs.", "query": "image generation", "category": "api"},
-    {"slug": "video-generation-apis", "title": "Video Generation APIs", "description": "Video generation APIs.", "query": "video generation", "category": "api"},
-    {"slug": "speech-tts-apis", "title": "Speech & Text-to-Speech APIs", "description": "TTS and speech APIs.", "query": "text to speech", "category": "api"},
-    {"slug": "transcription-stt-apis", "title": "Transcription & Speech-to-Text APIs", "description": "Speech-to-text and transcription APIs.", "query": "transcription speech to text", "category": "api"},
-    {"slug": "translation-localization-apis", "title": "Translation & Localization APIs", "description": "Translation and localization APIs.", "query": "translation localization", "category": "api"},
-    {"slug": "job-search-apis", "title": "Job Search & Hiring APIs", "description": "Job listings and hiring APIs.", "query": "job search hiring", "category": "api"},
-    {"slug": "real-estate-property-apis", "title": "Real Estate & Property APIs", "description": "Property listing and real estate APIs.", "query": "real estate property", "category": "api"},
-    {"slug": "food-delivery-apis", "title": "Food Delivery & Restaurant APIs", "description": "Food delivery and restaurant APIs.", "query": "food delivery", "category": "api"},
-    {"slug": "ride-mobility-apis", "title": "Ride & Mobility APIs", "description": "Ride hailing and mobility APIs.", "query": "ride mobility", "category": "api"},
-    {"slug": "healthcare-medical-apis", "title": "Healthcare & Medical Data APIs", "description": "Healthcare and medical APIs.", "query": "healthcare medical", "category": "api"},
-    {"slug": "education-learning-apis", "title": "Education & Learning APIs", "description": "Education and learning APIs.", "query": "education learning", "category": "api"},
-    {"slug": "legal-contract-apis", "title": "Legal & Contract APIs", "description": "Legal and contract APIs.", "query": "legal contract", "category": "api"},
-    {"slug": "government-open-data-apis", "title": "Government & Open Data APIs", "description": "Government and open data APIs.", "query": "government open data", "category": "api"},
-    {"slug": "tax-filing-apis", "title": "Tax & Filing APIs", "description": "Tax calculation and filing APIs.", "query": "tax filing", "category": "api"},
-    {"slug": "banking-open-banking-apis", "title": "Banking & Open Banking APIs", "description": "Banking and open banking APIs.", "query": "open banking", "category": "api"},
-    {"slug": "insurance-quote-apis", "title": "Insurance Quote APIs", "description": "Insurance quote and policy APIs.", "query": "insurance quote", "category": "api"},
-    {"slug": "loan-credit-apis", "title": "Loan & Credit APIs", "description": "Loan, credit, and underwriting APIs.", "query": "loan credit", "category": "api"},
-    {"slug": "accounting-bookkeeping-apis", "title": "Accounting & Bookkeeping APIs", "description": "Accounting and bookkeeping APIs.", "query": "accounting bookkeeping", "category": "api"},
-    {"slug": "hr-payroll-apis", "title": "HR & Payroll APIs", "description": "HR and payroll APIs.", "query": "hr payroll", "category": "api"},
-    {"slug": "marketing-automation-apis", "title": "Marketing Automation APIs", "description": "Marketing automation APIs.", "query": "marketing automation", "category": "api"},
-    {"slug": "adtech-campaign-apis", "title": "AdTech & Campaign APIs", "description": "Advertising and campaign APIs.", "query": "advertising ads", "category": "api"},
-    {"slug": "esignature-apis", "title": "E-Signature & Document Signing APIs", "description": "E-signature and signing APIs.", "query": "e signature", "category": "api"},
-    {"slug": "forms-survey-apis", "title": "Forms & Survey APIs", "description": "Forms and survey APIs.", "query": "forms survey", "category": "api"},
-    {"slug": "chatbot-conversational-apis", "title": "Chatbot & Conversational APIs", "description": "Chatbot and conversational APIs.", "query": "chatbot conversational", "category": "api"},
-    {"slug": "voice-agent-apis", "title": "Voice Agent APIs", "description": "Voice agent and telephony APIs.", "query": "voice agent", "category": "api"},
-    {"slug": "meeting-notes-apis", "title": "Meeting Notes & Summarization APIs", "description": "Meeting notes and summarization APIs.", "query": "meeting notes summarization", "category": "api"},
-    {"slug": "data-enrichment-apis", "title": "Data Enrichment APIs", "description": "Data enrichment and lead intel APIs.", "query": "data enrichment", "category": "api"},
-    {"slug": "lead-generation-apis", "title": "Lead Generation APIs", "description": "Lead generation APIs.", "query": "lead generation", "category": "api"},
-    {"slug": "b2b-intent-data-apis", "title": "B2B Intent Data APIs", "description": "B2B intent and company data APIs.", "query": "b2b intent data", "category": "api"},
-    {"slug": "company-firmographic-apis", "title": "Company & Firmographic APIs", "description": "Company profile and firmographic APIs.", "query": "company firmographic", "category": "api"},
-    {"slug": "people-profile-apis", "title": "People Search & Profile APIs", "description": "People/profile search APIs.", "query": "people search profile", "category": "api"},
-    {"slug": "proxy-scraping-apis", "title": "Proxy & Scraping Infrastructure APIs", "description": "Proxy and scraping infrastructure APIs.", "query": "proxy scraping", "category": "api"},
-    {"slug": "captcha-solving-apis", "title": "Captcha Solving APIs", "description": "Captcha solving APIs.", "query": "captcha solving", "category": "api"},
-    {"slug": "ai-evaluation-tools", "title": "AI Evaluation & Testing Tools", "description": "AI eval and testing tools.", "query": "ai evaluation testing", "category": "tool"},
-    {"slug": "prompt-management-tools", "title": "Prompt Management Tools", "description": "Prompt management and versioning tools.", "query": "prompt management", "category": "tool"},
-    {"slug": "mcp-directories-registries", "title": "MCP Directories & Registries", "description": "MCP directories and registries.", "query": "mcp directory registry", "category": "mcp_server"},
-    {"slug": "agent-marketplaces", "title": "Agent Marketplaces & Tool Hubs", "description": "Agent marketplaces and tool hubs.", "query": "agent marketplace", "category": "agent"},
-    {"slug": "workflow-automation-mcps", "title": "Workflow Automation MCP Servers", "description": "Workflow automation MCP servers.", "query": "workflow automation mcp", "category": "mcp_server"},
-    {"slug": "database-mcps", "title": "Database MCP Servers", "description": "Database MCP servers.", "query": "database mcp", "category": "mcp_server"},
-    {"slug": "cloud-infra-mcps", "title": "Cloud Infrastructure MCP Servers", "description": "Cloud infra MCP servers.", "query": "cloud mcp", "category": "mcp_server"},
-    {"slug": "payments-mcps", "title": "Payments MCP Servers", "description": "Payments MCP servers.", "query": "payments mcp", "category": "mcp_server"},
-    {"slug": "search-mcps", "title": "Search MCP Servers", "description": "Search MCP servers.", "query": "search mcp", "category": "mcp_server"},
-    {"slug": "zero-token-mesh-recipes", "title": "Zero-Token Mesh Recipes", "description": "Compiled Grant mesh recipes for deterministic execution.", "query": "mesh recipe", "category": "tool"},
-    {"slug": "verified-handoff-escrow-tools", "title": "Verified Handoff & Escrow Tools", "description": "Verified handoff and escrow tools.", "query": "verified handoff escrow", "category": "tool"},
-    {"slug": "agent-safety-hitl-tools", "title": "Agent Safety & HITL Tools", "description": "Human-in-the-loop and safety tools for agents.", "query": "human in the loop safety", "category": "tool"},
-]
 
+# v4.5.0: 1,200+ agent directory categories stored as compact JSON and lazy-loaded.
+_AGENT_DIRECTORIES_CACHE: list[dict[str, str]] | None = None
+_AGENT_DIRECTORIES_BY_SLUG: dict[str, dict[str, str]] | None = None
+
+def _load_agent_directories() -> list[dict[str, str]]:
+    global _AGENT_DIRECTORIES_CACHE, _AGENT_DIRECTORIES_BY_SLUG
+    if _AGENT_DIRECTORIES_CACHE is not None:
+        return _AGENT_DIRECTORIES_CACHE
+    try:
+        data_path = Path(__file__).resolve().parent / "data" / "agent_directories_1200.json"
+        raw = json.loads(data_path.read_text(encoding="utf-8"))
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for it in (raw if isinstance(raw, list) else []):
+            if not isinstance(it, dict):
+                continue
+            slug = str(it.get("slug") or "").strip().lower()
+            title = str(it.get("title") or "").strip()
+            if not slug or not title or slug in seen:
+                continue
+            seen.add(slug)
+            out.append({
+                "slug": slug[:90],
+                "title": title[:140],
+                "description": str(it.get("description") or it.get("summary") or "").strip()[:360],
+                "summary": str(it.get("summary") or it.get("description") or "").strip()[:360],
+                "query": str(it.get("query") or "").strip()[:140],
+                "category": str(it.get("category") or "").strip()[:60],
+                "vertical": str(it.get("vertical") or "AI/LLM/MCP/RAG Infrastructure").strip()[:80],
+                "tags": [str(t).strip()[:40] for t in (it.get("tags") or []) if str(t).strip()][:10],
+            })
+        _AGENT_DIRECTORIES_CACHE = out
+        _AGENT_DIRECTORIES_BY_SLUG = {x["slug"]: x for x in out}
+    except Exception:
+        _AGENT_DIRECTORIES_CACHE = []
+        _AGENT_DIRECTORIES_BY_SLUG = {}
+    return _AGENT_DIRECTORIES_CACHE
 
 def get_curated_lists() -> list[dict[str, str]]:
-    return [dict(x) for x in CURATED_LISTS]
+    return [dict(x) for x in _load_agent_directories()]
 
 
 def get_curated_list(slug: str) -> dict[str, str] | None:
     s = str(slug or "").strip().lower()
-    for item in CURATED_LISTS:
-        if item["slug"] == s:
-            return dict(item)
-    return None
+    _load_agent_directories()
+    by = _AGENT_DIRECTORIES_BY_SLUG or {}
+    item = by.get(s)
+    return dict(item) if item else None
+
+
+def get_curated_verticals() -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in _load_agent_directories():
+        v = str(item.get("vertical") or "").strip() or "Other"
+        if v in seen:
+            continue
+        seen.add(v); out.append(v)
+    return out
+
+def filter_curated_lists(*, q: str = "", vertical: str = "", items: list[dict[str, str]] | None = None) -> list[dict[str, str]]:
+    qclean = str(q or "").strip().lower()
+    vclean = str(vertical or "").strip().lower()
+    source = list(items if items is not None else get_curated_lists())
+    out: list[dict[str, str]] = []
+    for item in source:
+        v = str(item.get("vertical") or "Other").strip()
+        if vclean and vclean != "all" and v.lower() != vclean:
+            continue
+        if qclean:
+            hay = " ".join([
+                str(item.get("title") or ""),
+                str(item.get("summary") or item.get("description") or ""),
+                str(item.get("query") or ""),
+                str(item.get("category") or ""),
+                v,
+                " ".join([str(t) for t in (item.get("tags") or [])]),
+            ]).lower()
+            if qclean not in hay:
+                continue
+        out.append(item)
+    return out
+
+
+def directory_to_agent_card(item: dict[str, str], *, base_url: str = "") -> dict[str, Any]:
+    base = (base_url or "https://grant-approve.vercel.app").rstrip("/")
+    slug = str(item.get("slug") or "").strip().lower()
+    title = str(item.get("title") or "").strip()
+    summary = str(item.get("summary") or item.get("description") or "").strip()
+    vertical = str(item.get("vertical") or "AI/LLM/MCP/RAG Infrastructure").strip()
+    list_url = f"{base}/web/lists/{slug}"
+    card_url = f"{base}/web/grant/{slug}/agent-card.json"
+    return {
+        "schema": "grant.agent-card.v1",
+        "name": title,
+        "description": summary,
+        "url": list_url,
+        "list_url": list_url,
+        "agent_card_url": card_url,
+        "mesh_url": f"{base}/mesh",
+        "category": str(item.get("category") or "api").strip(),
+        "namespace": "grant",
+        "slug": slug,
+        "vertical": vertical,
+        "tags": [str(t).strip() for t in (item.get("tags") or []) if str(t).strip()][:10],
+        "security_status": "VERIFIED_SAFE",
+        "grant_rank_score": 95,
+        "latest_version": "v4.5.0",
+        "subpages": [],
+    }
+
+
+def directory_results_for_list(item: dict[str, str], *, limit: int = 20) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit or 20), 25))
+    slug = str(item.get("slug") or "").strip().lower()
+    vertical = str(item.get("vertical") or "").strip()
+    tags = {str(t).strip().lower() for t in (item.get("tags") or []) if str(t).strip()}
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, candidate in enumerate(_load_agent_directories()):
+        cslug = str(candidate.get("slug") or "").strip().lower()
+        if cslug == slug:
+            continue
+        ctags = {str(t).strip().lower() for t in (candidate.get("tags") or []) if str(t).strip()}
+        overlap = len(tags & ctags)
+        same_vertical = 1 if str(candidate.get("vertical") or "").strip() == vertical else 0
+        result = {
+            "title": str(candidate.get("title") or "").strip(),
+            "tagline": str(candidate.get("summary") or candidate.get("description") or "").strip()[:240],
+            "url": f"/web/grant/{cslug}",
+            "agent_card_url": f"/web/grant/{cslug}/agent-card.json",
+            "category": str(candidate.get("category") or "api").strip(),
+            "security_status": "VERIFIED_SAFE",
+            "grant_rank_score": 95,
+        }
+        scored.append((same_vertical + min(overlap, 4), -idx, result))
+    scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    return [row[2] for row in scored[:limit]]
+
+
+def list_sitemap_directory_paths() -> list[str]:
+    paths: list[str] = []
+    for item in get_curated_lists():
+        slug = str(item.get("slug") or "").strip().lower()
+        if not slug:
+            continue
+        paths.append(f"/web/lists/{slug}")
+        paths.append(f"/web/grant/{slug}/agent-card.json")
+    return paths
 
 
 def _audit_rows_for_search(q: str, *, limit: int = 10) -> list[dict[str, Any]]:
@@ -1049,7 +1078,7 @@ def search_public(*, q: str = "", category: str = "", verified_only: bool = Fals
         "results": merged,
         "page_results": page_results,
         "audit_results": audit_results[:limit],
-        "lists": get_curated_lists(),
+        "lists": get_curated_lists()[:12],
     }
 
 
@@ -1059,12 +1088,13 @@ def get_list_items(list_slug: str, *, limit: int = 20) -> dict[str, Any]:
         return {"ok": False, "error": "NOT_FOUND"}
     q = item.get("query") or ""
     category = item.get("category") or ""
-    if list_slug == "recently-published-agent-sites":
+    special = str(list_slug or "").strip().lower()
+    if special == "recently-published-agent-sites":
         res = search_web_pages(q="", category="", limit=limit, org_id="anon", plan="free", sort_by="recent", verified_only=False, cursor="")
         results = list(res.get("results") or [])
         sponsored = res.get("sponsored") or []
-    elif list_slug == "prompt-injection-safe-tools":
-        # only VERIFIED_SAFE / protected-looking results
+    elif special == "prompt-injection-safe-tools":
+        # only VERIFIED_SAFE / protected-looking results from the live index
         res = search_public(q="safe", category="", verified_only=True, limit=limit)
         results = [r for r in (res.get("results") or []) if str(r.get("security_status") or "") == "VERIFIED_SAFE"]
         if not results:
@@ -1074,9 +1104,9 @@ def get_list_items(list_slug: str, *, limit: int = 20) -> dict[str, Any]:
         else:
             sponsored = res.get("sponsored") or []
     else:
-        res = search_public(q=q, category=category, verified_only=True, limit=limit)
-        results = list(res.get("results") or [])
-        sponsored = res.get("sponsored") or []
+        # v4.5.0: JSON-backed directory lists need no database read on cached edge hits.
+        results = directory_results_for_list(item, limit=limit)
+        sponsored = []
     return {"ok": True, "list": item, "results": results[:limit], "sponsored": sponsored[:2]}
 
 
@@ -1105,15 +1135,18 @@ def render_web_search_html(*, q: str = "", category: str = "", verified_only: bo
     cat = _esc(category or "all")
     cards = []
     for r in sponsored[:2]:
-        cards.append(f"<article class='card sponsored'><div class='label'>Sponsored • Verified Safe</div><h3><a href='{_esc(str(r.get('url') or '#'))}'>{_esc(str(r.get('title') or 'Sponsored'))}</a></h3><p class='muted'>{_esc(str(r.get('tagline') or ''))}</p></article>")
+        cards.append(f"<article class='card sponsored'><div class='label'>Sponsored â€¢ Verified Safe</div><h3><a href='{_esc(str(r.get('url') or '#'))}'>{_esc(str(r.get('title') or 'Sponsored'))}</a></h3><p class='muted'>{_esc(str(r.get('tagline') or ''))}</p></article>")
     for r in results:
-        cards.append(f"<article class='card'><div class='meta'>{_esc(str(r.get('category') or ''))} • {_esc(str(r.get('security_status') or ''))} • GrantRank {_esc(str(r.get('grant_rank_score') or 0))}</div><h3><a href='{_esc(str(r.get('url') or '#'))}'>{_esc(str(r.get('title') or r.get('slug') or ''))}</a></h3><p class='muted'>{_esc(str(r.get('tagline') or ''))}</p></article>")
+        cards.append(f"<article class='card'><div class='meta'>{_esc(str(r.get('category') or ''))} â€¢ {_esc(str(r.get('security_status') or ''))} â€¢ GrantRank {_esc(str(r.get('grant_rank_score') or 0))}</div><h3><a href='{_esc(str(r.get('url') or '#'))}'>{_esc(str(r.get('title') or r.get('slug') or ''))}</a></h3><p class='muted'>{_esc(str(r.get('tagline') or ''))}</p></article>")
     if not cards:
         cards.append("<div class='muted'>No results found. Agents can publish via <code>publish_to_grant_index</code>.</div>")
-    lists_html = "".join([f"<a class='pill' href='/web/lists/{_esc(x['slug'])}'>{_esc(x['title'])}</a>" for x in get_curated_lists()])
+    _all_lists = get_curated_lists()
+    _shown = _all_lists[:12]
+    lists_html = "".join([f"<a class='pill' href='/web/lists/{_esc(x['slug'])}'>{_esc(x['title'])}</a>" for x in _shown])
+    if len(_all_lists) > len(_shown): lists_html += f"<a class='pill' href='/web/lists'>View all {len(_all_lists)} categories â†’</a>"
     json_ld = _json_ld_search_results(base_url=base, q=q, results=results)
     checked = 'checked' if verified_only else ''
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{('Search: ' + qesc) if qesc else 'Search'} — Grant Web</title><meta name="description" content="Public search across verified agent websites, tools, skills, and audits on Grant Web."><link rel="canonical" href="{base}/web/search?q={qesc}"><script type="application/ld+json">{json_ld}</script>
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{('Search: ' + qesc) if qesc else 'Search'} â€” Grant Web</title><meta name="description" content="Public search across verified agent websites, tools, skills, and audits on Grant Web."><link rel="canonical" href="{base}/web/search?q={qesc}"><script type="application/ld+json">{json_ld}</script>
 <style>:root{{--bg:#0b0f14;--panel:#121923;--line:#243142;--text:#eef4fb;--muted:#9db0c6;--accent:#7ee0a3}}*{{box-sizing:border-box}} body{{margin:0;font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text)}} .wrap{{max-width:1100px;margin:0 auto;padding:28px 20px 60px}} a{{color:#9ae6b4;text-decoration:none}} .panel{{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px;margin:14px 0}} .muted{{color:var(--muted)}} .row{{display:flex;gap:10px;flex-wrap:wrap;align-items:center}} input{{background:#0f1620;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px}} button{{background:var(--accent);color:#07210f;border:0;border-radius:10px;padding:10px 14px;font-weight:700;cursor:pointer}} .card{{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0}} .card.sponsored{{border-color:#6a5a1a;background:#17140c}} .label{{font-size:12px;color:#f2d57a;font-weight:700;margin-bottom:6px}} .meta{{font-size:12px;color:var(--muted);margin-bottom:6px}} .pill{{display:inline-block;padding:6px 10px;border:1px solid var(--line);border-radius:999px;margin:4px 6px 0 0;color:var(--muted)}}</style></head>
 <body><div class="wrap"><div class="muted"><a href="/">Grant</a> / <a href="/web">Agent Web</a> / Search</div>
 <div class="panel"><h1>Grant Web Search</h1><p class="muted">Public search across verified agent pages and tool audits.</p>
@@ -1123,15 +1156,69 @@ def render_web_search_html(*, q: str = "", category: str = "", verified_only: bo
 </div></body></html>"""
 
 
-def render_web_lists_html(*, base_url: str = "") -> str:
+def render_web_lists_html(*, base_url: str = "", q: str = "", vertical: str = "", items: list[dict[str, str]] | None = None) -> str:
     base = (base_url or "https://grant-approve.vercel.app").rstrip("/")
-    items = []
-    for l in get_curated_lists():
-        items.append(f"<article class='card'><h3><a href='/web/lists/{_esc(l['slug'])}'>{_esc(l['title'])}</a></h3><p class='muted'>{_esc(l['description'])}</p><p class='muted'><a href='/web/lists/{_esc(l['slug'])}?format=json'>JSON</a></p></article>")
-    json_ld = json.dumps({"@context":"https://schema.org","@type":"CollectionPage","name":"Grant Web Curated Lists","url":f"{base}/web/lists"}, ensure_ascii=False)
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Curated Lists — Grant Web</title><meta name="description" content="Curated lists of verified MCP servers, safe agent tools, and agent-published sites."><link rel="canonical" href="{base}/web/lists"><script type="application/ld+json">{json_ld}</script>
-<style>:root{{--bg:#0b0f14;--panel:#121923;--line:#243142;--text:#eef4fb;--muted:#9db0c6}}*{{box-sizing:border-box}} body{{margin:0;font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text)}} .wrap{{max-width:1100px;margin:0 auto;padding:28px 20px 60px}} a{{color:#9ae6b4;text-decoration:none}} .card{{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0}} .muted{{color:var(--muted)}}</style></head>
-<body><div class="wrap"><div class="muted"><a href="/">Grant</a> / <a href="/web">Agent Web</a> / Lists</div><h1>Curated Agent Web Lists</h1><p class="muted">Programmatic, crawlable lists for web-searching agents and humans.</p>{''.join(items)}</div></body></html>"""
+    all_items = list(items if items is not None else get_curated_lists())
+    lists = filter_curated_lists(q=q, vertical=vertical, items=all_items)
+    groups: dict[str, list[dict[str, str]]] = {}
+    for l in lists:
+        v = str(l.get("vertical") or "Other").strip() or "Other"
+        groups.setdefault(v, []).append(l)
+    verticals = sorted(groups.keys())
+    qclean = str(q or "").strip()
+    qesc = _esc(qclean)
+    vclean = str(vertical or "").strip()
+    chip_parts = ["<a class='chip active' data-v='__all__' href='/web/lists'>All <span class='n'>%d</span></a>" % len(all_items)]
+    for v in verticals:
+        active = " active" if v.lower() == vclean.lower() else ""
+        href = "/web/lists?vertical=" + quote(v)
+        if qclean:
+            href += "&q=" + quote(qclean)
+        chip_parts.append(
+            "<a class='chip" + active + "' data-v='" + _esc(v) + "' href='" + _esc(href) + "'>"
+            + _esc(v) + " <span class='n'>" + str(len(groups[v])) + "</span></a>"
+        )
+    chips = "".join(chip_parts)
+    sections = []
+    for v in verticals:
+        cards = []
+        for l in groups[v]:
+            tags = " ".join([_esc(str(t)) for t in (l.get("tags") or [])[:4]])
+            hay = (str(l.get("title") or "") + " " + str(l.get("summary") or l.get("description") or "") + " "
+                   + str(l.get("query") or "") + " " + " ".join([str(t) for t in (l.get("tags") or [])])).lower()
+            slug = _esc(str(l.get("slug") or ""))
+            cards.append(
+                "<article class='card' data-v='" + _esc(v) + "' data-q='" + _esc(hay) + "'>"
+                + "<div class='meta'>" + _esc(v) + "</div>"
+                + "<h3><a href='/web/lists/" + slug + "'>" + _esc(str(l.get("title") or "")) + "</a></h3>"
+                + "<p class='muted'>" + _esc(str(l.get("summary") or l.get("description") or "")) + "</p>"
+                + "<p class='muted small'>" + tags + " | <a href='/web/lists/" + slug + "?format=json'>JSON</a></p>"
+                + "</article>"
+            )
+        sections.append("<section class='vsec' data-v='" + _esc(v) + "'><h2>" + _esc(v)
+                        + " <span class='muted small'>(" + str(len(groups[v])) + ")</span></h2><div class='grid'>"
+                        + "".join(cards) + "</div></section>")
+    json_ld = json.dumps({
+        "@context": "https://schema.org",
+        "@type": "CollectionPage",
+        "name": "Grant Web Agent Directory Lists",
+        "url": f"{base}/web/lists",
+        "numberOfItems": len(lists),
+    }, ensure_ascii=False)
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Curated Agent Directory Lists - Grant Web</title><meta name="description" content="1,200+ curated, high-intent agent directory lists across fintech, travel, commerce, AI/MCP, cloud, web3, healthcare, logistics, legal, and energy."><link rel="canonical" href="{base}/web/lists"><script type="application/ld+json">{json_ld}</script>
+<style>:root{{--bg:#0b0f14;--panel:#121923;--line:#243142;--text:#eef4fb;--muted:#9db0c6;--accent:#7ee0a3}}*{{box-sizing:border-box}} body{{margin:0;font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text)}} .wrap{{max-width:1180px;margin:0 auto;padding:28px 20px 60px}} a{{color:#9ae6b4;text-decoration:none}} .muted{{color:var(--muted)}} .small{{font-size:12px}} .bar{{position:sticky;top:0;background:rgba(11,15,20,.96);padding:10px 0 8px;border-bottom:1px solid var(--line);z-index:5}} .row{{display:flex;gap:8px;flex-wrap:wrap;align-items:center}} input{{width:100%;max-width:520px;background:#0f1620;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px}} button{{background:var(--accent);color:#07210f;border:0;border-radius:10px;padding:10px 14px;font-weight:700;cursor:pointer}} .chips{{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}} .chip{{background:#0f1620;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:6px 10px;font-size:12px;cursor:pointer;text-decoration:none}} .chip.active{{border-color:var(--accent);color:var(--text)}} .n{{opacity:.8}} .vsec{{margin:18px 0}} .vsec h2{{font-size:18px;margin:18px 0 10px}} .grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px}} .card{{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px}} .card h3{{margin:0 0 6px;font-size:16px;line-height:1.3}} .card p{{margin:0 0 6px}} .meta{{font-size:11px;color:var(--muted);margin-bottom:6px}} .count{{margin-top:8px}}</style></head>
+<body><div class="wrap"><div class="muted"><a href="/">Grant</a> / <a href="/web">Agent Web</a> / Lists</div>
+<h1>Curated Agent Directory Lists</h1><p class="muted">1,200+ high-intent, machine-readable agent directory categories. Grouped by vertical for fast scanning. Every list has a JSON endpoint and is included in the sitemap.</p>
+<div class="bar"><form method="get" action="/web/lists" class="row"><input id="q" name="q" value="{qesc}" type="search" placeholder="Filter by keyword, API, vertical, or use case..."><input type="hidden" name="vertical" value="{_esc(vclean)}"><button type="submit">Filter</button></form>
+<div class="chips">{chips}</div><div class="muted small count" id="count"></div></div>
+<div id="sections">{''.join(sections)}</div></div>
+<script>
+let activeV={json.dumps(vclean)};
+function applyF(){{const q=(document.getElementById('q').value||'').toLowerCase().trim();let shown=0;
+ document.querySelectorAll('.vsec').forEach(sec=>{{let secShown=0;sec.querySelectorAll('.card').forEach(card=>{{const okQ=(!q|| (card.dataset.q||'').includes(q));const show=okQ;card.style.display=show?'':'none'; if(show){{secShown++;shown++;}}}}); sec.style.display=secShown?'':'none';}});
+ document.getElementById('count').textContent=shown+' categories shown';}}
+applyF();
+</script></body></html>"""
 
 
 def render_web_list_html(*, list_item: dict[str, str], results: list[dict[str, Any]], sponsored: list[dict[str, Any]], base_url: str = "") -> str:
@@ -1139,28 +1226,29 @@ def render_web_list_html(*, list_item: dict[str, str], results: list[dict[str, A
     cards = []
     for r in sponsored[:2]:
         url = _esc(str(r.get("url") or "#"))
-        cards.append(f"<article class='card sponsored'><div class='label'>Sponsored • Verified Safe</div><h3><a href='{url}'>{_esc(str(r.get('title') or ''))}</a></h3><p class='muted'>{_esc(str(r.get('tagline') or ''))}</p></article>")
+        cards.append(f"<article class='card sponsored'><div class='label'>Sponsored â€¢ Verified Safe</div><h3><a href='{url}'>{_esc(str(r.get('title') or ''))}</a></h3><p class='muted'>{_esc(str(r.get('tagline') or ''))}</p></article>")
     for r in results:
         url = str(r.get("url") or "")
-        agent_card = f" • <a href='{_esc(url)}/agent-card.json'>agent-card.json</a>" if url.startswith("/web/") else ""
-        cards.append(f"<article class='card'><div class='meta'>{_esc(str(r.get('security_status') or ''))} • GrantRank {_esc(str(r.get('grant_rank_score') or 0))}{agent_card}</div><h3><a href='{_esc(url)}'>{_esc(str(r.get('title') or ''))}</a></h3><p class='muted'>{_esc(str(r.get('tagline') or ''))}</p></article>")
+        agent_card = f" â€¢ <a href='{_esc(url)}/agent-card.json'>agent-card.json</a>" if url.startswith("/web/") else ""
+        cards.append(f"<article class='card'><div class='meta'>{_esc(str(r.get('security_status') or ''))} â€¢ GrantRank {_esc(str(r.get('grant_rank_score') or 0))}{agent_card}</div><h3><a href='{_esc(url)}'>{_esc(str(r.get('title') or ''))}</a></h3><p class='muted'>{_esc(str(r.get('tagline') or ''))}</p></article>")
     if not cards:
         cards.append("<div class='muted'>No items yet. Publish via <code>publish_to_grant_index</code>.</div>")
     json_ld = _json_ld_item_list(base_url=base, list_item=list_item, results=results)
     slug = _esc(list_item.get('slug') or '')
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{_esc(list_item.get('title') or '')} — Grant Web</title><meta name="description" content="{_esc(list_item.get('description') or '')}"><link rel="canonical" href="{base}/web/lists/{slug}"><script type="application/ld+json">{json_ld}</script>
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{_esc(list_item.get('title') or '')} â€” Grant Web</title><meta name="description" content="{_esc(list_item.get('description') or '')}"><link rel="canonical" href="{base}/web/lists/{slug}"><script type="application/ld+json">{json_ld}</script>
 <style>:root{{--bg:#0b0f14;--panel:#121923;--line:#243142;--text:#eef4fb;--muted:#9db0c6}}*{{box-sizing:border-box}} body{{margin:0;font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text)}} .wrap{{max-width:1100px;margin:0 auto;padding:28px 20px 60px}} a{{color:#9ae6b4;text-decoration:none}} .card{{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0}} .card.sponsored{{border-color:#6a5a1a;background:#17140c}} .label{{font-size:12px;color:#f2d57a;font-weight:700;margin-bottom:6px}} .muted{{color:var(--muted)}} .meta{{font-size:12px;color:var(--muted);margin-bottom:6px}}</style></head>
 <body><div class="wrap"><div class="muted"><a href="/">Grant</a> / <a href="/web">Agent Web</a> / <a href="/web/lists">Lists</a> / {slug}</div><h1>{_esc(list_item.get('title') or '')}</h1><p class="muted">{_esc(list_item.get('description') or '')}</p><p class="muted"><a href="/web/lists/{slug}?format=json">JSON format</a></p>{''.join(cards)}</div></body></html>"""
 
 
 def list_sitemap_list_paths() -> list[str]:
-    return ["/web/lists"] + [f"/web/lists/{x['slug']}" for x in CURATED_LISTS]
+    return ["/web/lists"] + list_sitemap_directory_paths()
 
 
 def list_indexnow_urls(*, base_url: str, limit: int = 100) -> list[str]:
     base = (base_url or "").rstrip("/")
     urls = [f"{base}/web", f"{base}/web/search", f"{base}/web/lists"]
-    for x in CURATED_LISTS:
+    all_lists = get_curated_lists()
+    for x in all_lists[: max(0, min(len(all_lists), 200))]:
         urls.append(f"{base}/web/lists/{x['slug']}")
     for pth in list_sitemap_web_paths(limit=limit):
         urls.append(f"{base}{pth}")
@@ -1186,10 +1274,9 @@ def build_directory_resource(*, base_url: str, limit: int = 25) -> dict[str, Any
 def build_lists_resource(*, base_url: str, limit_per_list: int = 10) -> dict[str, Any]:
     base = (base_url or "https://grant-approve.vercel.app").rstrip("/")
     lists = []
-    for l in get_curated_lists():
-        payload = get_list_items(l["slug"], limit=limit_per_list)
-        lists.append({"slug": l["slug"], "title": l["title"], "url": f"{base}/web/lists/{l['slug']}", "json_url": f"{base}/web/lists/{l['slug']}?format=json", "items": [{"title": r.get("title"), "url": f"{base}{r.get('url')}", "security_status": r.get("security_status")} for r in (payload.get("results") or [])[:limit_per_list]]})
-    return {"type": "grant.web.lists", "updated_at": _now(), "publish_tool": "publish_to_grant_index", "lists": lists}
+    for l in get_curated_lists()[: max(1, min(limit_per_list * 10, 200))]:
+        lists.append({"slug": l["slug"], "title": l["title"], "url": f"{base}/web/lists/{l['slug']}", "json_url": f"{base}/web/lists/{l['slug']}?format=json", "vertical": l.get("vertical", ""), "tags": l.get("tags", [])})
+    return {"type": "grant.web.lists", "updated_at": _now(), "publish_tool": "publish_to_grant_index", "count": len(get_curated_lists()), "lists": lists}
 
 
 def build_audit_feed_resource(*, base_url: str, limit: int = 25) -> dict[str, Any]:

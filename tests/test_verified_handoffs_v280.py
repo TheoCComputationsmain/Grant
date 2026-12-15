@@ -1,4 +1,4 @@
-"""v2.8.0 Grant Gate — verified external agent handoffs (/v/{id})."""
+﻿"""v2.8.0 Grant Gate â€” verified external agent handoffs (/v/{id})."""
 import json
 import os
 import tempfile
@@ -243,7 +243,7 @@ def test_openapi_and_docs_and_surfaces_highlight_grant_gate(api):
     oas = api.get("/openapi.json")
     assert oas.status_code == 200
     doc = oas.json()
-    assert doc["info"]["version"] == "4.4.0"
+    assert doc["info"]["version"] == "4.5.0"
     assert "/v1/verified-handoffs" in doc["paths"]
     assert "/v1/verified-handoffs/{handoff_id}/counter-sign" in doc["paths"]
 

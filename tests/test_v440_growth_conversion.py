@@ -32,23 +32,50 @@ def api(monkeypatch):
     return TestClient(app)
 
 
-def test_curated_lists_100_plus_and_sitemap_cache(api: TestClient):
+def test_curated_lists_1200_plus_and_sitemap_cache(api: TestClient):
+    import time
     from grant.web_router import get_curated_lists
+    t0 = time.perf_counter()
     lists = get_curated_lists()
-    assert len(lists) >= 100
-    slugs = {x["slug"] for x in lists}
+    load_ms = (time.perf_counter() - t0) * 1000
+    assert len(lists) >= 1200
+    assert load_ms < 1500
+    slugs = [x["slug"] for x in lists]
+    assert len(slugs) == len(set(slugs))
+    titles = [str(x.get("title") or "").strip().lower() for x in lists]
+    assert len(titles) == len(set(titles))
     for needed in [
         "upi-payment-apis", "flight-booking-apis", "hotel-booking-apis", "crypto-price-oracles",
         "stock-market-data-apis", "sec-filings-parsers", "cloud-gpu-pricing", "shipping-tracking-apis",
         "domain-availability-apis", "dns-lookup-tools", "zero-token-web-extractors",
     ]:
-        assert needed in slugs
+        assert needed in set(slugs)
+    required_verticals = {
+        "Indian Fintech/UPI/GST/ONDC/Banking",
+        "Global Travel/Flights/Rail/Hotels",
+        "E-commerce/Shopify/Stripe/Razorpay",
+        "AI/LLM/MCP/RAG Infrastructure",
+        "Cloud/DevOps/Kubernetes/AWS/Vercel",
+        "Web3/Crypto/DeFi Oracles",
+        "Healthcare/FHIR/Biotech Data",
+        "Logistics/Supply-Chain Tracking",
+        "Legal/Compliance/SEC Parsers",
+        "Agriculture/Weather/Energy Data",
+    }
+    assert required_verticals.issubset({str(x.get("vertical") or "") for x in lists})
 
+    t1 = time.perf_counter()
     r = api.get("/web/lists")
+    dt_ms = (time.perf_counter() - t1) * 1000
     assert r.status_code == 200
+    assert dt_ms < 2000
     cc = r.headers.get("Cache-Control") or ""
     assert "s-maxage=86400" in cc
     assert "stale-while-revalidate=3600" in cc
+    body = r.text
+    assert "Curated Agent Directory Lists" in body
+    assert "Indian Fintech/UPI/GST/ONDC/Banking" in body
+    assert "Filter by keyword" in body
 
     r2 = api.get(f"/web/lists/{lists[0]['slug']}")
     assert r2.status_code == 200
@@ -56,10 +83,15 @@ def test_curated_lists_100_plus_and_sitemap_cache(api: TestClient):
 
     sm = api.get("/sitemap.xml")
     assert sm.status_code == 200
-    body = sm.text
-    assert "/web/lists" in body
+    sm_cc = sm.headers.get("Cache-Control") or ""
+    assert "s-maxage=86400" in sm_cc
+    sm_body = sm.text
+    assert "/web/lists" in sm_body
+    # all curated list slugs must be present
+    for slug in slugs:
+        assert f"/web/lists/{slug}" in sm_body
     for slug in ["upi-payment-apis", "flight-booking-apis", "cloud-gpu-pricing", "zero-token-web-extractors"]:
-        assert f"/web/lists/{slug}" in body
+        assert f"/web/lists/{slug}" in sm_body
 
 
 def test_free_burst_cap_default_50_and_429_topup_route(api: TestClient, monkeypatch):

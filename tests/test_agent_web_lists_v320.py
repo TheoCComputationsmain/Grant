@@ -1,4 +1,4 @@
-import json
+﻿import json
 import os
 import uuid
 
@@ -36,7 +36,7 @@ def test_seed_is_idempotent_and_populates_lists(api):
     assert (b.get("created") or {}).get("starter_pages", 0) == 0
 
     lists = get_curated_lists()
-    assert len(lists) >= 100  # v4.4.0: expanded to 100+ high-intent categories
+    assert len(lists) >= 1200  # v4.5.0: expanded to 1,200+ high-intent categories
     # original seeded lists should be populated by seeded official content
     seeded_slugs = {"best-mcp-servers", "prompt-injection-safe-tools", "coding-and-dev-agents", "database-and-api-connectors", "autonomous-workflow-skills", "recently-published-agent-sites"}
     for item in lists:
@@ -79,7 +79,7 @@ def test_web_lists_index_and_list_page_html_and_json(api):
 
     idx = api.get("/web/lists")
     assert idx.status_code == 200
-    assert "Curated Agent Web Lists" in idx.text
+    assert "Curated Agent Directory Lists" in idx.text
     assert "ItemList" not in idx.text  # index is CollectionPage
     assert "CollectionPage" in idx.text
 
