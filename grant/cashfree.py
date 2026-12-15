@@ -264,6 +264,74 @@ def _post_json(
     return decoded
 
 
+
+def create_custom_payment_link(
+    *,
+    link_id: str,
+    amount: float,
+    currency: str = "INR",
+    purpose: str,
+    customer_id: str,
+    return_url: str = "",
+    notify_url: str = "",
+    notes: dict[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+    public_base_url: str = "",
+    opener: Any | None = None,
+    timeout: float = 8.0,
+) -> dict[str, str]:
+    """Create a Cashfree-hosted payment link for custom Grant monetization flows (topup/merchant/fee)."""
+    environ = env if env is not None else os.environ
+    mode = provider_mode(environ)
+    app_id, secret, version = _config(environ)
+    cur = str(currency or _currency(environ)).strip().upper() or "INR"
+    if cur not in SUPPORTED_CURRENCIES:
+        raise CashfreeError("Cashfree currency is not supported.")
+    amt = round(float(amount), 2)
+    if amt <= 0:
+        raise CashfreeError("Plan price is not configured.")
+    lid = re.sub(r"[^A-Za-z0-9_-]", "_", str(link_id or "").strip())[:MAX_LINK_ID_LENGTH].strip("_")
+    if not lid:
+        lid = make_link_id(customer_id or "grant", "custom", "once")
+    request_id = str(uuid.uuid4())
+    idempotency_key = str(uuid.uuid5(IDEMPOTENCY_NAMESPACE, lid))
+    base_url = SANDBOX_BASE_URL if mode == "sandbox" else PRODUCTION_BASE_URL
+    base = str(public_base_url or environ.get("GRANT_PUBLIC_BASE_URL", "")).rstrip("/") or "https://grant-approve.vercel.app"
+    ret = str(return_url or "").strip() or f"{base}/account?checkout=returned"
+    notif = str(notify_url or "").strip() or f"{base}/v1/billing/webhook"
+    body: dict[str, Any] = {
+        "link_id": lid,
+        "link_amount": amt,
+        "link_currency": cur,
+        "link_purpose": str(purpose or "Grant payment")[:100],
+        "link_partial_payments": False,
+        "customer_details": {"customer_phone": _placeholder_phone(environ, mode)},
+        "link_meta": {
+            "notify_url": _https_url(notif, "notify URL"),
+            "return_url": _https_url(ret, "return URL"),
+            "upi_intent": False,
+        },
+        "link_notes": {k: str(v)[:100] for k, v in (notes or {"org_id": customer_id}).items() if v is not None},
+        "link_notify": {"send_sms": False, "send_email": False, "send_whatsapp": False},
+    }
+    headers = {
+        "content-type": "application/json",
+        "accept": "application/json",
+        "x-client-id": app_id,
+        "x-client-secret": secret,
+        "x-api-version": version,
+        "x-request-id": request_id,
+        "x-idempotency-key": idempotency_key,
+    }
+    response = _post_json(f"{base_url}/links", headers, body, timeout=timeout, opener=opener)
+    return {
+        "link_url": validate_link_url(str(response.get("link_url") or "")),
+        "link_id": str(response.get("link_id") or lid)[:MAX_LINK_ID_LENGTH],
+        "cf_link_id": str(response.get("cf_link_id") or ""),
+        "request_id": request_id,
+        "mode": mode,
+    }
+
 def create_payment_link(
     plan: str,
     cycle: str,

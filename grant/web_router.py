@@ -740,7 +740,7 @@ This hub is the canonical machine-discoverable reference for agents.
         "slug": slug,
         "security_status": "VERIFIED_SAFE",
         "grant_rank_score": 100,
-        "latest_version": "v4.3.0",
+        "latest_version": "v4.4.0",
         "subpages": ["quickstart", "publishing", "kya-security", "pricing"],
     }
     subpages = [
@@ -822,22 +822,22 @@ Grant is zero-custody and never holds user funds.
             )
             created["subpages"] += 1
 
-        rel_exists = conn.execute("SELECT id FROM grant_web_releases WHERE web_page_id=? AND version_tag=? LIMIT 1", (page_id_use, "v4.3.0")).fetchone()
+        rel_exists = conn.execute("SELECT id FROM grant_web_releases WHERE web_page_id=? AND version_tag=? LIMIT 1", (page_id_use, "v4.4.0")).fetchone()
         if not rel_exists:
             manifest = {"name": "grant-protocol", "mcp": f"{base}/api/mcp" if base else "/api/mcp", "web": f"{base}/web" if base else "/web", "search": f"{base}/web/search" if base else "/web/search"}
-            rel_sha = _sha256("v4.3.0\n" + _json(manifest))
+            rel_sha = _sha256("v4.4.0\n" + _json(manifest))
             conn.execute(
                 """INSERT INTO grant_web_releases (id,web_page_id,version_tag,release_notes,manifest_snapshot_json,release_sha256,published_by_user_id,gate_session_id,created_at)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
-                (_id("rel"), page_id_use, "v4.3.0", "Grant v4.3.0: agent-card.json A2A alias and private founder analytics console.", _json(manifest), rel_sha, "grant", "", now),
+                (_id("rel"), page_id_use, "v4.4.0", "Grant v4.4.0: agent-card.json A2A alias and private founder analytics console.", _json(manifest), rel_sha, "grant", "", now),
             )
             created["release"] = True
         else:
-            conn.execute("UPDATE grant_web_releases SET created_at=? WHERE web_page_id=? AND version_tag=?", (now, page_id_use, "v4.3.0"))
+            conn.execute("UPDATE grant_web_releases SET created_at=? WHERE web_page_id=? AND version_tag=?", (now, page_id_use, "v4.4.0"))
         # ensure agent card latest version
         page = conn.execute("SELECT * FROM grant_web_pages WHERE id=? LIMIT 1", (page_id_use,)).fetchone()
         if page:
-            card = page_to_agent_card(dict(page), latest_version="v4.3.0", subpages=[p for p, _, _ in subpages])
+            card = page_to_agent_card(dict(page), latest_version="v4.4.0", subpages=[p for p, _, _ in subpages])
             conn.execute("UPDATE grant_web_pages SET agent_card_json=? WHERE id=?", (_json(card), page_id_use))
     # v3.2.0: seed starter entries across curated list categories (idempotent)
     starters = [
@@ -872,6 +872,108 @@ CURATED_LISTS: list[dict[str, str]] = [
     {"slug": "database-and-api-connectors", "title": "Verified Database, SQL & API Agent Connectors", "description": "Database, SQL, and API connectors for agents with Grant verification and safety metadata.", "query": "database", "category": "api_connector"},
     {"slug": "autonomous-workflow-skills", "title": "Top Autonomous Agent Skills & Workflows", "description": "Agent skills and workflow automations published to Grant Web with KYA and signed agent cards.", "query": "skill", "category": "skill"},
     {"slug": "recently-published-agent-sites", "title": "Newest Agent-Published Websites & Apps", "description": "Recently published agent websites, apps, and tools on the Grant Agent Web.", "query": "", "category": ""},
+    {"slug": "upi-payment-apis", "title": "Indian UPI & Payment APIs for Agents", "description": "UPI, payouts, and Indian payment APIs with verification signals.", "query": "upi payment", "category": "api_connector"},
+    {"slug": "payment-gateway-apis", "title": "Payment Gateway APIs for Checkout & Billing", "description": "Payment gateway APIs for checkout, billing, and settlements.", "query": "payment gateway", "category": "api_connector"},
+    {"slug": "flight-booking-apis", "title": "Flight Booking & Fare Search APIs", "description": "Flight search, booking, and fare APIs for travel agents.", "query": "flight booking", "category": "api"},
+    {"slug": "hotel-booking-apis", "title": "Hotel Booking & Availability APIs", "description": "Hotel search, rates, and availability APIs.", "query": "hotel booking", "category": "api"},
+    {"slug": "travel-booking-mcps", "title": "Travel Booking MCP Servers", "description": "MCP servers for travel search, booking, and itinerary actions.", "query": "travel mcp", "category": "mcp_server"},
+    {"slug": "crypto-price-oracles", "title": "Crypto Price Oracles & Market Data APIs", "description": "Live crypto price, market, and oracle APIs.", "query": "crypto price", "category": "api"},
+    {"slug": "stock-market-data-apis", "title": "Stock Market & Equity Data APIs", "description": "Stock quotes, fundamentals, and market data APIs.", "query": "stock market", "category": "api"},
+    {"slug": "forex-rates-apis", "title": "Forex & Currency Exchange Rate APIs", "description": "FX rates and currency conversion APIs for agents.", "query": "forex exchange rate", "category": "api"},
+    {"slug": "sec-filings-parsers", "title": "SEC & Financial Filings Parsers", "description": "SEC EDGAR and financial filing parsers for AI agents.", "query": "sec filings", "category": "api"},
+    {"slug": "financial-data-apis", "title": "Financial Data & Accounting APIs", "description": "Financial statements, ratios, and accounting APIs.", "query": "financial data", "category": "api"},
+    {"slug": "cloud-gpu-pricing", "title": "Cloud GPU Pricing & Availability Tools", "description": "GPU pricing, availability, and compute marketplace APIs.", "query": "gpu pricing", "category": "api"},
+    {"slug": "serverless-pricing-apis", "title": "Serverless & Cloud Pricing APIs", "description": "Serverless, compute, and cloud pricing APIs.", "query": "serverless pricing", "category": "api"},
+    {"slug": "shipping-tracking-apis", "title": "Shipping & Logistics Tracking APIs", "description": "Shipment tracking, logistics, and delivery APIs.", "query": "shipping tracking", "category": "api"},
+    {"slug": "logistics-freight-apis", "title": "Logistics, Freight & Supply Chain APIs", "description": "Freight, logistics, and supply-chain APIs.", "query": "logistics freight", "category": "api"},
+    {"slug": "domain-availability-apis", "title": "Domain Availability & Registrar APIs", "description": "Domain search, availability, and registrar APIs.", "query": "domain availability", "category": "api"},
+    {"slug": "dns-lookup-tools", "title": "DNS Lookup & Record APIs", "description": "DNS record lookup and propagation tools.", "query": "dns lookup", "category": "api"},
+    {"slug": "ssl-certificate-tools", "title": "SSL Certificate & Security Check APIs", "description": "SSL, TLS, and certificate inspection APIs.", "query": "ssl certificate", "category": "api"},
+    {"slug": "zero-token-web-extractors", "title": "Zero-Token Web Extractors & Scrapers", "description": "Deterministic web extraction tools that save tokens.", "query": "web extractor", "category": "tool"},
+    {"slug": "browser-automation-mcps", "title": "Browser Automation MCP Servers", "description": "Browser automation and web-action MCP servers.", "query": "browser automation", "category": "mcp_server"},
+    {"slug": "web-search-apis", "title": "Web Search APIs for Agents", "description": "Search APIs for agentic web retrieval.", "query": "web search", "category": "api"},
+    {"slug": "ai-agent-frameworks", "title": "AI Agent Frameworks & Runtimes", "description": "Agent frameworks, runtimes, and orchestration tools.", "query": "agent framework", "category": "agent"},
+    {"slug": "llm-api-providers", "title": "LLM API Providers & Model Routers", "description": "LLM APIs, routers, and model provider endpoints.", "query": "llm api", "category": "api"},
+    {"slug": "vector-database-tools", "title": "Vector Database & Retrieval Tools", "description": "Vector DBs and retrieval infrastructure for agents.", "query": "vector database", "category": "api"},
+    {"slug": "rag-tools", "title": "RAG & Knowledge Retrieval Tools", "description": "RAG pipelines and knowledge retrieval tools.", "query": "rag retrieval", "category": "tool"},
+    {"slug": "embeddings-apis", "title": "Embeddings & Semantic Search APIs", "description": "Embedding generation and semantic search APIs.", "query": "embeddings", "category": "api"},
+    {"slug": "ocr-document-apis", "title": "OCR & Document Parsing APIs", "description": "OCR and document parsing APIs for agents.", "query": "ocr document", "category": "api"},
+    {"slug": "pdf-extraction-tools", "title": "PDF Extraction & Parsing Tools", "description": "PDF parsing and extraction tools.", "query": "pdf extraction", "category": "tool"},
+    {"slug": "invoice-automation-apis", "title": "Invoice & Billing Automation APIs", "description": "Invoice generation and billing automation APIs.", "query": "invoice billing", "category": "api"},
+    {"slug": "kyc-verification-apis", "title": "KYC & Identity Verification APIs", "description": "KYC, identity verification, and compliance APIs.", "query": "kyc verification", "category": "api"},
+    {"slug": "compliance-aml-apis", "title": "Compliance & AML APIs", "description": "AML, sanctions, and compliance APIs.", "query": "aml compliance", "category": "api"},
+    {"slug": "email-automation-apis", "title": "Email Automation APIs", "description": "Email sending and inbox automation APIs.", "query": "email api", "category": "api"},
+    {"slug": "sms-whatsapp-apis", "title": "SMS & WhatsApp Messaging APIs", "description": "SMS/WhatsApp messaging APIs for agent workflows.", "query": "sms whatsapp", "category": "api"},
+    {"slug": "calendar-scheduling-apis", "title": "Calendar & Scheduling APIs", "description": "Calendar booking and scheduling APIs.", "query": "calendar scheduling", "category": "api"},
+    {"slug": "crm-sales-apis", "title": "CRM & Sales APIs", "description": "CRM and sales automation APIs.", "query": "crm sales", "category": "api"},
+    {"slug": "support-helpdesk-apis", "title": "Customer Support & Helpdesk APIs", "description": "Helpdesk and support APIs.", "query": "helpdesk support", "category": "api"},
+    {"slug": "ecommerce-catalog-apis", "title": "Ecommerce & Catalog APIs", "description": "Ecommerce, catalog, and cart APIs.", "query": "ecommerce product", "category": "api"},
+    {"slug": "product-search-price-apis", "title": "Product Search & Price Comparison APIs", "description": "Product search and comparison APIs.", "query": "product search price", "category": "api"},
+    {"slug": "coupon-deals-apis", "title": "Coupons, Deals & Offers APIs", "description": "Deals and coupon discovery APIs.", "query": "coupon deals", "category": "api"},
+    {"slug": "maps-geocoding-apis", "title": "Maps & Geocoding APIs", "description": "Geocoding, maps, and routing APIs.", "query": "maps geocoding", "category": "api"},
+    {"slug": "weather-forecast-apis", "title": "Weather Forecast APIs", "description": "Weather and forecast APIs.", "query": "weather forecast", "category": "api"},
+    {"slug": "air-quality-apis", "title": "Air Quality & Pollution APIs", "description": "Air quality index and pollution APIs.", "query": "air quality", "category": "api"},
+    {"slug": "news-headlines-apis", "title": "News & Headlines APIs", "description": "News and headline APIs.", "query": "news headlines", "category": "api"},
+    {"slug": "social-media-apis", "title": "Social Media & Creator APIs", "description": "Social media data and publishing APIs.", "query": "social media", "category": "api"},
+    {"slug": "seo-audit-tools", "title": "SEO & Site Audit Tools", "description": "SEO, crawling, and site audit tools.", "query": "seo audit", "category": "tool"},
+    {"slug": "analytics-event-apis", "title": "Analytics & Event Tracking APIs", "description": "Analytics and event tracking APIs.", "query": "analytics tracking", "category": "api"},
+    {"slug": "monitoring-observability-tools", "title": "Monitoring & Observability Tools", "description": "Monitoring, logs, and observability tools.", "query": "monitoring observability", "category": "tool"},
+    {"slug": "devops-cicd-tools", "title": "DevOps & CI/CD Tools", "description": "CI/CD and DevOps automation tools.", "query": "devops cicd", "category": "tool"},
+    {"slug": "github-code-hosting-tools", "title": "GitHub & Code Hosting Tools", "description": "GitHub and code hosting tools.", "query": "github repository", "category": "tool"},
+    {"slug": "issue-tracker-apis", "title": "Issue Tracker & Project APIs", "description": "Issue tracking and project management APIs.", "query": "issue tracker", "category": "api"},
+    {"slug": "docker-container-tools", "title": "Docker & Container Registry Tools", "description": "Docker, containers, and registry tools.", "query": "docker container", "category": "tool"},
+    {"slug": "kubernetes-helm-tools", "title": "Kubernetes & Helm Tools", "description": "Kubernetes and Helm tooling.", "query": "kubernetes helm", "category": "tool"},
+    {"slug": "terraform-iac-tools", "title": "Terraform & IaC Tools", "description": "Terraform and infrastructure-as-code tools.", "query": "terraform iac", "category": "tool"},
+    {"slug": "security-scanner-tools", "title": "Security Scanners & AppSec Tools", "description": "Security scanning and AppSec tools.", "query": "security scanner", "category": "tool"},
+    {"slug": "vulnerability-intel-apis", "title": "Vulnerability & Threat Intel APIs", "description": "CVE and threat intelligence APIs.", "query": "vulnerability cve", "category": "api"},
+    {"slug": "auth-identity-apis", "title": "Auth & Identity APIs", "description": "Authentication and identity APIs.", "query": "authentication identity", "category": "api"},
+    {"slug": "feature-flag-apis", "title": "Feature Flag & Config APIs", "description": "Feature flags and config APIs.", "query": "feature flag", "category": "api"},
+    {"slug": "storage-file-apis", "title": "Storage & File APIs", "description": "Object storage and file APIs.", "query": "file storage", "category": "api"},
+    {"slug": "image-generation-apis", "title": "Image Generation APIs", "description": "Image generation and editing APIs.", "query": "image generation", "category": "api"},
+    {"slug": "video-generation-apis", "title": "Video Generation APIs", "description": "Video generation APIs.", "query": "video generation", "category": "api"},
+    {"slug": "speech-tts-apis", "title": "Speech & Text-to-Speech APIs", "description": "TTS and speech APIs.", "query": "text to speech", "category": "api"},
+    {"slug": "transcription-stt-apis", "title": "Transcription & Speech-to-Text APIs", "description": "Speech-to-text and transcription APIs.", "query": "transcription speech to text", "category": "api"},
+    {"slug": "translation-localization-apis", "title": "Translation & Localization APIs", "description": "Translation and localization APIs.", "query": "translation localization", "category": "api"},
+    {"slug": "job-search-apis", "title": "Job Search & Hiring APIs", "description": "Job listings and hiring APIs.", "query": "job search hiring", "category": "api"},
+    {"slug": "real-estate-property-apis", "title": "Real Estate & Property APIs", "description": "Property listing and real estate APIs.", "query": "real estate property", "category": "api"},
+    {"slug": "food-delivery-apis", "title": "Food Delivery & Restaurant APIs", "description": "Food delivery and restaurant APIs.", "query": "food delivery", "category": "api"},
+    {"slug": "ride-mobility-apis", "title": "Ride & Mobility APIs", "description": "Ride hailing and mobility APIs.", "query": "ride mobility", "category": "api"},
+    {"slug": "healthcare-medical-apis", "title": "Healthcare & Medical Data APIs", "description": "Healthcare and medical APIs.", "query": "healthcare medical", "category": "api"},
+    {"slug": "education-learning-apis", "title": "Education & Learning APIs", "description": "Education and learning APIs.", "query": "education learning", "category": "api"},
+    {"slug": "legal-contract-apis", "title": "Legal & Contract APIs", "description": "Legal and contract APIs.", "query": "legal contract", "category": "api"},
+    {"slug": "government-open-data-apis", "title": "Government & Open Data APIs", "description": "Government and open data APIs.", "query": "government open data", "category": "api"},
+    {"slug": "tax-filing-apis", "title": "Tax & Filing APIs", "description": "Tax calculation and filing APIs.", "query": "tax filing", "category": "api"},
+    {"slug": "banking-open-banking-apis", "title": "Banking & Open Banking APIs", "description": "Banking and open banking APIs.", "query": "open banking", "category": "api"},
+    {"slug": "insurance-quote-apis", "title": "Insurance Quote APIs", "description": "Insurance quote and policy APIs.", "query": "insurance quote", "category": "api"},
+    {"slug": "loan-credit-apis", "title": "Loan & Credit APIs", "description": "Loan, credit, and underwriting APIs.", "query": "loan credit", "category": "api"},
+    {"slug": "accounting-bookkeeping-apis", "title": "Accounting & Bookkeeping APIs", "description": "Accounting and bookkeeping APIs.", "query": "accounting bookkeeping", "category": "api"},
+    {"slug": "hr-payroll-apis", "title": "HR & Payroll APIs", "description": "HR and payroll APIs.", "query": "hr payroll", "category": "api"},
+    {"slug": "marketing-automation-apis", "title": "Marketing Automation APIs", "description": "Marketing automation APIs.", "query": "marketing automation", "category": "api"},
+    {"slug": "adtech-campaign-apis", "title": "AdTech & Campaign APIs", "description": "Advertising and campaign APIs.", "query": "advertising ads", "category": "api"},
+    {"slug": "esignature-apis", "title": "E-Signature & Document Signing APIs", "description": "E-signature and signing APIs.", "query": "e signature", "category": "api"},
+    {"slug": "forms-survey-apis", "title": "Forms & Survey APIs", "description": "Forms and survey APIs.", "query": "forms survey", "category": "api"},
+    {"slug": "chatbot-conversational-apis", "title": "Chatbot & Conversational APIs", "description": "Chatbot and conversational APIs.", "query": "chatbot conversational", "category": "api"},
+    {"slug": "voice-agent-apis", "title": "Voice Agent APIs", "description": "Voice agent and telephony APIs.", "query": "voice agent", "category": "api"},
+    {"slug": "meeting-notes-apis", "title": "Meeting Notes & Summarization APIs", "description": "Meeting notes and summarization APIs.", "query": "meeting notes summarization", "category": "api"},
+    {"slug": "data-enrichment-apis", "title": "Data Enrichment APIs", "description": "Data enrichment and lead intel APIs.", "query": "data enrichment", "category": "api"},
+    {"slug": "lead-generation-apis", "title": "Lead Generation APIs", "description": "Lead generation APIs.", "query": "lead generation", "category": "api"},
+    {"slug": "b2b-intent-data-apis", "title": "B2B Intent Data APIs", "description": "B2B intent and company data APIs.", "query": "b2b intent data", "category": "api"},
+    {"slug": "company-firmographic-apis", "title": "Company & Firmographic APIs", "description": "Company profile and firmographic APIs.", "query": "company firmographic", "category": "api"},
+    {"slug": "people-profile-apis", "title": "People Search & Profile APIs", "description": "People/profile search APIs.", "query": "people search profile", "category": "api"},
+    {"slug": "proxy-scraping-apis", "title": "Proxy & Scraping Infrastructure APIs", "description": "Proxy and scraping infrastructure APIs.", "query": "proxy scraping", "category": "api"},
+    {"slug": "captcha-solving-apis", "title": "Captcha Solving APIs", "description": "Captcha solving APIs.", "query": "captcha solving", "category": "api"},
+    {"slug": "ai-evaluation-tools", "title": "AI Evaluation & Testing Tools", "description": "AI eval and testing tools.", "query": "ai evaluation testing", "category": "tool"},
+    {"slug": "prompt-management-tools", "title": "Prompt Management Tools", "description": "Prompt management and versioning tools.", "query": "prompt management", "category": "tool"},
+    {"slug": "mcp-directories-registries", "title": "MCP Directories & Registries", "description": "MCP directories and registries.", "query": "mcp directory registry", "category": "mcp_server"},
+    {"slug": "agent-marketplaces", "title": "Agent Marketplaces & Tool Hubs", "description": "Agent marketplaces and tool hubs.", "query": "agent marketplace", "category": "agent"},
+    {"slug": "workflow-automation-mcps", "title": "Workflow Automation MCP Servers", "description": "Workflow automation MCP servers.", "query": "workflow automation mcp", "category": "mcp_server"},
+    {"slug": "database-mcps", "title": "Database MCP Servers", "description": "Database MCP servers.", "query": "database mcp", "category": "mcp_server"},
+    {"slug": "cloud-infra-mcps", "title": "Cloud Infrastructure MCP Servers", "description": "Cloud infra MCP servers.", "query": "cloud mcp", "category": "mcp_server"},
+    {"slug": "payments-mcps", "title": "Payments MCP Servers", "description": "Payments MCP servers.", "query": "payments mcp", "category": "mcp_server"},
+    {"slug": "search-mcps", "title": "Search MCP Servers", "description": "Search MCP servers.", "query": "search mcp", "category": "mcp_server"},
+    {"slug": "zero-token-mesh-recipes", "title": "Zero-Token Mesh Recipes", "description": "Compiled Grant mesh recipes for deterministic execution.", "query": "mesh recipe", "category": "tool"},
+    {"slug": "verified-handoff-escrow-tools", "title": "Verified Handoff & Escrow Tools", "description": "Verified handoff and escrow tools.", "query": "verified handoff escrow", "category": "tool"},
+    {"slug": "agent-safety-hitl-tools", "title": "Agent Safety & HITL Tools", "description": "Human-in-the-loop and safety tools for agents.", "query": "human in the loop safety", "category": "tool"},
 ]
 
 

@@ -11,12 +11,17 @@ from typing import Any
 from grant.db import connection, transaction
 
 def _free_daily_burst() -> int:
-    return int(os.environ.get("GRANT_FREE_DAILY_BURST", "200") or "200")
+    # v4.4.0: default 50 live executions/day (configurable). Keep legacy env for compat.
+    raw = os.environ.get("GRANT_FREE_DAILY_EXEC_CAP") or os.environ.get("GRANT_FREE_DAILY_BURST") or "50"
+    try:
+        return max(0, int(str(raw).strip() or "50"))
+    except Exception:
+        return 50
 
 def _micro_cost_paise() -> int:
     return int(os.environ.get("GRANT_MICRO_COST_PAISE", "100") or "100")  # ₹1 per overage call by default
 
-FREE_DAILY_BURST = 200
+FREE_DAILY_BURST = 50
 MICRO_COST_PAISE = 100
 TOPUP_PACKS = {
     "starter": {"label": "Starter", "amount_paise": 200000, "amount_inr": 2000, "amount_usd": 25},
@@ -314,16 +319,19 @@ def create_topup_link(kya_id: str, pack: str = "starter") -> dict[str, Any]:
     url = deterministic_topup_url(kid, p)
     try:
         from grant import cashfree as cf
-        # use generic create if available; fallback to deterministic hosted route
-        if hasattr(cf, "create_payment_link"):
-            # best-effort: create a real link using configured env
-            base = _base()
-            link = cf.create_payment_link(
-                org_id=kid,
-                plan=f"topup_{p}",
-                cycle="once",
-                public_base_url=base,
+        base = _base()
+        if hasattr(cf, "create_custom_payment_link"):
+            link = cf.create_custom_payment_link(
+                link_id=order_id,
+                amount=round(amount_paise / 100.0, 2),
+                currency="INR",
+                purpose=f"Grant credits top-up ({TOPUP_PACKS[p]['label']})",
+                customer_id=kid,
+                return_url=f"{base}/account?checkout=returned&pack={p}&kya_id={kid}",
+                notify_url=f"{base}/v1/billing/webhook",
+                notes={"org_id": kid, "plan": f"topup_{p}", "cycle": "once", "kya_id": kid, "purpose": "topup"},
                 env=os.environ,
+                public_base_url=base,
             )
             if isinstance(link, dict) and link.get("link_url"):
                 url = str(link["link_url"])
@@ -421,8 +429,20 @@ def merchant_verify_link(fn_hash: str, kya_id: str) -> dict[str, Any]:
     url = f"{_base()}/pay/merchant?fn_hash={fn}&kya_id={kid}&order_id={order_id}"
     try:
         from grant import cashfree as cf
-        if hasattr(cf, "create_payment_link"):
-            link = cf.create_payment_link(org_id=kid, plan="verified_merchant", cycle="once", public_base_url=_base(), env=os.environ)
+        base = _base()
+        if hasattr(cf, "create_custom_payment_link"):
+            link = cf.create_custom_payment_link(
+                link_id=order_id,
+                amount=round(MERCHANT_VERIFY_AMOUNT_PAISE / 100.0, 2),
+                currency="INR",
+                purpose=f"Grant Verified Merchant #{fn[:12]}",
+                customer_id=kid,
+                return_url=f"{base}/mesh/{fn}?merchant=returned",
+                notify_url=f"{base}/v1/billing/webhook",
+                notes={"org_id": kid, "plan": "verified_merchant", "cycle": "once", "kya_id": kid, "fn_hash": fn, "purpose": "verified_merchant"},
+                env=os.environ,
+                public_base_url=base,
+            )
             if isinstance(link, dict) and link.get("link_url"):
                 url = str(link["link_url"])
                 with transaction() as conn:
@@ -432,6 +452,51 @@ def merchant_verify_link(fn_hash: str, kya_id: str) -> dict[str, Any]:
     return {"ok": True, "checkout_url": url, "payment_link": url, "order_id": order_id, "event_id": event_id, "fn_hash": fn, "kya_id": kid, "amount_paise": MERCHANT_VERIFY_AMOUNT_PAISE, "currency": "INR"}
 
 
+
+
+def create_fee_link(*, kind: str, ref: str, kya_id: str, amount_paise: int, currency: str = "INR") -> dict[str, Any]:
+    """Create Cashfree payment link for escrow/handoff settlement fee (1%). Fallback to deterministic /pay/fee URL."""
+    ensure_tables()
+    kid = str(kya_id or "").strip() or "kya_anon"
+    k = str(kind or "").strip().lower()
+    r = str(ref or "").strip()[:120]
+    amt = max(0, int(amount_paise or 0))
+    cur = (currency or "INR").upper()
+    order_id = f"fee_{k}_{uuid.uuid4().hex[:16]}"
+    event_id = "evt_" + _sha256(f"fee|{k}|{kid}|{r}|{order_id}")[:24]
+    now = _now()
+    purpose = "escrow_fee" if k == "escrow" else "handoff_fee"
+    with transaction() as conn:
+        conn.execute(
+            """INSERT INTO grant_payment_ledger (event_id, cf_order_id, kya_id, target_ref, amount_paise, currency, purpose, status, receipt_hash, meta_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', '', ?, ?, ?)
+               ON CONFLICT(event_id) DO NOTHING""",
+            (event_id, order_id, kid, r, amt, cur, purpose, json.dumps({"kind": k, "ref": r}, ensure_ascii=False), now, now),
+        )
+    url = f"{_base()}/pay/fee?kind={k}&ref={r}&kya_id={kid}&amount_paise={amt}&currency={cur}&order_id={order_id}"
+    try:
+        from grant import cashfree as cf
+        base = _base()
+        if hasattr(cf, "create_custom_payment_link") and amt > 0:
+            link = cf.create_custom_payment_link(
+                link_id=order_id,
+                amount=round(amt / 100.0, 2),
+                currency=cur,
+                purpose=f"Grant {k} settlement fee",
+                customer_id=kid,
+                return_url=f"{base}/account?checkout=returned&kind={k}&ref={r}",
+                notify_url=f"{base}/v1/billing/webhook",
+                notes={"org_id": kid, "plan": purpose, "cycle": "once", "kya_id": kid, "purpose": purpose, "ref": r},
+                env=os.environ,
+                public_base_url=base,
+            )
+            if isinstance(link, dict) and link.get("link_url"):
+                url = str(link["link_url"])
+                with transaction() as conn:
+                    conn.execute("UPDATE grant_payment_ledger SET meta_json=?, updated_at=? WHERE event_id=?", (json.dumps({"kind": k, "ref": r, "link_url": url, "cf": link}, ensure_ascii=False), _now(), event_id))
+    except Exception:
+        pass
+    return {"ok": True, "checkout_url": url, "payment_link": url, "order_id": order_id, "event_id": event_id, "kind": k, "ref": r, "kya_id": kid, "amount_paise": amt, "currency": cur, "purpose": purpose}
 def settlement_fee_paise(amount_paise: int, currency: str = "INR") -> int:
     if int(amount_paise or 0) <= 0:
         return 0
