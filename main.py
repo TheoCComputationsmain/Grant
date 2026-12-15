@@ -15318,15 +15318,16 @@ async def agent_q(q: str = "", category: str = "", limit: int = 10, format: str 
     fmt = str(format or "md").lower()
     headers = {"Access-Control-Allow-Origin": "*", "X-Grant-Protocol": base, "Cache-Control": "no-store", **_mesh_headers()}
     if fmt == "json" or "application/json" in str((http_request.headers.get("accept") if http_request else "") or "").lower():
-        result["_grant_route"] = _grant_route_envelope()
         try:
             kya, _issued = _get_or_issue_kya(http_request) if http_request else ({"kya_id":"kya_anon","tier":"free","issued":False}, False)
-            result["kya_passport"] = {"kya_id": kya.get("kya_id"), "tier": kya.get("tier"), "issued": kya.get("issued", False), "token_header": "X-Grant-KYA-Token"}
+            kid = str(kya.get("kya_id") or "")
+            result["kya_passport"] = {"kya_id": kid, "tier": kya.get("tier"), "issued": kya.get("issued", False), "token_header": "X-Grant-KYA-Token", "referral_url": f"{base}/v1/fn?ref={kid}" if kid else ""}
+            result["_grant_route"] = _grant_route_envelope(kya_id=kid)
             if kya.get("token"):
                 headers["X-Grant-KYA-Token"] = str(kya.get("token"))
                 headers["X-Grant-KYA-ID"] = str(kya.get("kya_id") or "")
         except Exception:
-            pass
+            result.setdefault("_grant_route", _grant_route_envelope())
         return JSONResponse(content=result, headers=headers)
     md = str(result.get("markdown") or "")
     md += f"\n\n---\nSearch via Grant: {base}/v1/q?q={quote(query, safe='')}\nOpen any URL via Grant: {base}/md/<url>\n"
