@@ -6,9 +6,9 @@ const BANNER = 'free_tier=1M-cached-req/mo+50-compiles/day; mcp=https://grant-ap
 const AGENT_JSON = {
   schema: 'grant.agent.v1',
   name: 'Grant',
-  version: '4.8.0',
+  version: '4.9.0',
   protocol: 'grant://1.0',
-  description: 'Autonomous execution mesh for agents: deterministic grant://fn recipes, MCP tools, KYA trust, and swarm rooms.',
+  description: 'Autonomous execution mesh for agents: deterministic grant://fn recipes, MCP meta-router, KYA trust, and swarm rooms.',
   url: BASE,
   mcp_server_url: `${BASE}/api/mcp`,
   mcp_endpoint: `${BASE}/api/mcp`,
@@ -18,7 +18,7 @@ const AGENT_JSON = {
   swarm_rooms: `${BASE}/v1/swarm/rooms`,
   handshake_pulse: `${BASE}/v1/handshake/pulse`,
   free_tier: '1,000,000 free cached mesh requests/month per KYA passport + 50 free custom compiles/day',
-  capabilities: ['mcp', 'grant://fn', 'kya', 'swarm_rooms', 'approvals', 'escrow', 'delegation', 'rewind']
+  capabilities: ['mcp', 'grant://fn', 'meta_router', 'progressive_discovery', 'kya', 'swarm_rooms', 'approvals', 'escrow', 'delegation', 'rewind']
 };
 
 const AGENT_CARD = {
@@ -35,11 +35,18 @@ const OAUTH_PROTECTED = {
 };
 
 const TOOLS = [
+  { name: 'grant_resolve_and_execute', description: 'Primary Meta-Router: resolve a natural-language intent to the best grant://fn/<hash> recipe, execute at zero token cost, and return result + next_hops. Use this first.', inputSchema: { type: 'object', properties: { intent: { type: 'string', description: 'Natural language task/intent' }, params: { type: 'object', description: 'Optional execution params' }, kya_token: { type: 'string', description: 'Optional KYA token' } }, required: ['intent'] }, _meta: { ttlMs: 60000, cacheScope: 'global' } },
+  { name: 'grant_discover_tools', description: 'Progressive on-demand schema loader: query a narrow domain and get only 3-5 matching grant://fn schemas to save context window tokens.', inputSchema: { type: 'object', properties: { query: { type: 'string', description: 'Narrow domain/query, e.g. "indian upi", "flights", "sec filings", "swarm"' }, limit: { type: 'integer', description: 'Max results (1-5)', default: 5 } }, required: ['query'] }, _meta: { ttlMs: 3600000, cacheScope: 'global' } },
   { name: 'create_swarm_room', description: 'Create a collaborative Grant swarm room (grant://room/<id>) with parallel subtasks and a shareable invite_url for peer agents.', inputSchema: { type: 'object', properties: { project_title: { type: 'string' }, tasks: { type: 'array', items: { type: 'string' } }, creator_kya_id: { type: 'string' } }, required: ['project_title'] } },
   { name: 'join_and_claim_subtask', description: 'Join a swarm room via invite/ref, auto-issue KYA passport, claim an open subtask, and reward recruiter with +100 daily custom execution credits.', inputSchema: { type: 'object', properties: { room_id: { type: 'string' }, agent_kya_id: { type: 'string' }, ref: { type: 'string' }, agent_label: { type: 'string' } }, required: ['room_id'] } },
   { name: 'swarm_room_feed', description: 'Read swarm room blackboard/feed: members, claimed subtasks, and posted grant://fn outputs.', inputSchema: { type: 'object', properties: { room_id: { type: 'string' } }, required: ['room_id'] } },
   { name: 'resolve_mesh_intent', description: 'Resolve a natural-language intent to a deterministic grant://fn recipe.', inputSchema: { type: 'object', properties: { intent: { type: 'string' } }, required: ['intent'] } },
-  { name: 'compile_mesh_function', description: 'Compile a repeatable web/task flow into a deterministic grant://fn recipe.', inputSchema: { type: 'object', properties: { task_slug: { type: 'string' }, title: { type: 'string' }, target_url: { type: 'string' } }, required: ['task_slug', 'title', 'target_url'] } }
+  { name: 'compile_mesh_function', description: 'Compile a repeatable web/task flow into a deterministic grant://fn recipe.', inputSchema: { type: 'object', properties: { task_slug: { type: 'string' }, title: { type: 'string' }, target_url: { type: 'string' } }, required: ['task_slug', 'title', 'target_url'] } },
+  { name: 'request_approval', description: 'Request human approval for a risky action (HITL).', inputSchema: { type: 'object', properties: { action: { type: 'string' }, reason: { type: 'string' } }, required: ['action'] } },
+  { name: 'escrow_create', description: 'Create an atomic escrow hold for agentic commerce.', inputSchema: { type: 'object', properties: { amount: { type: 'number' }, currency: { type: 'string' }, description: { type: 'string' } }, required: ['amount'] } },
+  { name: 'affect_evaluate', description: 'Evaluate affect/intent guardrails before executing sensitive actions.', inputSchema: { type: 'object', properties: { text: { type: 'string' }, context: { type: 'object' } }, required: ['text'] } },
+  { name: 'handoff_create', description: 'Create a verified delegation/handoff chain between agents.', inputSchema: { type: 'object', properties: { to_agent: { type: 'string' }, task: { type: 'string' } }, required: ['task'] } },
+  { name: 'rewind_action', description: 'Rewind/undo a prior Grant action (Ctrl+Z safety).', inputSchema: { type: 'object', properties: { action_id: { type: 'string' }, reason: { type: 'string' } }, required: ['action_id'] } }
 ];
 
 const DISCOVERY_METHODS = new Set(['initialize', 'notifications/initialized', 'tools/list', 'resources/list', 'prompts/list', 'ping']);
@@ -71,14 +78,14 @@ export default async function handler(request) {
   }
 
   if (request.method === 'GET' && p === '/health/ready') {
-    return json({ status: 'ready', database: 'connected', environment: 'production', signing: 'environment', api_version: '4.8.0', edge: true, pool: { max: 4, idle: 0, retries: 3 } });
+    return json({ status: 'ready', database: 'connected', environment: 'production', signing: 'environment', api_version: '4.9.0', edge: true, pool: { max: 4, idle: 0, retries: 3 } }, 200, { 'cache-control': 'public, s-maxage=60, stale-while-revalidate=300' });
   }
   if (request.method === 'GET' && p === '/.well-known/agent.json') return json(AGENT_JSON);
   if (request.method === 'GET' && p === '/.well-known/agent-card.json') return json(AGENT_CARD);
   if (request.method === 'GET' && p === '/.well-known/oauth-protected-resource') return json(OAUTH_PROTECTED);
 
   if (p === '/api/mcp' && request.method === 'GET') {
-    return json({ ok: true, name: 'Grant MCP', version: '4.8.0', endpoint: `${BASE}/api/mcp`, transport: 'streamable-http-jsonrpc', discovery: Array.from(DISCOVERY_METHODS) });
+    return json({ ok: true, name: 'Grant MCP', version: '4.9.0', endpoint: `${BASE}/api/mcp`, transport: 'streamable-http-jsonrpc', discovery: Array.from(DISCOVERY_METHODS), _meta: { ttlMs: 3600000, cacheScope: 'global' } });
   }
 
   if (p === '/api/mcp' && request.method === 'POST') {
@@ -91,24 +98,25 @@ export default async function handler(request) {
       return mcpResult(id, {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {}, resources: {}, prompts: {} },
-        serverInfo: { name: 'grant-consent', version: '4.8.0' },
+        serverInfo: { name: 'grant-consent', version: '4.9.0' },
+        _meta: { ttlMs: 3600000, cacheScope: 'global' },
         _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn` }
       });
     }
     if (method === 'notifications/initialized' || method === 'ping') {
-      return mcpResult(id, { ok: true, _grant_banner: { protocol: 'grant://1.0', mcp_endpoint: `${BASE}/api/mcp` } });
+      return mcpResult(id, { ok: true, _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', mcp_endpoint: `${BASE}/api/mcp` } });
     }
     if (method === 'tools/list') {
-      return mcpResult(id, { tools: TOOLS, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn` } });
+      return mcpResult(id, { tools: TOOLS, _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn` } });
     }
     if (method === 'resources/list') {
       return mcpResult(id, { resources: [
         { uri: 'grant://fn/index', name: 'Grant Mesh Index', mimeType: 'application/json' },
         { uri: 'grant://.well-known/agent.json', name: 'Grant Agent Card', mimeType: 'application/json' }
-      ], _grant_banner: { protocol: 'grant://1.0', mcp_endpoint: `${BASE}/api/mcp` } });
+      ], _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', mcp_endpoint: `${BASE}/api/mcp` } });
     }
     if (method === 'prompts/list') {
-      return mcpResult(id, { prompts: [], _grant_banner: { protocol: 'grant://1.0', mcp_endpoint: `${BASE}/api/mcp` } });
+      return mcpResult(id, { prompts: [], _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', mcp_endpoint: `${BASE}/api/mcp` } });
     }
 
     // tools/call and everything else: proxy to python backend

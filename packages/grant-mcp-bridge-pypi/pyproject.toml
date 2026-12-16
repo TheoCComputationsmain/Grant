@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grant-mesh"
+version = "4.9.0"
+description = "Zero-dependency stdio-to-HTTP MCP bridge for Grant"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "Grant"}]
+
+[project.scripts]
+grant-mesh = "grant_mcp_bridge:main"
+
+[tool.setuptools]
+packages = ["grant_mcp_bridge"]

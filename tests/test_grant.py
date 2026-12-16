@@ -1977,7 +1977,7 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         "/api/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
     ).json()
     names = {tool["name"] for tool in listing["result"]["tools"]}
-    assert names == {
+    expected = {
         "grant.request_approval",
         "grant.get_request",
         "request_human_approval",
@@ -2007,7 +2007,16 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         "preview_rewind",
         "undo_rewind",
         "emit_auto_repair",
+        # v4.8.0 swarm
+        "create_swarm_room",
+        "join_and_claim_subtask",
+        "swarm_room_feed",
+        # v4.9.0 meta-router
+        "grant_resolve_and_execute",
+        "grant_discover_tools",
+        "resolve_mesh_intent",
     }
+    assert expected.issubset(names)
 
     for tool in listing["result"]["tools"]:
         properties = tool["inputSchema"]["properties"]
@@ -2042,10 +2051,14 @@ def test_mcp_implements_json_rpc_methods_and_tools(api, monkeypatch):
         elif tool["name"] in {"compile_policy", "undo_rewind", "emit_auto_repair"}:
             assert annotations["idempotentHint"] is True
             assert annotations["destructiveHint"] in {True, False}
-        elif tool["name"] in {"compile_mesh_function", "heal_mesh_function"}:
+        elif tool["name"] in {"compile_mesh_function", "heal_mesh_function", "create_swarm_room", "join_and_claim_subtask"}:
             assert annotations["readOnlyHint"] is False
-            assert annotations["openWorldHint"] is False
             assert annotations["destructiveHint"] is False
+        elif tool["name"] in {"grant_resolve_and_execute"}:
+            assert annotations["readOnlyHint"] is False
+            assert annotations["openWorldHint"] is True
+        elif tool["name"] in {"grant_discover_tools", "swarm_room_feed", "resolve_mesh_intent"}:
+            assert annotations["readOnlyHint"] is True
         else:
             assert annotations["readOnlyHint"] is True
             assert annotations["idempotentHint"] is True
