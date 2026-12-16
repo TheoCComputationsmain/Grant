@@ -14905,6 +14905,14 @@ async def well_known_mcp_server_card() -> JSONResponse:
     return await well_known_mcp()
 
 
+@app.get("/server.json")
+async def server_json() -> JSONResponse:
+    try:
+        data = json.loads((Path(__file__).resolve().parent / "server.json").read_text(encoding="utf-8"))
+    except Exception:
+        data = {"name":"io.github.TheoCComputationsmain/grant-consent","version":"4.9.0"}
+    return JSONResponse(content=data, headers={"Cache-Control":"public, s-maxage=3600, stale-while-revalidate=86400", "Access-Control-Allow-Origin":"*"})
+
 @app.get("/.well-known/mcp.json")
 async def well_known_mcp() -> JSONResponse:
     base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
