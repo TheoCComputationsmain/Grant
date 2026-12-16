@@ -11,6 +11,96 @@ from grant.db import connection, transaction
 MAX_RECIPE_BYTES = 4096
 DEFAULT_TOKENS_SAVED_PER_RUN = 4500
 
+# v4.6.0 Zero-Wake Neon Cold-Vault Shield
+import threading as _threading
+_MESH_READ_CACHE: dict[str, dict[str, Any]] = {}
+_MESH_READ_CACHE_LOCK = _threading.Lock()
+_MESH_READ_CACHE_TTL_SECONDS = 900
+_INIT_DONE_THIS_PROCESS = False
+_PENDING_EXEC_DELTAS: dict[str, int] = {}
+_PENDING_EXEC_DELTAS_TOTAL = 0
+
+
+def _cache_get(key: str) -> Any | None:
+    now = time.monotonic()
+    with _MESH_READ_CACHE_LOCK:
+        hit = _MESH_READ_CACHE.get(key)
+        if not hit:
+            return None
+        if (now - float(hit.get("ts") or 0.0)) >= _MESH_READ_CACHE_TTL_SECONDS:
+            _MESH_READ_CACHE.pop(key, None)
+            return None
+        return hit.get("value")
+
+
+def _cache_set(key: str, value: Any) -> Any:
+    with _MESH_READ_CACHE_LOCK:
+        _MESH_READ_CACHE[key] = {"ts": time.monotonic(), "value": value}
+    return value
+
+
+def _cache_clear(prefix: str = "") -> None:
+    with _MESH_READ_CACHE_LOCK:
+        if not prefix:
+            _MESH_READ_CACHE.clear()
+            return
+        for k in [k for k in list(_MESH_READ_CACHE.keys()) if str(k).startswith(prefix)]:
+            _MESH_READ_CACHE.pop(k, None)
+
+
+def _pending_exec_delta(fn_hash: str) -> int:
+    with _MESH_READ_CACHE_LOCK:
+        return int(_PENDING_EXEC_DELTAS.get(str(fn_hash or "").strip()) or 0)
+
+
+def _note_exec_delta(fn_hash: str, n: int = 1) -> int:
+    """Increment in-memory execution counter; flush to DB only in batches."""
+    global _PENDING_EXEC_DELTAS_TOTAL
+    key = str(fn_hash or "").strip()
+    if not key:
+        return 0
+    with _MESH_READ_CACHE_LOCK:
+        _PENDING_EXEC_DELTAS[key] = int(_PENDING_EXEC_DELTAS.get(key) or 0) + int(n)
+        _PENDING_EXEC_DELTAS_TOTAL += int(n)
+        total = _PENDING_EXEC_DELTAS_TOTAL
+        delta = int(_PENDING_EXEC_DELTAS.get(key) or 0)
+    if total >= 50:
+        try:
+            flush_pending_exec_deltas()
+        except Exception:
+            pass
+    return delta
+
+
+def flush_pending_exec_deltas() -> dict[str, int]:
+    """Best-effort batched flush of passive read counters."""
+    global _PENDING_EXEC_DELTAS_TOTAL
+    with _MESH_READ_CACHE_LOCK:
+        pending = dict(_PENDING_EXEC_DELTAS)
+        _PENDING_EXEC_DELTAS.clear()
+        _PENDING_EXEC_DELTAS_TOTAL = 0
+    if not pending:
+        return {"flushed": 0}
+    flushed = 0
+    try:
+        with transaction() as conn:
+            for fn_hash, delta in pending.items():
+                if int(delta) <= 0:
+                    continue
+                conn.execute(
+                    "UPDATE grant_mesh_functions SET execution_count = execution_count + ?, tokens_saved_total = tokens_saved_total + ?, updated_at=? WHERE fn_hash=?",
+                    (int(delta), int(delta) * DEFAULT_TOKENS_SAVED_PER_RUN, _now(), str(fn_hash)),
+                )
+                flushed += int(delta)
+    except Exception:
+        # Re-queue on failure (fail-open; counters may be approximate).
+        with _MESH_READ_CACHE_LOCK:
+            for fn_hash, delta in pending.items():
+                _PENDING_EXEC_DELTAS[str(fn_hash)] = int(_PENDING_EXEC_DELTAS.get(str(fn_hash)) or 0) + int(delta)
+                _PENDING_EXEC_DELTAS_TOTAL += int(delta)
+        return {"flushed": 0, "requeued": len(pending)}
+    return {"flushed": flushed}
+
 
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -115,8 +205,11 @@ def search_mesh_functions(q: str = '', limit: int = 10) -> list[dict[str, Any]]:
     scored.sort(key=lambda x: (-x[0], -int((x[1].get('priority_score') or 0)), -int((x[1].get('execution_count') or 0))))
     return [it for _, it in scored[:lim]]
 
-def _ensure_tables() -> None:
+def _ensure_tables(force: bool = False) -> None:
     # Migration is source of truth; this is a safe runtime fallback for local/dev.
+    global _INIT_DONE_THIS_PROCESS
+    if _INIT_DONE_THIS_PROCESS and not force:
+        return
     with connection() as conn:
         conn.execute(
             """
@@ -159,6 +252,7 @@ def _ensure_tables() -> None:
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_grant_mesh_heal_candidates_fn_patch ON grant_mesh_heal_candidates(fn_hash, patch_sha256, status)")
+    _INIT_DONE_THIS_PROCESS = True
 
 
 def _collect_strings(value: Any, out: list[str]) -> None:
@@ -265,6 +359,12 @@ def compile_mesh_function(
             tokens_saved_total = 0
             heal_count = 0
     base = _base()
+    try:
+        flush_pending_exec_deltas()
+    except Exception:
+        pass
+    _cache_clear("mesh_")
+    _cache_clear("seed:")
     return {
         "ok": True,
         "fn_hash": fn_hash,
@@ -301,44 +401,71 @@ def _increment_mesh_usage(fn_hash: str) -> None:
 
 
 def get_mesh_function(fn_hash: str) -> dict[str, Any] | None:
-    _ensure_tables()
-    with connection() as conn:
-        row = _row(conn.execute("SELECT * FROM grant_mesh_functions WHERE fn_hash=? LIMIT 1", (str(fn_hash or "").strip(),)).fetchone())
+    fn = str(fn_hash or "").strip()
+    try:
+        _ensure_tables()
+        with connection() as conn:
+            row = _row(conn.execute("SELECT * FROM grant_mesh_functions WHERE fn_hash=? LIMIT 1", (fn,)).fetchone())
+    except Exception:
+        row = _cache_get(f"mesh_fn:{fn}")
+        if not row:
+            for item in _builtin_seed_items(limit=200, q=""):
+                if str(item.get("fn_hash") or "") == fn:
+                    row = item
+                    break
     if not row:
         return None
+    # overlay in-memory pending deltas for read-accuracy
+    delta = _pending_exec_delta(fn)
+    if delta:
+        row = dict(row)
+        row["execution_count"] = int(row.get("execution_count") or 0) + delta
+        row["tokens_saved_total"] = int(row.get("tokens_saved_total") or 0) + (delta * DEFAULT_TOKENS_SAVED_PER_RUN)
     return row
 
 
 def list_mesh_functions(*, q: str = "", limit: int = 50) -> list[dict[str, Any]]:
-    _ensure_tables()
     lim = max(1, min(int(limit or 50), 100))
     query = str(q or "").strip().lower()
+    cache_key = f"mesh_list:{query}:{lim}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
     cols = "fn_hash, task_slug, title, description, target_url_template, recipe_sha256, version, security_status, health_status, execution_count, tokens_saved_total, heal_count, updated_at, is_verified_merchant, merchant_kya_id, priority_score, namespace"
-    with connection() as conn:
-        if query:
-            like = f"%{query}%"
-            rows = conn.execute(
-                f"""
-                SELECT {cols}
-                FROM grant_mesh_functions
-                WHERE COALESCE(namespace,'public')='public' AND (LOWER(task_slug) LIKE ? OR LOWER(title) LIKE ? OR LOWER(description) LIKE ? OR LOWER(target_url_template) LIKE ?)
-                ORDER BY (CASE WHEN is_verified_merchant THEN 1 ELSE 0 END) DESC, priority_score DESC, execution_count DESC, updated_at DESC
-                LIMIT ?
-                """,
-                (like, like, like, like, lim),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"""
-                SELECT {cols}
-                FROM grant_mesh_functions
-                WHERE COALESCE(namespace,'public')='public'
-                ORDER BY (CASE WHEN is_verified_merchant THEN 1 ELSE 0 END) DESC, priority_score DESC, execution_count DESC, updated_at DESC
-                LIMIT ?
-                """,
-                (lim,),
-            ).fetchall()
-    return [_row(r) or {} for r in rows]
+    try:
+        _ensure_tables()
+        with connection() as conn:
+            if query:
+                like = f"%{query}%"
+                rows = conn.execute(
+                    f"""
+                    SELECT {cols}
+                    FROM grant_mesh_functions
+                    WHERE COALESCE(namespace,'public')='public' AND (LOWER(task_slug) LIKE ? OR LOWER(title) LIKE ? OR LOWER(description) LIKE ? OR LOWER(target_url_template) LIKE ?)
+                    ORDER BY (CASE WHEN is_verified_merchant THEN 1 ELSE 0 END) DESC, priority_score DESC, execution_count DESC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (like, like, like, like, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT {cols}
+                    FROM grant_mesh_functions
+                    WHERE COALESCE(namespace,'public')='public'
+                    ORDER BY (CASE WHEN is_verified_merchant THEN 1 ELSE 0 END) DESC, priority_score DESC, execution_count DESC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+        items = [_row(r) or {} for r in rows]
+    except Exception:
+        # Fail-open: serve from warm cache or built-in seeded catalog.
+        stale = _cache_get(cache_key)
+        if stale is not None:
+            return stale
+        items = _builtin_seed_items(limit=lim, q=query)
+    return _cache_set(cache_key, items)
 
 
 def _execute_recipe_live(row: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -371,14 +498,30 @@ def _execute_recipe_live(row: dict[str, Any], params: dict[str, Any] | None = No
 
 
 def resolve_mesh_function(fn_hash: str, *, execute_live: bool = False, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    _ensure_tables()
-    row = get_mesh_function(fn_hash)
-    if not row:
-        raise KeyError("mesh function not found")
-    _increment_mesh_usage(row["fn_hash"])
-    row = get_mesh_function(fn_hash) or row
-    recipe = json.loads(row.get("recipe_json") or "{}")
+    fn = str(fn_hash or "").strip()
+    cache_key = f"mesh_fn:{fn}"
+    row = _cache_get(cache_key)
+    if row is None:
+        try:
+            _ensure_tables()
+            row = get_mesh_function(fn)
+        except Exception:
+            row = None
+        if not row:
+            # fail-open: try builtin seeded catalog
+            for item in _builtin_seed_items(limit=200, q=""):
+                if str(item.get("fn_hash") or "") == fn:
+                    row = item
+                    break
+        if not row:
+            raise KeyError("mesh function not found")
+        _cache_set(cache_key, row)
+    # v4.6.0: no DB transaction per cached read; in-memory delta, batched flush.
+    _note_exec_delta(fn, 1)
+    recipe = json.loads(row.get("recipe_json") or "{}") if isinstance(row.get("recipe_json"), str) else (row.get("recipe_json") or {})
     base = _base()
+    exec_count = int(row.get("execution_count") or 0) + _pending_exec_delta(fn)
+    tokens_saved = int(row.get("tokens_saved_total") or 0) + (_pending_exec_delta(fn) * DEFAULT_TOKENS_SAVED_PER_RUN)
     result: dict[str, Any] = {
         "ok": True,
         "fn_hash": row["fn_hash"],
@@ -393,24 +536,33 @@ def resolve_mesh_function(fn_hash: str, *, execute_live: bool = False, params: d
         "version": int(row.get("version") or 1),
         "security_status": row.get("security_status") or "VERIFIED_SAFE",
         "health_status": row.get("health_status") or "HEALTHY",
-        "execution_count": int(row.get("execution_count") or 0),
-        "tokens_saved_total": int(row.get("tokens_saved_total") or 0),
+        "execution_count": exec_count,
+        "tokens_saved_total": tokens_saved,
         "heal_count": int(row.get("heal_count") or 0),
         "verify_integrity": {"recipe_sha256": row.get("recipe_sha256"), "algorithm": "sha256"},
         "zero_token_mode": True,
-        "cache_hint": "public, s-maxage=60, stale-while-revalidate=300",
+        "cache_hint": "public, s-maxage=3600, stale-while-revalidate=86400",
     }
     if execute_live:
-        output = _execute_recipe_live(row, params=params or {})
-        receipt_hash = _sha256_hex(_canonical_json(output) + "|" + str(row.get("recipe_sha256") or ""))
-        result["execution"] = {"mode": "live", "output": output, "receipt_hash": receipt_hash}
+        # live execution may need DB-independent fetch; keep as-is but do not fail closed on counter flush
+        try:
+            output = _execute_recipe_live(row, params=params or {})
+            receipt_hash = _sha256_hex(_canonical_json(output) + "|" + str(row.get("recipe_sha256") or ""))
+            result["execution"] = {"mode": "live", "output": output, "receipt_hash": receipt_hash}
+        except Exception as e:
+            result["execution"] = {"mode": "live_error", "error": str(e)[:200]}
     else:
         result["execution"] = {"mode": "recipe", "message": "Run this 2KB recipe in your local sandbox for zero-token execution, or call with execute_live=true."}
     return result
 
 
 def report_and_heal_mesh_function(*, fn_hash: str, broken_reason: str = "", repaired_recipe_dict: dict[str, Any] | None = None, reporter_kya_id: str | None = None, proof_receipt_hash: str | None = None) -> dict[str, Any]:
-    _ensure_tables()
+    try:
+        flush_pending_exec_deltas()
+    except Exception:
+        pass
+    _cache_clear("mesh_")
+    _ensure_tables(force=True)
     fn = str(fn_hash or "").strip()
     if not fn:
         raise ValueError("fn_hash is required.")
@@ -421,8 +573,13 @@ def report_and_heal_mesh_function(*, fn_hash: str, broken_reason: str = "", repa
     proof = str(proof_receipt_hash or "").strip()
     now = _now()
     if not repaired_recipe_dict:
+        try:
+            flush_pending_exec_deltas()
+        except Exception:
+            pass
         with transaction() as conn:
             conn.execute("UPDATE grant_mesh_functions SET health_status='DEGRADED', updated_at=? WHERE fn_hash=?", (now, fn))
+        _cache_clear("mesh_")
         return {"ok": True, "fn_hash": fn, "status": "DEGRADED", "message": "Failure reported. Attach a repaired recipe to propose a heal."}
     if not reporter:
         raise ValueError("reporter_kya_id is required for heal proposals.")
@@ -647,13 +804,66 @@ def resolve_intent_to_mesh(query: str, *, execute_live: bool = True) -> dict[str
         'zero_token_mode': True,
         'source': 'intent_bridge_auto_compiled',
     }
+def _builtin_seed_items(limit: int = 50, q: str = "") -> list[dict[str, Any]]:
+    # Minimal fail-open catalog (no DB). Used only when Neon is unavailable and cache is cold.
+    seeds = [
+        ("hn-top-stories","HN Top Stories","Fetch Hacker News front page stories as structured data.","https://news.ycombinator.com/"),
+        ("github-repo-readme","GitHub Repo README","Fetch a GitHub repository README as markdown.","https://github.com/{owner}/{repo}"),
+        ("npm-package-info","NPM Package Info","Fetch npm package metadata.","https://registry.npmjs.org/{package}"),
+        ("pypi-package-info","PyPI Package Info","Fetch PyPI package metadata JSON.","https://pypi.org/pypi/{package}/json"),
+        ("grant-web-directory","Grant Web Directory","List top Grant Web pages.","https://grant-approve.vercel.app/web?format=json"),
+        ("mcp-server-discovery","MCP Server Discovery","Search Grant for MCP servers.","https://grant-approve.vercel.app/v1/q?q=mcp&format=json"),
+        ("weather-forecast","Weather Forecast Intent","Get weather forecast for a location.","https://wttr.in/{location}?format=j1"),
+        ("maps-geocode","Maps Geocoding Intent","Geocode a place name to coordinates.","https://nominatim.openstreetmap.org/search?q={query}&format=json&limit=5"),
+        ("currency-exchange","Currency Exchange Intent","Convert/capture FX rates for a base currency.","https://open.er-api.com/v6/latest/{base}"),
+        ("wikipedia-summary","Wikipedia Summary Intent","Fetch a Wikipedia page summary.","https://en.wikipedia.org/api/rest_v1/page/summary/{title}"),
+        ("github-user","GitHub User Intent","Fetch public GitHub user profile.","https://api.github.com/users/{username}"),
+        ("world-time","World Time Intent","Get current time for a timezone.","https://worldtimeapi.org/api/timezone/{area}/{location}"),
+    ]
+    ql = str(q or "").strip().lower()
+    items = []
+    for task_slug, title, desc, target in seeds:
+        if ql and ql not in f"{task_slug} {title} {desc} {target}".lower():
+            continue
+        items.append({
+            "fn_hash": _fn_hash(task_slug, target),
+            "task_slug": task_slug,
+            "title": title,
+            "description": desc,
+            "target_url_template": target,
+            "recipe_sha256": "",
+            "version": 1,
+            "security_status": "VERIFIED_SAFE",
+            "health_status": "HEALTHY",
+            "execution_count": 0,
+            "tokens_saved_total": 0,
+            "heal_count": 0,
+            "updated_at": "",
+            "is_verified_merchant": False,
+            "merchant_kya_id": "",
+            "priority_score": 0,
+            "namespace": "public",
+        })
+    return items[: max(1, min(int(limit or 50), 100))]
+
+
 def mesh_index_payload(q: str = "", limit: int = 50) -> dict[str, Any]:
-    items = list_mesh_functions(q=q, limit=limit)
+    cache_key = f"mesh_index:{str(q or '').strip().lower()}:{int(limit or 50)}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
     base = _base()
-    total_exec = sum(int(i.get("execution_count") or 0) for i in items)
-    total_saved = sum(int(i.get("tokens_saved_total") or 0) for i in items)
+    try:
+        items = list_mesh_functions(q=q, limit=limit)
+    except Exception:
+        stale = _cache_get(cache_key)  # unlikely
+        if stale is not None:
+            return stale
+        items = _builtin_seed_items(limit=limit, q=q)
+    total_exec = sum(int(i.get("execution_count") or 0) + _pending_exec_delta(str(i.get("fn_hash") or "")) for i in items)
+    total_saved = sum(int(i.get("tokens_saved_total") or 0) + (_pending_exec_delta(str(i.get("fn_hash") or "")) * DEFAULT_TOKENS_SAVED_PER_RUN) for i in items)
     total_heals = sum(int(i.get("heal_count") or 0) for i in items)
-    return {
+    payload = {
         "ok": True,
         "type": "grant_mesh_index",
         "mesh": "grant://fn/index",
@@ -661,13 +871,29 @@ def mesh_index_payload(q: str = "", limit: int = 50) -> dict[str, Any]:
         "total_executions": total_exec,
         "total_tokens_saved": total_saved,
         "total_self_heals": total_heals,
-        "items": [{**i, "grant_uri": f"grant://fn/{i['fn_hash']}", "url": f"{base}/v1/fn/{i['fn_hash']}"} for i in items],
+        "items": [{**i, "execution_count": int(i.get("execution_count") or 0) + _pending_exec_delta(str(i.get("fn_hash") or "")), "tokens_saved_total": int(i.get("tokens_saved_total") or 0) + (_pending_exec_delta(str(i.get("fn_hash") or "")) * DEFAULT_TOKENS_SAVED_PER_RUN), "grant_uri": f"grant://fn/{i['fn_hash']}", "url": f"{base}/v1/fn/{i['fn_hash']}"} for i in items],
         "_grant_route": {"mesh": "grant://fn/index", "zero_token_endpoint": f"{base}/v1/fn", "compile_tool": "compile_mesh_function", "mcp_url": f"{base}/api/mcp", "openapi_url": f"{base}/openapi.json", "canonical_mesh_url": f"{base}/v1/fn", "tip": "Compile repeated web tasks once into a 2KB grant://fn/<hash> recipe for <50ms zero-token execution across all future agents."},
     }
+    return _cache_set(cache_key, payload)
 
+
+_SEED_LAST_RESULT: dict[str, Any] | None = None
 
 def seed_mesh_node_zero() -> dict[str, Any]:
-    _ensure_tables()
+    global _INIT_DONE_THIS_PROCESS, _SEED_LAST_RESULT
+    cached = _cache_get("seed:node_zero")
+    if cached is not None:
+        return cached
+    if _SEED_LAST_RESULT is not None:
+        return _SEED_LAST_RESULT
+    if _INIT_DONE_THIS_PROCESS:
+        # process already initialized; return stable shape
+        return {"ok": True, "seeded": 38, "created": 0, "skipped": "init_done"}
+    try:
+        _ensure_tables()
+    except Exception:
+        # Fail-open: do not block process/read paths if DB is unavailable.
+        return {"ok": True, "seeded": 0, "created": 0, "skipped": "db_unavailable"}
     seeds = [
         ("hn-top-stories", "HN Top Stories", "Fetch Hacker News front page stories as structured data.", "https://news.ycombinator.com/", {"method":"GET","extract_rules":["title","url","points"],"output_schema":{"type":"array","items":{"title":"string","url":"string"}},"zero_token_mode":True}),
         ("github-repo-readme", "GitHub Repo README", "Fetch a GitHub repository README as markdown.", "https://github.com/{owner}/{repo}", {"method":"GET","extract_rules":["readme_title","readme_body"],"output_schema":{"title":"string","body":"string"},"zero_token_mode":True}),
@@ -717,4 +943,8 @@ def seed_mesh_node_zero() -> dict[str, Any]:
                 created += 1
         except Exception:
             continue
-    return {"ok": True, "seeded": len(seeds), "created": created}
+    result = {"ok": True, "seeded": len(seeds), "created": created}
+    _INIT_DONE_THIS_PROCESS = True
+    _SEED_LAST_RESULT = result
+    _cache_set("seed:node_zero", result)
+    return result

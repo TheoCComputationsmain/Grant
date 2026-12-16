@@ -47,7 +47,12 @@ def test_free_public_mesh_continuity(api):
 
 def test_quota_exhaustion_returns_429_with_topup_and_fallback(api, monkeypatch):
     # same KYA should hit burst limit (2) then 429
-    headers = {"X-Grant-KYA-Token": "t"}  # invalid token -> will be treated as new free kya; so use issued one
+    # v4.6.0: clear process read cache to ensure quota path is exercised.
+    import main as _main, grant.mesh_engine as _me
+    with _main._MESH_READ_CACHE_LOCK:
+        _main._MESH_READ_CACHE.clear()
+    with _me._MESH_READ_CACHE_LOCK:
+        _me._MESH_READ_CACHE.clear()
     r0 = api.get("/v1/fn")
     token = r0.headers["x-grant-kya-token"]
     h = {"X-Grant-KYA-Token": token}

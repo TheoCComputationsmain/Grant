@@ -226,9 +226,13 @@ def test_workspace_flow_persists_name_and_snippet(api):
 def test_public_stats_are_aggregate_only(api):
     before = api.get("/stats.json").json()
     create(api, agent="stats-agent", action="send_note")
+    # v4.6.0: stats.json is cached for zero-wake; clear process cache for fresh read.
+    with main._MESH_READ_CACHE_LOCK:
+        main._MESH_READ_CACHE.pop("stats_json", None)
+        main._MESH_READ_CACHE.pop("stats_json:stale", None)
     response = api.get("/stats.json")
     body = response.json()
-    assert response.headers["cache-control"] == main.NO_STORE_CACHE_CONTROL
+    assert "s-maxage=3600" in response.headers["cache-control"]
     assert body["requests"] == before["requests"] + 1
     assert set(body) >= {
         "generated_at",
@@ -956,7 +960,7 @@ def test_ops_view_is_token_gated_fast_and_aggregate_only(api):
 
     response = api.get("/ops.json", headers={"x-grant-ops-token": token})
     assert response.status_code == 200
-    assert response.headers["cache-control"] == main.NO_STORE_CACHE_CONTROL
+    assert "s-maxage=3600" in response.headers["cache-control"]
     body = response.json()
     assert set(body) >= {
         "generated_at",
@@ -1211,7 +1215,7 @@ def test_login_history_views_are_token_gated_and_private(api):
 
     response = api.get("/login-history.json", headers={"x-grant-ops-token": token})
     assert response.status_code == 200
-    assert response.headers["cache-control"] == main.NO_STORE_CACHE_CONTROL
+    assert "s-maxage=3600" in response.headers["cache-control"]
     body = response.json()
     assert body["total_users"] >= 1
     assert body["popup_impressions"] >= 1
@@ -2087,7 +2091,10 @@ def test_demo_limiter_is_20_per_hour_and_keys_bypass(api, monkeypatch):
     monkeypatch.setattr(main.telemetry, "ip_hash", lambda request: "demo-limit-ip")
     with main.transaction() as conn:
         conn.execute("DELETE FROM demo_rate_limits WHERE ip_hash = ?", ("demo-limit-ip",))
-    body = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    # v4.6.0: discovery methods are zero-DB/no-rate-limit by design; rate limit applies to non-discovery methods.
+    init_body = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    assert api.post("/api/mcp", json=init_body).status_code == 200
+    body = {"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"uri": "grant://web/directory"}}
     assert api.post("/api/mcp", json=body).status_code == 200
     assert api.post("/api/mcp", json=body).status_code == 200
     limited = api.post("/api/mcp", json=body)

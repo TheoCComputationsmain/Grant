@@ -185,6 +185,12 @@ def test_mesh_quorum_self_healing_anti_poisoning(api):
 
 def test_seed_mesh_node_zero_idempotent_and_mesh_page(api):
     from grant.mesh_engine import seed_mesh_node_zero, list_mesh_functions
+    import grant.mesh_engine as _me
+    # v4.6.0: reset process seed cache so test exercises real seeding.
+    _me._SEED_LAST_RESULT = None
+    _me._INIT_DONE_THIS_PROCESS = False
+    with _me._MESH_READ_CACHE_LOCK:
+        _me._MESH_READ_CACHE.clear()
 
     a = seed_mesh_node_zero()
     b = seed_mesh_node_zero()

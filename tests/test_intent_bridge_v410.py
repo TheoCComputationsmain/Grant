@@ -79,7 +79,7 @@ def test_transparent_https_fast_lane_target(api):
     assert r2.status_code == 200
     b2 = r2.json()
     assert b2.get("fn_hash") == fn_hash
-    assert "s-maxage=86400" in (r2.headers.get("cache-control") or "")
+    assert "s-maxage=3600" in (r2.headers.get("cache-control") or "")
 
 
 def test_auto_kya_issued_and_heal_with_free_kya(api):
