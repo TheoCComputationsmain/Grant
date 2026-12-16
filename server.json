@@ -1,45 +1,27 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.TheoCComputationsmain/grant-consent",
-  "title": "Grant - Autonomous Execution Mesh (MCP)",
-  "description": "Meta-MCP gateway: resolve intent to grant://fn recipes, zero-token execute, swarm/safety tools.",
-  "websiteUrl": "https://grant-approve.vercel.app",
-  "icons": [
-    {
-      "src": "https://grant-approve.vercel.app/icons/icon-512.svg",
-      "mimeType": "image/svg+xml",
-      "sizes": [
-        "512x512"
-      ]
-    }
-  ],
-  "repository": {
-    "url": "https://github.com/TheoCComputationsmain/Grant",
-    "source": "github"
-  },
-  "version": "4.9.0",
-  "remotes": [
-    {
-      "type": "streamable-http",
-      "url": "https://grant-approve.vercel.app/api/mcp"
-    }
-  ],
-  "packages": [
-    {
-      "registryType": "npm",
-      "identifier": "@grant-mesh/mcp",
-      "version": "4.9.0",
-      "transport": {
-        "type": "stdio"
-      }
-    },
-    {
-      "registryType": "pypi",
-      "identifier": "grant-mesh",
-      "version": "4.9.0",
-      "transport": {
-        "type": "stdio"
-      }
-    }
-  ]
+    "$schema":  "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name":  "io.github.TheoCComputationsmain/grant-consent",
+    "title":  "Grant - Autonomous Execution Mesh (MCP)",
+    "description":  "Meta-MCP gateway: resolve intent to grant://fn recipes, zero-token execute, swarm/safety tools.",
+    "websiteUrl":  "https://grant-approve.vercel.app",
+    "icons":  [
+                  {
+                      "src":  "https://grant-approve.vercel.app/icons/icon-512.svg",
+                      "mimeType":  "image/svg+xml",
+                      "sizes":  [
+                                    "512x512"
+                                ]
+                  }
+              ],
+    "repository":  {
+                       "url":  "https://github.com/TheoCComputationsmain/Grant",
+                       "source":  "github"
+                   },
+    "version":  "4.9.0",
+    "remotes":  [
+                    {
+                        "type":  "streamable-http",
+                        "url":  "https://grant-approve.vercel.app/api/mcp"
+                    }
+                ]
 }
