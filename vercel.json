@@ -68,7 +68,40 @@
           "value": "public, s-maxage=3600, stale-while-revalidate=86400"
         }
       ]
+    },
+    {
+      "source": "/web/lists(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, s-maxage=3600, stale-while-revalidate=86400"
+        },
+        {
+          "key": "Vercel-CDN-Cache-Control",
+          "value": "public, s-maxage=3600, stale-while-revalidate=86400"
+        }
+      ]
+    },
+    {
+      "source": "/sitemap.xml",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, s-maxage=3600, stale-while-revalidate=86400"
+        },
+        {
+          "key": "Vercel-CDN-Cache-Control",
+          "value": "public, s-maxage=3600, stale-while-revalidate=86400"
+        }
+      ]
     }
+  ],
+  "rewrites": [
+    { "source": "/.well-known/agent.json", "destination": "/api/edge" },
+    { "source": "/.well-known/agent-card.json", "destination": "/api/edge" },
+    { "source": "/.well-known/oauth-protected-resource", "destination": "/api/edge" },
+    { "source": "/health/ready", "destination": "/api/edge" },
+    { "source": "/api/mcp", "destination": "/api/edge" }
   ],
   "crons": [
     {

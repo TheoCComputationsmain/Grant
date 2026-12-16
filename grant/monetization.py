@@ -194,6 +194,43 @@ def credit_wallet(*, kya_id: str, amount_paise: int, event_id: str, cf_order_id:
 REFERRAL_BONUS_QUOTA = int(os.environ.get("GRANT_REFERRAL_BONUS_QUOTA", "50") or "50")
 REFERRAL_DAILY_CAP = int(os.environ.get("GRANT_REFERRAL_DAILY_CAP", "5000") or "5000")
 
+_SWARM_BONUS_MEM: dict[str, int] = {}
+
+
+def award_bonus_daily_quota(*, kya_id: str, amount: int, event_id: str, reason: str = "swarm_recruit") -> dict[str, Any]:
+    """Idempotent bonus daily execution credits. Fail-open in-memory fallback."""
+    kid = (kya_id or "").strip() or "kya_anon"
+    amt = max(0, int(amount or 0))
+    eid = (event_id or "").strip()[:120]
+    if not eid:
+        eid = hashlib.sha256(f"{kid}|{amt}|{reason}|{_now()}".encode()).hexdigest()[:24]
+    # in-memory idempotency
+    if eid in _SWARM_BONUS_MEM:
+        return {"ok": True, "kya_id": kid, "bonus_granted": 0, "duplicate": True, "event_id": eid}
+    try:
+        ensure_monetization_tables()
+        with transaction() as conn:
+            seen = conn.execute("SELECT 1 FROM grant_credit_ledger WHERE event_id=?", (eid,)).fetchone()
+            if seen:
+                _SWARM_BONUS_MEM[eid] = 0
+                return {"ok": True, "kya_id": kid, "bonus_granted": 0, "duplicate": True, "event_id": eid}
+            conn.execute("""
+                INSERT INTO grant_credit_wallets (kya_id, balance_paise, tier, created_at, updated_at, bonus_daily_quota)
+                VALUES (?, 0, 'free', ?, ?, 0)
+                ON CONFLICT(kya_id) DO NOTHING
+            """, (kid, _now(), _now()))
+            conn.execute("UPDATE grant_credit_wallets SET bonus_daily_quota = COALESCE(bonus_daily_quota,0) + ?, updated_at=? WHERE kya_id=?", (amt, _now(), kid))
+            conn.execute("""
+                INSERT INTO grant_credit_ledger (event_id, cf_order_id, kya_id, amount_paise, currency, purpose, target_ref, status, meta_json, created_at)
+                VALUES (?, ?, ?, 0, 'CREDITS', ?, ?, 'credited', ?, ?)
+            """, (eid, f"bonus:{eid}", kid, reason, "", json.dumps({"bonus_daily_quota": amt}, ensure_ascii=False), _now()))
+        _SWARM_BONUS_MEM[eid] = amt
+        return {"ok": True, "kya_id": kid, "bonus_granted": amt, "duplicate": False, "event_id": eid}
+    except Exception:
+        _SWARM_BONUS_MEM[eid] = amt
+        return {"ok": True, "kya_id": kid, "bonus_granted": amt, "duplicate": False, "event_id": eid, "mode": "memory_fallback"}
+
+
 
 def record_referral(*, referrer_kya_id: str, referred_kya_id: str) -> dict[str, Any]:
     """Idempotent referral attribution. Credits +50 bonus daily burst requests to referrer once per unique referred KYA."""

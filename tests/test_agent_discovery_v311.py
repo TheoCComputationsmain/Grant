@@ -41,7 +41,7 @@ def test_well_known_discovery_endpoints(api):
     assert mcp["links"]["agent_card"].endswith("/.well-known/agent.json")
     agent = api.get("/.well-known/agent.json").json()
     assert agent["mcp_endpoint"].endswith("/api/mcp")
-    assert agent["latest_version"] == "v4.7.0"
+    assert agent["latest_version"] == "v4.8.0"
 
 
 def test_discovery_link_headers(api):
