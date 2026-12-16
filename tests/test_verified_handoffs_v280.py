@@ -243,14 +243,14 @@ def test_openapi_and_docs_and_surfaces_highlight_grant_gate(api):
     oas = api.get("/openapi.json")
     assert oas.status_code == 200
     doc = oas.json()
-    assert doc["info"]["version"] == "4.6.0"
+    assert doc["info"]["version"] == "4.7.0"
     assert "/v1/verified-handoffs" in doc["paths"]
     assert "/v1/verified-handoffs/{handoff_id}/counter-sign" in doc["paths"]
 
     home = api.get("/")
     assert home.status_code == 200
-    assert "Grant Gate" in home.text
-    assert "/v1/verified-handoffs" in home.text
+    assert "Autonomous Execution Mesh" in home.text
+    assert "Explore Live Mesh" in home.text
 
     try_page = api.get("/try")
     assert try_page.status_code == 200

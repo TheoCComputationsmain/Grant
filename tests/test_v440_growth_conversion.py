@@ -163,7 +163,8 @@ def test_mesh_shows_verified_merchant_cta(api: TestClient):
     r = api.get("/mesh")
     assert r.status_code == 200
     body = r.text
-    assert "Claim Verified #1 Slot" in body
+    assert "Get Listed #1" in body
+    assert "4,999" in body
     assert f"/pay/merchant?fn_hash={fn}" in body
 
 

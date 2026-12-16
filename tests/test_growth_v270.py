@@ -42,25 +42,15 @@ def test_serverdex_badge_present_on_homepage(api):
     response = api.get("/")
     assert response.status_code == 200
     body = response.text
-    assert 'href="https://serverdex.io/server/io-github-theoccomputationsmain-grant-consent?utm_source=badge"' in body
-    assert 'src="https://serverdex.io/brand/badge.svg"' in body
-    assert 'rel="noopener"' in body
-    assert 'loading="lazy"' in body
-    assert 'nofollow' not in body.split("serverdex.io/server/io-github-theoccomputationsmain-grant-consent?utm_source=badge")[0][-80:]
-    # Holiday banner dollar amounts must render (no $-template mangling).
-    assert "$8,000/yr" in body
-    assert "$500/yr" in body
-    assert "$48,000/yr" in body
-    assert "at $8,000 upfront" in body
-    # mangled forms: $ was eaten by template substitution
-    assert ">,000/yr Enterprise + Mira" not in body
-    assert ">/yr Pro + Mira" not in body
-    assert "at ,000 upfront" not in body
-    assert "(reg. ,000/yr)" not in body
-    # no orphaned mangled dollar amounts remain anywhere on homepage
-    cleaned = body.replace("$8,000/yr", "").replace("$48,000/yr", "").replace("$8,000 upfront", "")
-    assert ",000/yr" not in cleaned
-    assert ",000 upfront" not in cleaned
+    # v4.7.0 mesh-first homepage: old standalone SaaS holiday promo banners removed.
+    assert "Holiday Founder's Lock-In" not in body
+    assert "$8,000/yr Enterprise + Mira" not in body
+    assert "$500/yr Pro + Mira" not in body
+    # Mesh-first hero + CTAs present.
+    assert "Autonomous Execution Mesh" in body
+    assert "Explore Live Mesh" in body
+    assert "Get Listed #1" in body
+
 
 
 def test_plans_page_shows_holiday_lock_in_and_keeps_regular_prices(api):

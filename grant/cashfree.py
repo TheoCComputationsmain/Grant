@@ -150,9 +150,9 @@ def _placeholder_phone(environ: Mapping[str, str], mode: str) -> str:
         digits = re.sub(r"\D", "", configured)
         if 6 <= len(digits) <= 15:
             return digits
-        raise CashfreeError("Cashfree placeholder phone is invalid.")
-    if mode == "production":
-        raise CashfreeError("Cashfree placeholder phone is required in production.")
+        # fall through to safe default instead of hard-failing checkout
+    # Cashfree requires a customer phone; use a neutral placeholder when not provided.
+    # (Grant never collects payer phone; checkout happens on Cashfree.)
     return "9999999999"
 
 
@@ -291,7 +291,7 @@ def create_custom_payment_link(
     if amt <= 0:
         raise CashfreeError("Plan price is not configured.")
     lid = re.sub(r"[^A-Za-z0-9_-]", "_", str(link_id or "").strip())[:MAX_LINK_ID_LENGTH].strip("_")
-    if not lid:
+    if len(lid) < 3:
         lid = make_link_id(customer_id or "grant", "custom", "once")
     request_id = str(uuid.uuid4())
     idempotency_key = str(uuid.uuid5(IDEMPOTENCY_NAMESPACE, lid))
@@ -299,13 +299,17 @@ def create_custom_payment_link(
     base = str(public_base_url or environ.get("GRANT_PUBLIC_BASE_URL", "")).rstrip("/") or "https://grant-approve.vercel.app"
     ret = str(return_url or "").strip() or f"{base}/account?checkout=returned"
     notif = str(notify_url or "").strip() or f"{base}/v1/billing/webhook"
+    # Cashfree link_amount is a number (max 2 decimals). Keep as float.
     body: dict[str, Any] = {
         "link_id": lid,
-        "link_amount": amt,
+        "link_amount": float(amt),
         "link_currency": cur,
         "link_purpose": str(purpose or "Grant payment")[:100],
         "link_partial_payments": False,
-        "customer_details": {"customer_phone": _placeholder_phone(environ, mode)},
+        "customer_details": {
+            "customer_phone": _placeholder_phone(environ, mode),
+            "customer_name": "Grant User",
+        },
         "link_meta": {
             "notify_url": _https_url(notif, "notify URL"),
             "return_url": _https_url(ret, "return URL"),

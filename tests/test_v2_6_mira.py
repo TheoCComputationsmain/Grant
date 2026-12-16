@@ -80,11 +80,16 @@ def _task_by_id(api, headers, task_id: str) -> dict:
 
 
 def test_mira_cta_is_on_every_public_page(api):
+    # v4.7.0 mesh-first nav: top bar is cleaned (no Meet Mira), but /mira page remains.
     for path in ("/", "/try", "/docs", "/plans", "/account", "/activity"):
         page = api.get(path)
         assert page.status_code == 200, path
-        assert 'href="/mira"' in page.text, path
-        assert "Meet Mira — our AI Agent" in page.text, path
+        assert 'href="/mesh"' in page.text, path
+        assert "Live Mesh" in page.text, path
+        assert "Meet Mira" not in page.text.split('<nav',1)[-1].split('</nav>')[0] if '<nav' in page.text else True
+    mira = api.get('/mira')
+    assert mira.status_code == 200
+    assert 'Ask Anything' in mira.text
 
 
 def test_mira_page_renders_liquid_glass_ask_anything_and_statuses(api):

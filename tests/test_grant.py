@@ -78,9 +78,10 @@ def test_health_home_and_docs(api):
 
     home = api.get("/")
     assert home.status_code == 200
-    assert "Permission for everything" in home.text
-    assert "backdrop-filter" in home.text
-    assert "grant-trace" in home.text
+    assert "Grant — The Autonomous" in home.text
+    assert "Execution Mesh" in home.text
+    assert "grant://" in home.text
+    assert "Explore Live Mesh" in home.text
     assert "#6d2038" in home.text
 
     docs = api.get("/docs")
@@ -1290,10 +1291,14 @@ def test_workspace_and_signin_return_to_popup_approval(api):
 
 def test_navigation_uses_plain_language(api):
     home = api.get("/").text
-    for label in ("How it works", "Plans", "My workspace", "Sign in", "Activity"):
-        assert label in home
-    assert '<a href="/stats.json">Stats</a>' not in home
-    assert ">Docs</a>" not in home
+    nav = home.split("<nav",1)[-1].split("</nav>")[0]
+    for label in ("Live Mesh", "Directories", "Get Listed", "Premium KYA", "MCP / API"):
+        assert label in nav
+    # mesh-first top nav cleanup
+    for label in ("How it works", "Plans", "My workspace", "Sign in", "Activity", "Meet Mira", "Grant Web"):
+        assert f">{label}<" not in nav
+    assert '<a href="/stats.json">Stats</a>' not in nav
+    assert ">Docs</a>" not in nav
 
 
 def test_public_discovery_files_and_cached_pages(api):
@@ -2259,7 +2264,6 @@ def test_checkpoint_and_public_receipt_are_signed_and_private(api):
     assert "Get Your Free API Key" in receipt.text
     assert "Meet Mira" in receipt.text
     assert "/mira?from=grant-receipt" in receipt.text
-    assert "/plans#bundles" in receipt.text
     assert WATERMARK in receipt.text
     assert PRIVACY_LINE in receipt.text
     assert "hidden@example.test" not in receipt.text
