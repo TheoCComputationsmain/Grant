@@ -54,6 +54,19 @@ def test_mesh_page_is_burgundy_beige_and_has_listing_cta(api):
     assert "#00ff" not in body.lower()
 
 
+def test_mesh_json_has_grant_banner_and_header(api):
+    r = api.get("/v1/fn?limit=1")
+    assert r.status_code == 200
+    assert "X-Grant-Banner" in r.headers
+    body = r.json()
+    assert "_grant_banner" in body
+    b = body["_grant_banner"]
+    assert b["protocol"] == "grant://1.0"
+    assert "1,000,000" in b["free_tier"]
+    assert b["mcp_endpoint"].endswith("/api/mcp")
+    assert "referral_url" in b and "ref=" in b["referral_url"]
+
+
 def test_pay_merchant_fallback_is_styled_and_not_unavailable(api, monkeypatch):
     # force cashfree unavailable path
     import grant.monetization as monetization
