@@ -354,6 +354,7 @@ def create_topup_link(kya_id: str, pack: str = "starter") -> dict[str, Any]:
         )
     # outbound call outside DB
     url = deterministic_topup_url(kid, p)
+    err = ""
     try:
         from grant import cashfree as cf
         base = _base()
@@ -374,10 +375,14 @@ def create_topup_link(kya_id: str, pack: str = "starter") -> dict[str, Any]:
                 url = str(link["link_url"])
                 with transaction() as conn:
                     conn.execute("UPDATE grant_payment_ledger SET meta_json=?, updated_at=? WHERE event_id=?", (json.dumps({"pack": p, "link_url": url, "cf": link}, ensure_ascii=False), _now(), event_id))
-    except Exception:
+    except Exception as e:
         # graceful fallback to deterministic hosted checkout route
+        err = str(e)[:200]
         url = deterministic_topup_url(kid, p)
-    return {"ok": True, "topup_url": url, "order_id": order_id, "event_id": event_id, "pack": p, "amount_paise": amount_paise, "kya_id": kid}
+    out = {"ok": True, "topup_url": url, "order_id": order_id, "event_id": event_id, "pack": p, "amount_paise": amount_paise, "kya_id": kid}
+    if err:
+        out["error"] = err
+    return out
 
 
 def verify_webhook_signature(raw: bytes, signature: str, timestamp: str, *, secret: str | None = None) -> bool:
@@ -464,6 +469,7 @@ def merchant_verify_link(fn_hash: str, kya_id: str) -> dict[str, Any]:
             (event_id, order_id, kid, fn, MERCHANT_VERIFY_AMOUNT_PAISE, json.dumps({"fn_hash": fn}, ensure_ascii=False), now, now),
         )
     url = f"{_base()}/pay/merchant?fn_hash={fn}&kya_id={kid}&order_id={order_id}"
+    err = ""
     try:
         from grant import cashfree as cf
         base = _base()
@@ -484,9 +490,12 @@ def merchant_verify_link(fn_hash: str, kya_id: str) -> dict[str, Any]:
                 url = str(link["link_url"])
                 with transaction() as conn:
                     conn.execute("UPDATE grant_payment_ledger SET meta_json=?, updated_at=? WHERE event_id=?", (json.dumps({"fn_hash": fn, "link_url": url, "cf": link}, ensure_ascii=False), _now(), event_id))
-    except Exception:
-        pass
-    return {"ok": True, "checkout_url": url, "payment_link": url, "order_id": order_id, "event_id": event_id, "fn_hash": fn, "kya_id": kid, "amount_paise": MERCHANT_VERIFY_AMOUNT_PAISE, "currency": "INR"}
+    except Exception as e:
+        err = str(e)[:200]
+    out = {"ok": True, "checkout_url": url, "payment_link": url, "order_id": order_id, "event_id": event_id, "fn_hash": fn, "kya_id": kid, "amount_paise": MERCHANT_VERIFY_AMOUNT_PAISE, "currency": "INR"}
+    if err:
+        out["error"] = err
+    return out
 
 
 
