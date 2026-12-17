@@ -224,6 +224,29 @@ def holiday_form_url(plan: str, *, env: Mapping[str, str] | None = None) -> str 
     return validate_link_url(configured) if configured else None
 
 
+def _safe_cf_detail(value: Any, *, max_len: int = 80) -> str:
+    text = re.sub(r"[^A-Za-z0-9_.:/ -]+", " ", str(value or "")).strip()
+    return re.sub(r"\s+", " ", text)[:max_len]
+
+
+def _cf_error_message(prefix: str, *, status_code: int = 0, code: str = "", err_type: str = "", message: str = "") -> str:
+    parts = [prefix]
+    meta: list[str] = []
+    if status_code:
+        meta.append(f"HTTP {int(status_code)}")
+    if code:
+        meta.append(f"code={_safe_cf_detail(code, max_len=60)}")
+    if err_type:
+        meta.append(f"type={_safe_cf_detail(err_type, max_len=60)}")
+    if meta:
+        parts.append("(" + " ".join(meta) + ")")
+    # include a short sanitized provider message when it adds signal (never secrets)
+    safe_msg = _safe_cf_detail(message, max_len=120)
+    if safe_msg and safe_msg.lower() not in {prefix.lower(), code.lower(), err_type.lower()}:
+        parts.append(f"- {safe_msg}")
+    return " ".join(parts).strip()[:280]
+
+
 def _post_json(
     url: str,
     headers: Mapping[str, str],
@@ -242,20 +265,26 @@ def _post_json(
     except urlerror.HTTPError as exc:
         status_code = int(getattr(exc, "code", 0) or 0)
         error_code = ""
+        error_type = ""
+        error_message = ""
         try:
             decoded_error = json.loads(exc.read().decode("utf-8"))
-            error_code = str(decoded_error.get("code") or "") if isinstance(decoded_error, dict) else ""
+            if isinstance(decoded_error, dict):
+                error_code = str(decoded_error.get("code") or "")
+                error_type = str(decoded_error.get("type") or "")
+                error_message = str(decoded_error.get("message") or decoded_error.get("error") or "")
         except (UnicodeDecodeError, json.JSONDecodeError):
             pass
-        if error_code == "PaymentLink_link_creation_api_failed":
-            raise CashfreeError("Cashfree payment links are not enabled for this account.") from None
         if status_code in {401, 403}:
-            raise CashfreeError("Cashfree credentials are invalid.") from None
+            raise CashfreeError(_cf_error_message("Cashfree credentials are invalid.", status_code=status_code, code=error_code, err_type=error_type, message=error_message)) from None
         if status_code == 429:
-            raise CashfreeError("Cashfree is rate limiting requests.") from None
+            raise CashfreeError(_cf_error_message("Cashfree is rate limiting requests.", status_code=status_code, code=error_code, err_type=error_type, message=error_message)) from None
         if status_code >= 500:
-            raise CashfreeError("Cashfree is temporarily unavailable.") from None
-        raise CashfreeError("Cashfree rejected the checkout request.") from None
+            raise CashfreeError(_cf_error_message("Cashfree is temporarily unavailable.", status_code=status_code, code=error_code, err_type=error_type, message=error_message)) from None
+        # keep a clear message for the known product-gating case, but include diagnostics
+        if error_code == "PaymentLink_link_creation_api_failed":
+            raise CashfreeError(_cf_error_message("Cashfree payment link creation failed.", status_code=status_code, code=error_code, err_type=error_type, message=error_message)) from None
+        raise CashfreeError(_cf_error_message("Cashfree rejected the checkout request.", status_code=status_code, code=error_code, err_type=error_type, message=error_message)) from None
     except (urlerror.URLError, TimeoutError, OSError):
         raise CashfreeError("Cashfree could not be reached.") from None
     if status not in {200, 201}:
@@ -339,7 +368,11 @@ def create_custom_payment_link(
         "x-request-id": request_id,
         "x-idempotency-key": idempotency_key,
     }
-    response = _post_json(f"{base_url}/links", headers, body, timeout=timeout, opener=opener)
+    try:
+        response = _post_json(f"{base_url}/links", headers, body, timeout=timeout, opener=opener)
+    except CashfreeError as e:
+        # safe diagnostic context (no secrets): mode + endpoint class only
+        raise CashfreeError(f"{e} [mode={mode} endpoint=/links]") from None
     return {
         "link_url": validate_link_url(str(response.get("link_url") or "")),
         "link_id": str(response.get("link_id") or lid)[:45],
@@ -444,13 +477,16 @@ def create_payment_link(
         "x-idempotency-key": idempotency_key,
     }
 
-    response = _post_json(
-        f"{base_url}/links",
-        headers,
-        body,
-        timeout=timeout,
-        opener=opener,
-    )
+    try:
+        response = _post_json(
+            f"{base_url}/links",
+            headers,
+            body,
+            timeout=timeout,
+            opener=opener,
+        )
+    except CashfreeError as e:
+        raise CashfreeError(f"{e} [mode={mode} endpoint=/links]") from None
     return {
         "link_url": validate_link_url(str(response.get("link_url") or "")),
         "link_id": str(response.get("link_id") or link_id)[:MAX_LINK_ID_LENGTH],

@@ -148,7 +148,7 @@ def test_concierge_creates_fixed_plus_monthly_cashfree_link():
 def test_cashfree_reports_disabled_payment_link_api_safely():
     class DisabledOpener(FakeOpener):
         def open(self, request, timeout=None):
-            body = json.dumps({"code": "PaymentLink_link_creation_api_failed"}).encode("utf-8")
+            body = json.dumps({"code": "PaymentLink_link_creation_api_failed", "type": "invalid_request", "message": "Link creation failed"}).encode("utf-8")
             raise urlerror.HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(body))
 
     try:
@@ -156,7 +156,11 @@ def test_cashfree_reports_disabled_payment_link_api_safely():
             "plus", "monthly", "org_123", env=ENV, opener=DisabledOpener({})
         )
     except cashfree.CashfreeError as exc:
-        assert str(exc) == "Cashfree payment links are not enabled for this account."
+        msg = str(exc)
+        assert "PaymentLink_link_creation_api_failed" in msg
+        assert "HTTP 400" in msg
+        assert "mode=sandbox" in msg
+        assert "GRANT_CASHFREE_SECRET_KEY" not in msg
     else:
         raise AssertionError("disabled API should fail safely")
 
