@@ -269,3 +269,112 @@ def test_handoff_fee_blocks_countersign_until_paid(api):
     assert g2.status_code == 200
     rec3 = g2.json()
     assert rec3.get("fee_receipt_hash") or rec2.get("fee_receipt_hash")
+
+
+def _cf_real_sig(raw: bytes, ts: str, secret: str = "test_secret") -> str:
+    import base64
+    return base64.b64encode(hmac.new(secret.encode(), ts.encode() + raw, hashlib.sha256).digest()).decode("utf-8")
+
+
+def test_order_webhook_real_signature_credits_topup(api, monkeypatch):
+    payload = {
+        "type": "PAYMENT_SUCCESS_WEBHOOK",
+        "data": {
+            "order": {
+                "order_id": "topup_order_1",
+                "order_amount": 2000.00,
+                "order_currency": "INR",
+                "order_status": "PAID",
+                "order_tags": {"purpose": "topup", "kya_id": "kya_order_topup", "event_id": "evt_order_topup_1", "target_ref": "starter"},
+            },
+            "payment": {
+                "payment_status": "SUCCESS",
+                "payment_amount": 2000.00,
+                "payment_currency": "INR",
+            },
+        },
+    }
+    raw = json.dumps(payload).encode("utf-8")
+    ts = str(int(__import__("time").time() * 1000))
+    sig = _cf_real_sig(raw, ts)
+
+    ok = api.post("/v1/billing/cashfree-v42", data=raw, headers={"x-webhook-signature": sig, "x-webhook-timestamp": ts, "content-type": "application/json"})
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body.get("ok") is True
+    assert body.get("applied", {}).get("credited") is True
+
+    from grant.monetization import get_wallet
+    w = get_wallet("kya_order_topup")
+    assert w["balance_paise"] == 200000
+
+
+def test_payment_link_webhook_activates_verified_merchant(api, monkeypatch):
+    import main
+    monkeypatch.setattr(main, "CASHFREE_WEBHOOK_SECRET", "test_secret")
+    from grant.mesh_engine import compile_mesh_function, search_mesh_functions
+    compiled = compile_mesh_function(
+        task_slug="merchant-link-order-demo",
+        title="Merchant Link Order Demo",
+        description="demo for link webhook",
+        target_url_template="https://example.com/merchant-link-order",
+        recipe_dict={"method":"GET","extract_rules":["title"],"output_schema":{"title":"string"},"zero_token_mode":True},
+        kya_id="owner_kya",
+    )
+    fn_hash = compiled["fn_hash"]
+    payload = {
+        "type": "PAYMENT_LINK_EVENT",
+        "data": {
+            "link": {
+                "link_id": "link_123",
+                "link_status": "PAID",
+                "link_amount": 4999.00,
+                "link_currency": "INR",
+                "link_notes": {"purpose": "verified_merchant", "fn_hash": fn_hash, "kya_id": "kya_merch_link", "event_id": "evt_merch_link_1", "target_ref": fn_hash},
+            }
+        },
+    }
+    raw = json.dumps(payload).encode("utf-8")
+    ts = str(int(__import__("time").time() * 1000))
+    sig = _cf_real_sig(raw, ts)
+    w = api.post("/v1/billing/webhook", data=raw, headers={"x-webhook-signature": sig, "x-webhook-timestamp": ts, "content-type": "application/json"})
+    assert w.status_code == 200
+    b = w.json()
+    assert b.get("ok") is True
+    assert b.get("purpose") == "verified_merchant"
+    hits = search_mesh_functions("merchant link order demo", limit=5)
+    assert any(h.get("fn_hash") == fn_hash and bool(h.get("is_verified_merchant")) for h in hits)
+
+
+def test_pay_merchant_renders_cashfree_checkout_page(api, monkeypatch):
+    monkeypatch.setenv("GRANT_CASHFREE_MODE", "production")
+    import grant.monetization as monetization
+
+    monkeypatch.setattr(monetization, "merchant_verify_link", lambda fn_hash, kya_id: {
+        "ok": True,
+        "checkout_url": "",
+        "payment_link": "",
+        "payment_session_id": "session_prod_abc123",
+        "cashfree_mode": "production",
+        "cf_order_id": "order_1",
+        "fn_hash": fn_hash,
+        "kya_id": kya_id,
+        "amount_paise": 499900,
+        "currency": "INR",
+    })
+
+    r = api.get("/pay/merchant?fn_hash=abc123&kya_id=kya_test")
+    assert r.status_code == 200
+    assert r.headers.get("content-type", "").startswith("text/html")
+    assert r.headers.get("cache-control") == "no-store"
+    body = r.text
+    assert "https://sdk.cashfree.com/js/v3/cashfree.js" in body
+    assert 'Cashfree({ mode: "production" })' in body
+    assert "paymentSessionId" in body
+    assert "session_prod_abc123" in body
+    assert 'redirectTarget: "_self"' in body
+    assert "feature_not_enabled" not in body
+    assert r.headers.get("content-security-policy")
+    csp = r.headers["content-security-policy"]
+    assert "https://sdk.cashfree.com" in csp
+    assert "https://*.cashfree.com" in csp

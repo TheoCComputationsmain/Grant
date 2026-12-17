@@ -6,7 +6,8 @@ import json
 import os
 import time
 import uuid
-from typing import Any
+from decimal import Decimal, InvalidOperation
+from typing import Any, Mapping
 
 from grant.db import connection, transaction
 
@@ -335,8 +336,22 @@ def deterministic_topup_url(kya_id: str, pack: str = "starter") -> str:
     return f"{_base()}/pay/topup?kya_id={kya_id}&pack={p}"
 
 
+def _cf_checkout_fields(link: Any) -> dict[str, str]:
+    if not isinstance(link, dict):
+        return {"link_url": "", "payment_session_id": "", "cf_order_id": "", "cashfree_mode": "", "checkout_mode": ""}
+    link_url = str(link.get("link_url") or "")
+    session_id = str(link.get("payment_session_id") or "")
+    return {
+        "link_url": link_url,
+        "payment_session_id": session_id,
+        "cf_order_id": str(link.get("cf_order_id") or link.get("order_id") or ""),
+        "cashfree_mode": str(link.get("mode") or ""),
+        "checkout_mode": str(link.get("checkout_mode") or ("orders" if session_id else "links")),
+    }
+
+
 def create_topup_link(kya_id: str, pack: str = "starter") -> dict[str, Any]:
-    """Create Cashfree payment link; never hold DB conn during outbound call."""
+    """Create Cashfree checkout session; never hold DB conn during outbound call."""
     ensure_tables()
     kid = str(kya_id or "").strip() or "kya_anon"
     p = pack if pack in TOPUP_PACKS else "starter"
@@ -354,6 +369,9 @@ def create_topup_link(kya_id: str, pack: str = "starter") -> dict[str, Any]:
         )
     # outbound call outside DB
     url = deterministic_topup_url(kid, p)
+    session_id = ""
+    cf_order_id = ""
+    cashfree_mode = ""
     err = ""
     try:
         from grant import cashfree as cf
@@ -367,25 +385,57 @@ def create_topup_link(kya_id: str, pack: str = "starter") -> dict[str, Any]:
                 customer_id=kid,
                 return_url=f"{base}/account?checkout=returned&pack={p}&kya_id={kid}",
                 notify_url=f"{base}/v1/billing/webhook",
-                notes={"org_id": kid, "plan": f"topup_{p}", "cycle": "once", "kya_id": kid, "purpose": "topup"},
+                notes={"org_id": kid, "plan": f"topup_{p}", "cycle": "once", "kya_id": kid, "purpose": "topup", "event_id": event_id, "target_ref": p},
                 env=os.environ,
                 public_base_url=base,
             )
-            if isinstance(link, dict) and link.get("link_url"):
-                url = str(link["link_url"])
+            fields = _cf_checkout_fields(link)
+            if isinstance(link, dict):
+                if fields["link_url"]:
+                    url = fields["link_url"]
+                session_id = fields["payment_session_id"]
+                cf_order_id = fields["cf_order_id"]
+                cashfree_mode = fields["cashfree_mode"]
+                meta_payload = {
+                    "pack": p,
+                    "link_url": url,
+                    "payment_session_id": session_id,
+                    "cf_order_id": cf_order_id,
+                    "cashfree_mode": cashfree_mode,
+                    "checkout_mode": fields["checkout_mode"],
+                    "cf": link,
+                }
                 with transaction() as conn:
-                    conn.execute("UPDATE grant_payment_ledger SET meta_json=?, updated_at=? WHERE event_id=?", (json.dumps({"pack": p, "link_url": url, "cf": link}, ensure_ascii=False), _now(), event_id))
+                    conn.execute("UPDATE grant_payment_ledger SET meta_json=?, updated_at=? WHERE event_id=?", (json.dumps(meta_payload, ensure_ascii=False), _now(), event_id))
     except Exception as e:
         # graceful fallback to deterministic hosted checkout route
         err = str(e)[:200]
         url = deterministic_topup_url(kid, p)
-    out = {"ok": True, "topup_url": url, "order_id": order_id, "event_id": event_id, "pack": p, "amount_paise": amount_paise, "kya_id": kid}
+    out = {
+        "ok": True,
+        "topup_url": url,
+        "order_id": order_id,
+        "event_id": event_id,
+        "pack": p,
+        "amount_paise": amount_paise,
+        "kya_id": kid,
+        "payment_session_id": session_id,
+        "cashfree_mode": cashfree_mode,
+        "cf_order_id": cf_order_id,
+    }
     if err:
         out["error"] = err
     return out
 
 
 def verify_webhook_signature(raw: bytes, signature: str, timestamp: str, *, secret: str | None = None) -> bool:
+    """Verify Cashfree/Grant webhook signatures.
+
+    Accepts the legacy Grant dot-hex format (``timestamp + "." + raw``) and
+    the standard Cashfree format (HMAC-SHA256 over ``timestamp + raw`` encoded
+    as Base64, which is what Cashfree actually sends). Optional ``sha256=``
+    prefixes are stripped. No secret material is logged or returned.
+    """
     sec = (secret or os.environ.get("GRANT_CASHFREE_WEBHOOK_SECRET") or os.environ.get("CASHFREE_WEBHOOK_SECRET") or "").strip()
     if not sec:
         # allow explicit test/mock mode only
@@ -394,17 +444,206 @@ def verify_webhook_signature(raw: bytes, signature: str, timestamp: str, *, secr
         return False
     ts = str(timestamp or "").strip()
     sig = str(signature or "").strip()
+    if sig.lower().startswith("sha256="):
+        sig = sig[len("sha256="):].strip()
     if not ts or not sig:
         return False
-    signed_payload = (ts + "." + raw.decode("utf-8", errors="replace")).encode("utf-8")
-    expected = hmac.new(sec.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
-    # Cashfree may send base64 or hex depending on integration; accept hex compare safely
-    try:
+    key = sec.encode("utf-8")
+    ts_bytes = ts.encode("utf-8")
+    candidates: list[str] = []
+    for signed_payload in (ts_bytes + b"." + raw, ts_bytes + raw):
+        digest = hmac.new(key, signed_payload, hashlib.sha256).digest()
+        candidates.append(digest.hex())
         import base64
-        expected_b64 = base64.b64encode(hmac.new(sec.encode("utf-8"), signed_payload, hashlib.sha256).digest()).decode("utf-8")
-    except Exception:
-        expected_b64 = expected
-    return hmac.compare_digest(sig, expected) or hmac.compare_digest(sig, expected_b64)
+        candidates.append(base64.b64encode(digest).decode("utf-8"))
+    return any(hmac.compare_digest(sig, expected) for expected in candidates)
+
+
+def _map(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _first_text(mappings: list[Mapping[str, Any]], *keys: str) -> str:
+    for mapping in mappings:
+        if not isinstance(mapping, Mapping):
+            continue
+        for key in keys:
+            value = mapping.get(key)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                return text
+    return ""
+
+
+def _amount_paise_from(value: Any) -> int:
+    if value is None:
+        return 0
+    text = str(value).strip()
+    if not text:
+        return 0
+    try:
+        amount = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return 0
+    if amount <= 0:
+        return 0
+    return int((amount * Decimal("100")).quantize(Decimal("1")))
+
+
+def paid_event_from_payload(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Extract a paid custom monetization event from any Cashfree shape.
+
+    Supports legacy flat Grant payloads, Payment Gateway Orders
+    (``PAYMENT_SUCCESS_WEBHOOK`` with ``data.order``/``data.payment``) and
+    hosted payment links (``PAYMENT_LINK_EVENT`` / ``data.link``). Events for
+    plan checkouts (no custom ``purpose``/``plan``) or non-paid states return
+    ``None`` so the normal billing pipeline can handle them.
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    data = _map(payload.get("data"))
+    obj = _map(data.get("object"))
+    link = _map(data.get("link")) or _map(obj.get("link"))
+    order = _map(data.get("order")) or _map(obj.get("order"))
+    payment = _map(data.get("payment")) or _map(obj.get("payment"))
+    customer_details = (
+        _map(order.get("customer_details"))
+        or _map(obj.get("customer_details"))
+        or _map(link.get("customer_details"))
+        or _map(data.get("customer_details"))
+        or _map(payload.get("customer_details"))
+    )
+
+    note_maps: list[Mapping[str, Any]] = []
+    for mapping in (obj, link, order, data, payload):
+        for key in ("order_tags", "link_notes", "metadata", "tags", "notes"):
+            candidate = mapping.get(key)
+            if isinstance(candidate, Mapping) and candidate and candidate not in note_maps:
+                note_maps.append(candidate)
+    search_notes = note_maps + [payload, order, payment, obj, link, data, customer_details]
+
+    purpose_raw = _first_text(search_notes, "purpose", "plan", "plan_tier", "grant_plan").lower()
+    purpose_key = purpose_raw.replace("-", "_").replace(" ", "_")
+    if purpose_key.startswith("topup"):
+        purpose = "topup"
+    elif purpose_key in {"verified_merchant", "escrow_fee", "handoff_fee"}:
+        purpose = purpose_key
+    else:
+        return None
+
+    event_type = _first_text([payload, data, obj, link, order, payment], "type", "event_type").upper()
+    status_maps = (order, payment, obj, link, data, payload)
+    statuses = {
+        str(mapping.get(key)).strip().upper()
+        for mapping in status_maps
+        for key in ("order_status", "link_status", "payment_status", "transaction_status", "status")
+        if mapping.get(key) is not None and str(mapping.get(key)).strip()
+    }
+    negative = {
+        "FAILED",
+        "CANCELLED",
+        "CANCELED",
+        "EXPIRED",
+        "PARTIALLY_PAID",
+        "PENDING",
+        "USER_DROPPED",
+        "VOID",
+        "DECLINED",
+        "NOT_PAID",
+    }
+    negative_events = ("FAILED", "CANCELLED", "CANCELED", "EXPIRED", "PARTIALLY_PAID")
+    if any(token in event_type for token in negative_events) or (statuses & negative):
+        return None
+    success_event = event_type in {
+        "PAYMENT_SUCCESS_WEBHOOK",
+        "PAYMENT_SUCCESS",
+        "ORDER_PAID_WEBHOOK",
+        "ORDER_PAID",
+        "PAYMENT_CAPTURED",
+    }
+    positive = any(
+        status in {"PAID", "SUCCESS", "PAYMENT_SUCCESS_WEBHOOK", "ORDER_PAID", "CAPTURED"}
+        or "SUCCESS" in status
+        for status in statuses
+    )
+    if not success_event and not positive:
+        return None
+
+    kya_id = _first_text(
+        note_maps + [customer_details, payload, order, payment, obj, link, data],
+        "kya_id",
+        "org_id",
+        "grant_org_id",
+        "customer_id",
+    ) or "kya_anon"
+    target_ref = _first_text(
+        note_maps + [payload, order, obj, link, data],
+        "target_ref",
+        "fn_hash",
+        "ref",
+    )
+    cf_order_id = (
+        _first_text([order], "order_id", "cf_order_id")
+        or _first_text([payload, obj, link, data], "cf_order_id", "order_id")
+        or _first_text([order, obj, link], "transaction_id", "link_id", "cf_link_id")
+    )
+    amount_paise = 0
+    raw_paise = _first_text(note_maps + [payload, data, order, obj], "amount_paise")
+    if raw_paise:
+        try:
+            amount_paise = max(0, int(round(float(raw_paise))))
+        except (TypeError, ValueError):
+            amount_paise = 0
+    if amount_paise <= 0:
+        for mapping in (order, link, obj, payment, data, payload):
+            for key in (
+                "order_amount_paid",
+                "order_amount",
+                "link_amount_paid",
+                "link_amount",
+                "payment_amount",
+                "amount",
+            ):
+                if mapping.get(key) is not None and str(mapping.get(key)).strip():
+                    amount_paise = _amount_paise_from(mapping.get(key))
+                    break
+            if amount_paise > 0:
+                break
+    currency = (
+        _first_text(
+            [order, link, obj, payment, data, payload, *note_maps],
+            "order_currency",
+            "link_currency",
+            "payment_currency",
+            "currency",
+        )
+        or "INR"
+    ).upper()[:8]
+    event_id = _first_text(note_maps + [payload, order, obj, link, data], "event_id", "evt_id", "webhook_id")
+    if not event_id:
+        event_id = "cf_" + _sha256(f"{cf_order_id}|{purpose}|{target_ref}|{amount_paise}")
+    status = next(
+        (
+            str(mapping.get(key)).strip().upper()
+            for mapping in status_maps
+            for key in ("payment_status", "order_status", "link_status", "transaction_status", "status")
+            if mapping.get(key) is not None and str(mapping.get(key)).strip()
+        ),
+        event_type or "PAID",
+    )
+    return {
+        "event_id": event_id[:200],
+        "cf_order_id": str(cf_order_id or "")[:120],
+        "kya_id": str(kya_id or "kya_anon")[:120],
+        "target_ref": str(target_ref or "")[:200],
+        "amount_paise": int(amount_paise),
+        "currency": currency,
+        "purpose": purpose,
+        "status": status[:80],
+        "event_type": event_type,
+    }
 
 
 def record_paid_event(*, event_id: str, cf_order_id: str = "", kya_id: str, target_ref: str = "", amount_paise: int, currency: str = "INR", purpose: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -469,6 +708,9 @@ def merchant_verify_link(fn_hash: str, kya_id: str) -> dict[str, Any]:
             (event_id, order_id, kid, fn, MERCHANT_VERIFY_AMOUNT_PAISE, json.dumps({"fn_hash": fn}, ensure_ascii=False), now, now),
         )
     url = f"{_base()}/pay/merchant?fn_hash={fn}&kya_id={kid}&order_id={order_id}"
+    session_id = ""
+    cf_order_id = ""
+    cashfree_mode = ""
     err = ""
     try:
         from grant import cashfree as cf
@@ -482,17 +724,44 @@ def merchant_verify_link(fn_hash: str, kya_id: str) -> dict[str, Any]:
                 customer_id=kid,
                 return_url=f"{base}/mesh/{fn}?merchant=returned",
                 notify_url=f"{base}/v1/billing/webhook",
-                notes={"org_id": kid, "plan": "verified_merchant", "cycle": "once", "kya_id": kid, "fn_hash": fn, "purpose": "verified_merchant"},
+                notes={"org_id": kid, "plan": "verified_merchant", "cycle": "once", "kya_id": kid, "fn_hash": fn, "target_ref": fn, "purpose": "verified_merchant", "event_id": event_id},
                 env=os.environ,
                 public_base_url=base,
             )
-            if isinstance(link, dict) and link.get("link_url"):
-                url = str(link["link_url"])
+            fields = _cf_checkout_fields(link)
+            if isinstance(link, dict):
+                if fields["link_url"]:
+                    url = fields["link_url"]
+                session_id = fields["payment_session_id"]
+                cf_order_id = fields["cf_order_id"]
+                cashfree_mode = fields["cashfree_mode"]
+                meta_payload = {
+                    "fn_hash": fn,
+                    "link_url": url,
+                    "payment_session_id": session_id,
+                    "cf_order_id": cf_order_id,
+                    "cashfree_mode": cashfree_mode,
+                    "checkout_mode": fields["checkout_mode"],
+                    "cf": link,
+                }
                 with transaction() as conn:
-                    conn.execute("UPDATE grant_payment_ledger SET meta_json=?, updated_at=? WHERE event_id=?", (json.dumps({"fn_hash": fn, "link_url": url, "cf": link}, ensure_ascii=False), _now(), event_id))
+                    conn.execute("UPDATE grant_payment_ledger SET meta_json=?, updated_at=? WHERE event_id=?", (json.dumps(meta_payload, ensure_ascii=False), _now(), event_id))
     except Exception as e:
         err = str(e)[:200]
-    out = {"ok": True, "checkout_url": url, "payment_link": url, "order_id": order_id, "event_id": event_id, "fn_hash": fn, "kya_id": kid, "amount_paise": MERCHANT_VERIFY_AMOUNT_PAISE, "currency": "INR"}
+    out = {
+        "ok": True,
+        "checkout_url": url,
+        "payment_link": url,
+        "order_id": order_id,
+        "event_id": event_id,
+        "fn_hash": fn,
+        "kya_id": kid,
+        "amount_paise": MERCHANT_VERIFY_AMOUNT_PAISE,
+        "currency": "INR",
+        "payment_session_id": session_id,
+        "cashfree_mode": cashfree_mode,
+        "cf_order_id": cf_order_id,
+    }
     if err:
         out["error"] = err
     return out
@@ -519,7 +788,10 @@ def create_fee_link(*, kind: str, ref: str, kya_id: str, amount_paise: int, curr
                ON CONFLICT(event_id) DO NOTHING""",
             (event_id, order_id, kid, r, amt, cur, purpose, json.dumps({"kind": k, "ref": r}, ensure_ascii=False), now, now),
         )
-    url = f"{_base()}/pay/fee?kind={k}&ref={r}&kya_id={kid}&amount_paise={amt}&currency={cur}&order_id={order_id}"
+    url = f"{_base()}/pay/fee?kind={k}&ref={r}&kya_id={kid}&amount_paise={amt}&currency={cur}&order_id={order_id}&event_id={event_id}"
+    session_id = ""
+    cf_order_id = ""
+    cashfree_mode = ""
     err = ""
     try:
         from grant import cashfree as cf
@@ -533,17 +805,47 @@ def create_fee_link(*, kind: str, ref: str, kya_id: str, amount_paise: int, curr
                 customer_id=kid,
                 return_url=f"{base}/account?checkout=returned&kind={k}&ref={r}",
                 notify_url=f"{base}/v1/billing/webhook",
-                notes={"org_id": kid, "plan": purpose, "cycle": "once", "kya_id": kid, "purpose": purpose, "ref": r},
+                notes={"org_id": kid, "plan": purpose, "cycle": "once", "kya_id": kid, "purpose": purpose, "ref": r, "target_ref": r, "event_id": event_id},
                 env=os.environ,
                 public_base_url=base,
             )
-            if isinstance(link, dict) and link.get("link_url"):
-                url = str(link["link_url"])
+            fields = _cf_checkout_fields(link)
+            if isinstance(link, dict):
+                if fields["link_url"]:
+                    url = fields["link_url"]
+                session_id = fields["payment_session_id"]
+                cf_order_id = fields["cf_order_id"]
+                cashfree_mode = fields["cashfree_mode"]
+                meta_payload = {
+                    "kind": k,
+                    "ref": r,
+                    "link_url": url,
+                    "payment_session_id": session_id,
+                    "cf_order_id": cf_order_id,
+                    "cashfree_mode": cashfree_mode,
+                    "checkout_mode": fields["checkout_mode"],
+                    "cf": link,
+                }
                 with transaction() as conn:
-                    conn.execute("UPDATE grant_payment_ledger SET meta_json=?, updated_at=? WHERE event_id=?", (json.dumps({"kind": k, "ref": r, "link_url": url, "cf": link}, ensure_ascii=False), _now(), event_id))
+                    conn.execute("UPDATE grant_payment_ledger SET meta_json=?, updated_at=? WHERE event_id=?", (json.dumps(meta_payload, ensure_ascii=False), _now(), event_id))
     except Exception as e:
         err = str(e)[:200]
-    out = {"ok": True, "checkout_url": url, "payment_link": url, "order_id": order_id, "event_id": event_id, "kind": k, "ref": r, "kya_id": kid, "amount_paise": amt, "currency": cur, "purpose": purpose}
+    out = {
+        "ok": True,
+        "checkout_url": url,
+        "payment_link": url,
+        "order_id": order_id,
+        "event_id": event_id,
+        "kind": k,
+        "ref": r,
+        "kya_id": kid,
+        "amount_paise": amt,
+        "currency": cur,
+        "purpose": purpose,
+        "payment_session_id": session_id,
+        "cashfree_mode": cashfree_mode,
+        "cf_order_id": cf_order_id,
+    }
     if err:
         out["error"] = err
     return out

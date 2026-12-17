@@ -291,8 +291,41 @@ def paid_at_from(*mappings: Mapping[str, Any]) -> str:
 
 
 def _notes(mapping: Mapping[str, Any]) -> Mapping[str, Any]:
-    notes = mapping.get("link_notes") or mapping.get("metadata")
-    return notes if isinstance(notes, Mapping) else {}
+    if not isinstance(mapping, Mapping):
+        return {}
+    for key in ("link_notes", "metadata", "notes"):
+        notes = mapping.get(key)
+        if isinstance(notes, Mapping) and notes:
+            return notes
+    order = mapping.get("order")
+    if isinstance(order, Mapping):
+        for key in ("order_tags", "tags", "metadata"):
+            notes = order.get(key)
+            if isinstance(notes, Mapping) and notes:
+                return notes
+    link = mapping.get("link")
+    if isinstance(link, Mapping):
+        for key in ("link_notes", "metadata", "notes"):
+            notes = link.get(key)
+            if isinstance(notes, Mapping) and notes:
+                return notes
+    for key in ("object", "data", "order", "link"):
+        nested = mapping.get(key)
+        if isinstance(nested, Mapping):
+            found = _notes(nested)
+            if found:
+                return found
+    return {}
+
+
+def _query_org_id(raw: str) -> str:
+    if not raw:
+        return ""
+    try:
+        query = dict(parse_qsl(urlsplit(raw).query, keep_blank_values=True))
+    except ValueError:
+        return ""
+    return safe_org_id(query.get("org_id"))
 
 
 def _org_from_payload(payload: Mapping[str, Any]) -> str:
@@ -304,30 +337,29 @@ def _org_from_payload(payload: Mapping[str, Any]) -> str:
     found = safe_org_id(_first(payload, "client_reference_id", "org_id"))
     if found:
         return found
-    meta = payload.get("link_meta")
-    if isinstance(meta, Mapping):
-        for key in ("return_url", "notify_url"):
-            raw = _first(meta, key)
-            if not raw:
-                continue
-            try:
-                query = dict(parse_qsl(urlsplit(raw).query, keep_blank_values=True))
-            except ValueError:
-                continue
-            found = safe_org_id(query.get("org_id"))
-            if found:
-                return found
-    for key in ("success_url", "cancel_url", "return_url"):
-        raw = _first(payload, key)
-        if not raw:
+    data = _as_mapping(payload.get("data"))
+    obj = _as_mapping(data.get("object"))
+    link = _as_mapping(data.get("link")) or _as_mapping(obj.get("link"))
+    order = _as_mapping(data.get("order")) or _as_mapping(obj.get("order"))
+    contexts = [payload, data, obj, link, order]
+    for context in contexts:
+        if not isinstance(context, Mapping):
             continue
-        try:
-            query = dict(parse_qsl(urlsplit(raw).query, keep_blank_values=True))
-        except ValueError:
-            continue
-        found = safe_org_id(query.get("org_id"))
+        found = safe_org_id(_first(context, "client_reference_id", "org_id"))
         if found:
             return found
+        for meta_key in ("link_meta", "order_meta"):
+            meta = context.get(meta_key)
+            if not isinstance(meta, Mapping):
+                continue
+            for key in ("return_url", "notify_url"):
+                found = _query_org_id(_first(meta, key))
+                if found:
+                    return found
+        for key in ("success_url", "cancel_url", "return_url"):
+            found = _query_org_id(_first(context, key))
+            if found:
+                return found
     return ""
 
 
@@ -335,13 +367,16 @@ def _cashfree_event_id(payload: Mapping[str, Any], obj: Mapping[str, Any], statu
     top_level = _first(payload, "id")
     if top_level:
         return top_level
-    order = obj.get("order")
-    order = order if isinstance(order, Mapping) else {}
+    data = _as_mapping(payload.get("data"))
+    order = _as_mapping(obj.get("order")) or _as_mapping(data.get("order"))
+    link = _as_mapping(obj.get("link")) or _as_mapping(data.get("link"))
     parts = [
         "cashfree",
-        _first(obj, "cf_link_id", "link_id"),
+        _first(obj, "cf_link_id", "link_id") or _first(link, "cf_link_id", "link_id"),
         status,
-        _first(order, "transaction_id", "order_id"),
+        _first(order, "transaction_id", "order_id")
+        or _first(obj, "order_id", "cf_order_id")
+        or _first(link, "order_id", "cf_order_id"),
     ]
     cleaned = [part for part in parts if part]
     return ":".join(cleaned) if len(cleaned) > 1 else ""
@@ -350,13 +385,23 @@ def _cashfree_event_id(payload: Mapping[str, Any], obj: Mapping[str, Any], statu
 def _plan_slug_from_payload(payload: Mapping[str, Any], obj: Mapping[str, Any]) -> str:
     notes = _notes(obj) or _notes(payload)
     plan = _first(notes, "plan", "plan_tier", "grant_plan")
-    plan = plan or _first(obj, "plan", "plan_tier") or _first(payload, "plan")
+    data = _as_mapping(payload.get("data"))
+    order = _as_mapping(obj.get("order")) or _as_mapping(data.get("order"))
+    link = _as_mapping(obj.get("link")) or _as_mapping(data.get("link"))
+    plan = (
+        plan
+        or _first(order, "plan", "plan_tier")
+        or _first(obj, "plan", "plan_tier")
+        or _first(link, "plan", "plan_tier")
+        or _first(data, "plan", "plan_tier")
+        or _first(payload, "plan", "plan_tier")
+    )
     plan = plan.strip().lower().replace("-", "_")
     if plan:
         if plan in BUNDLE_TIERS:
             return plan
         return plan if plan in PAID_TIERS else "plus"
-    return plan_from_ids_and_amount(obj, payload) or "plus"
+    return plan_from_ids_and_amount(obj, link, order, data, payload) or "plus"
 
 
 def _plan_from_payload(payload: Mapping[str, Any], obj: Mapping[str, Any]) -> str:
@@ -364,48 +409,94 @@ def _plan_from_payload(payload: Mapping[str, Any], obj: Mapping[str, Any]) -> st
 
 
 def normalize_event(payload: Mapping[str, Any]) -> dict[str, str] | None:
-    """Normalize generic hosted-checkout and Cashfree link events."""
+    """Normalize generic hosted-checkout, Cashfree order and payment-link events."""
     if not isinstance(payload, Mapping):
         return None
 
     event_type = _first(payload, "type", "event_type").lower()
     data = payload.get("data")
-    obj: Mapping[str, Any] = {}
-    if isinstance(data, Mapping):
-        candidate = data.get("object")
-        obj = candidate if isinstance(candidate, Mapping) else data
+    data = data if isinstance(data, Mapping) else {}
+    obj: Mapping[str, Any] = (
+        _as_mapping(data.get("object")) or _as_mapping(data.get("link")) or data
+    )
+    order = _as_mapping(obj.get("order")) or _as_mapping(data.get("order"))
+    payment = _as_mapping(obj.get("payment")) or _as_mapping(data.get("payment"))
+    link = _as_mapping(obj.get("link")) or _as_mapping(data.get("link"))
+    form = _as_mapping(data.get("form")) or _as_mapping(obj.get("form"))
 
-    org_id = _org_from_payload(obj) or _org_from_payload(payload)
+    org_id = _org_from_payload(obj) or _org_from_payload(data) or _org_from_payload(payload)
     if not org_id:
         return None
 
-    status = _first(obj, "link_status", "payment_status", "order_status").upper()
-    order = obj.get("order")
-    order = order if isinstance(order, Mapping) else {}
-    transaction_status = _first(order, "transaction_status", "status").upper()
-    is_cashfree = event_type == "payment_link_event" or bool(status)
+    order_status = (
+        _first(order, "order_status", "link_status")
+        or _first(obj, "order_status", "link_status", "status")
+        or _first(link, "order_status", "link_status", "status")
+        or _first(form, "order_status", "link_status")
+        or _first(payload, "order_status", "link_status")
+    ).upper()
+    payment_status = (
+        _first(payment, "payment_status", "transaction_status", "status")
+        or _first(order, "payment_status", "transaction_status")
+        or _first(obj, "payment_status", "transaction_status")
+        or _first(link, "payment_status", "transaction_status")
+        or _first(payload, "payment_status", "transaction_status")
+    ).upper()
+    status = order_status or payment_status or _first(payload, "status").upper()
+    success_event = event_type in {
+        "payment_link_event",
+        "payment_success_webhook",
+        "order_paid_webhook",
+        "payment_link_payment",
+        "payment_form_payment",
+    }
+    is_cashfree = success_event or bool(status)
 
     if is_cashfree:
-        cancelled = status in {"CANCELLED", "EXPIRED"} or transaction_status in {
+        legacy_transaction = _first(order, "transaction_status").upper()
+        cancelled = order_status in {"CANCELLED", "CANCELED", "EXPIRED"} or legacy_transaction in {
             "FAILED",
             "CANCELLED",
             "VOID",
         }
-        paid = status == "PAID" and transaction_status in {"", "SUCCESS", "PAID"}
+        blocked = order_status in {
+            "PARTIALLY_PAID",
+            "PENDING",
+            "FAILED",
+            "CANCELLED",
+            "CANCELED",
+            "EXPIRED",
+        } or payment_status in {
+            "FAILED",
+            "PENDING",
+            "DECLINED",
+            "VOID",
+            "CANCELLED",
+            "CANCELED",
+            "EXPIRED",
+        }
+        paid = not blocked and not cancelled and (
+            order_status == "PAID"
+            or payment_status in {"SUCCESS", "PAID"}
+            or status in {"PAID", "SUCCESS"}
+            or event_type in {"payment_success_webhook", "order_paid_webhook"}
+        )
         if not cancelled and not paid:
             return None
-        order = obj.get("order")
-        order = order if isinstance(order, Mapping) else {}
         return {
             "org_id": org_id,
             "tier": "free" if cancelled else _plan_from_payload(payload, obj),
             "status": "canceled" if cancelled else "active",
             "event_type": event_type or "payment_link_event",
             "event_id": _cashfree_event_id(payload, obj, status),
-            "customer_ref": _first(obj, "cf_link_id", "link_id"),
-            "checkout_id": _first(obj, "link_id", "cf_link_id", "id"),
-            "payment_ref": payment_ref_from(order, obj, payload),
-            "paid_at": paid_at_from(payload, obj, order),
+            "customer_ref": _first(obj, "cf_link_id", "link_id")
+            or _first(order, "order_id", "transaction_id")
+            or _first(link, "cf_link_id", "link_id"),
+            "checkout_id": _first(obj, "link_id", "cf_link_id", "id")
+            or _first(order, "order_id", "transaction_id")
+            or _first(link, "link_id", "cf_link_id", "id"),
+            "payment_ref": payment_ref_from(payment, order, obj, link, form, payload),
+            "paid_at": paid_at_from(payment, payload, obj, order),
             "bundle": "" if cancelled else resolve_bundle(_plan_slug_from_payload(payload, obj)),
         }
 
@@ -453,17 +544,48 @@ def normalize_cashfree_receipt(payload: Mapping[str, Any]) -> dict[str, str] | N
         return None
     event_type = _first(payload, "type", "event_type").lower()
     data = _as_mapping(payload.get("data"))
-    obj = _as_mapping(data.get("object")) or data
-    form = _as_mapping(data.get("form"))
-    order = _as_mapping(data.get("order"))
-    status = (
-        _first(obj, "link_status", "order_status", "payment_status", "status").upper()
-        or _first(order, "order_status", "payment_status", "status").upper()
-    )
-    transaction_status = _first(order, "transaction_status", "status").upper()
-    paid_status = status in {"PAID", "SUCCESS"} or (
-        any(word in event_type for word in ("success", "paid"))
-        and transaction_status in {"", "SUCCESS", "PAID"}
+    obj = _as_mapping(data.get("object")) or _as_mapping(data.get("link")) or data
+    form = _as_mapping(data.get("form")) or _as_mapping(obj.get("form"))
+    order = _as_mapping(data.get("order")) or _as_mapping(obj.get("order"))
+    payment = _as_mapping(data.get("payment")) or _as_mapping(obj.get("payment"))
+    link = _as_mapping(obj.get("link")) or _as_mapping(data.get("link"))
+    order_status = (
+        _first(order, "order_status", "link_status")
+        or _first(obj, "order_status", "link_status", "status")
+        or _first(link, "order_status", "link_status", "status")
+        or _first(payload, "order_status", "link_status")
+    ).upper()
+    payment_status = (
+        _first(payment, "payment_status", "transaction_status", "status")
+        or _first(order, "payment_status", "transaction_status")
+        or _first(obj, "payment_status", "transaction_status")
+        or _first(link, "payment_status", "transaction_status")
+        or _first(payload, "payment_status", "transaction_status")
+    ).upper()
+    status = order_status or payment_status or _first(payload, "status").upper()
+    blocked = order_status in {
+        "PARTIALLY_PAID",
+        "PENDING",
+        "FAILED",
+        "CANCELLED",
+        "CANCELED",
+        "EXPIRED",
+    } or payment_status in {
+        "FAILED",
+        "PENDING",
+        "DECLINED",
+        "VOID",
+        "CANCELLED",
+        "CANCELED",
+        "EXPIRED",
+    }
+    paid_status = not blocked and (
+        status in {"PAID", "SUCCESS"}
+        or payment_status in {"SUCCESS", "PAID"}
+        or (
+            any(word in event_type for word in ("success", "paid"))
+            and order_status in {"", "PAID"}
+        )
     )
     recognized = (
         event_type
@@ -473,19 +595,20 @@ def normalize_cashfree_receipt(payload: Mapping[str, Any]) -> dict[str, str] | N
             "payment_link_payment",
             "payment_form_payment",
             "payment_success_webhook",
+            "order_paid_webhook",
         }
         or any(word in event_type for word in ("success", "paid"))
     )
     if not recognized or not paid_status:
         return None
-    plan_slug = plan_from_ids_and_amount(form, order, obj, data, payload)
+    plan_slug = plan_from_ids_and_amount(form, order, obj, link, data, payload)
     plan = core_tier(plan_slug)
     if plan not in PAID_TIERS:
         return None
-    email = customer_email_from(order, obj, data, payload)
+    email = customer_email_from(order, link, obj, data, payload)
     if not email:
         return None
-    payment_ref = payment_ref_from(order, obj, form, data, payload)
+    payment_ref = payment_ref_from(payment, order, link, obj, form, data, payload)
     if event_type == "payment_form_order_webhook":
         parts = ["cashfree_form", _first(form, "cf_form_id", "form_id"), payment_ref]
         event_id = ":".join(part for part in parts if part)
@@ -501,11 +624,15 @@ def normalize_cashfree_receipt(payload: Mapping[str, Any]) -> dict[str, str] | N
         "bundle": resolve_bundle(plan_slug),
         "email": email,
         "payment_ref": payment_ref,
-        "paid_at": paid_at_from(payload, data, obj, order),
+        "paid_at": paid_at_from(payload, data, obj, order, payment),
         "amount": _first(order, "order_amount", "order_amount_paid")
-        or _first(obj, "link_amount", "link_amount_paid"),
+        or _first(payment, "payment_amount")
+        or _first(obj, "link_amount", "link_amount_paid")
+        or _first(link, "link_amount", "link_amount_paid"),
         "currency": _first(order, "order_currency", "currency")
+        or _first(payment, "payment_currency")
         or _first(obj, "link_currency", "currency")
+        or _first(link, "link_currency", "currency")
         or "INR",
     }
 

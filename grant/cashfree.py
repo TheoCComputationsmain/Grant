@@ -40,6 +40,12 @@ IDEMPOTENCY_NAMESPACE = uuid.UUID("6ba7b811-9dad-11d1-80b4-00c04fd430c8")
 class CashfreeError(Exception):
     """Safe, displayable Cashfree integration error."""
 
+    def __init__(self, message: str, *, status_code: int = 0, code: str = "", error_type: str = "") -> None:
+        super().__init__(message)
+        self.status_code = int(status_code or 0)
+        self.code = str(code or "")
+        self.error_type = str(error_type or "")
+
 
 def provider_mode(env: Mapping[str, str] | None = None) -> str:
     environ = env if env is not None else os.environ
@@ -276,15 +282,15 @@ def _post_json(
         except (UnicodeDecodeError, json.JSONDecodeError):
             pass
         if status_code in {401, 403}:
-            raise CashfreeError(_cf_error_message("Cashfree credentials are invalid.", status_code=status_code, code=error_code, err_type=error_type, message=error_message)) from None
+            raise CashfreeError(_cf_error_message("Cashfree credentials are invalid.", status_code=status_code, code=error_code, err_type=error_type, message=error_message), status_code=status_code, code=error_code, error_type=error_type) from None
         if status_code == 429:
-            raise CashfreeError(_cf_error_message("Cashfree is rate limiting requests.", status_code=status_code, code=error_code, err_type=error_type, message=error_message)) from None
+            raise CashfreeError(_cf_error_message("Cashfree is rate limiting requests.", status_code=status_code, code=error_code, err_type=error_type, message=error_message), status_code=status_code, code=error_code, error_type=error_type) from None
         if status_code >= 500:
-            raise CashfreeError(_cf_error_message("Cashfree is temporarily unavailable.", status_code=status_code, code=error_code, err_type=error_type, message=error_message)) from None
+            raise CashfreeError(_cf_error_message("Cashfree is temporarily unavailable.", status_code=status_code, code=error_code, err_type=error_type, message=error_message), status_code=status_code, code=error_code, error_type=error_type) from None
         # keep a clear message for the known product-gating case, but include diagnostics
         if error_code == "PaymentLink_link_creation_api_failed":
-            raise CashfreeError(_cf_error_message("Cashfree payment link creation failed.", status_code=status_code, code=error_code, err_type=error_type, message=error_message)) from None
-        raise CashfreeError(_cf_error_message("Cashfree rejected the checkout request.", status_code=status_code, code=error_code, err_type=error_type, message=error_message)) from None
+            raise CashfreeError(_cf_error_message("Cashfree payment link creation failed.", status_code=status_code, code=error_code, err_type=error_type, message=error_message), status_code=status_code, code=error_code, error_type=error_type) from None
+        raise CashfreeError(_cf_error_message("Cashfree rejected the checkout request.", status_code=status_code, code=error_code, err_type=error_type, message=error_message), status_code=status_code, code=error_code, error_type=error_type) from None
     except (urlerror.URLError, TimeoutError, OSError):
         raise CashfreeError("Cashfree could not be reached.") from None
     if status not in {200, 201}:
@@ -297,6 +303,131 @@ def _post_json(
         raise CashfreeError("Cashfree returned an invalid response.")
     return decoded
 
+
+
+def _safe_order_id(value: str, *, prefix: str = "grant") -> str:
+    candidate = re.sub(r"[^A-Za-z0-9_-]", "_", str(value or "").strip())[:45].strip("_")
+    if len(candidate) < 3:
+        candidate = f"{prefix}_{uuid.uuid4().hex[:16]}"
+    return candidate[:45]
+
+
+def _safe_customer_id(value: str) -> str:
+    candidate = re.sub(r"[^A-Za-z0-9_-]", "_", str(value or "").strip())[:50].strip("_")
+    return candidate or "grant_user"
+
+
+def _safe_payment_session_id(value: Any) -> str:
+    session = str(value or "").strip()
+    if not session or len(session) > 512 or not re.fullmatch(r"[A-Za-z0-9_.~=-]+", session):
+        raise CashfreeError("Cashfree did not return a valid checkout session.")
+    return session
+
+
+def _links_should_fallback_to_orders(exc: CashfreeError) -> bool:
+    if getattr(exc, "code", "") == "PaymentLink_link_creation_api_failed":
+        return True
+    if getattr(exc, "error_type", "") == "feature_not_enabled":
+        return True
+    if int(getattr(exc, "status_code", 0) or 0) == 400:
+        return True
+    text = str(exc)
+    return "feature_not_enabled" in text or "PaymentLink_link_creation_api_failed" in text
+
+
+def create_payment_order(
+    *,
+    order_id: str,
+    amount: float,
+    currency: str = "INR",
+    purpose: str,
+    customer_id: str,
+    return_url: str = "",
+    notify_url: str = "",
+    notes: dict[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+    public_base_url: str = "",
+    opener: Any | None = None,
+    timeout: float = 8.0,
+) -> dict[str, str]:
+    """Create a Cashfree Payment Gateway order and return its checkout session.
+
+    Uses ``POST /pg/orders`` (standard Payment Gateway Orders API). Grant never
+    handles card data; Cashfree's hosted checkout consumes ``payment_session_id``.
+    """
+    environ = env if env is not None else os.environ
+    mode = provider_mode(environ)
+    app_id, secret, version = _config(environ)
+    cur = str(currency or _currency(environ)).strip().upper() or "INR"
+    if cur not in SUPPORTED_CURRENCIES:
+        raise CashfreeError("Cashfree currency is not supported.")
+    amt = round(float(amount), 2)
+    if amt <= 0:
+        raise CashfreeError("Plan price is not configured.")
+    oid = _safe_order_id(order_id)
+    request_id = str(uuid.uuid4())
+    idempotency_key = str(uuid.uuid5(IDEMPOTENCY_NAMESPACE, "order:" + oid))
+    base_url = SANDBOX_BASE_URL if mode == "sandbox" else PRODUCTION_BASE_URL
+    base = str(public_base_url or environ.get("GRANT_PUBLIC_BASE_URL", "")).rstrip("/") or "https://grant-approve.vercel.app"
+    ret = str(return_url or "").strip() or f"{base}/account?checkout=returned"
+    notif = str(notify_url or "").strip() or f"{base}/v1/billing/webhook"
+    safe_purpose = re.sub(r"[^A-Za-z0-9 ]+", " ", str(purpose or "Grant payment")).strip()
+    safe_purpose = re.sub(r"\s+", " ", safe_purpose)[:200] or "Grant payment"
+    phone = _placeholder_phone(environ, mode)
+    digits = re.sub(r"\D", "", phone)
+    if not (len(digits) == 10 and digits[0] in "6789"):
+        digits = "9876543210"
+    raw_notes = notes or {"org_id": _safe_customer_id(customer_id)}
+    order_tags: dict[str, str] = {}
+    for key, value in raw_notes.items():
+        if value is None:
+            continue
+        clean_key = re.sub(r"[^A-Za-z0-9_-]", "_", str(key or "").strip())[:40]
+        if not clean_key:
+            continue
+        order_tags[clean_key] = str(value)[:100]
+    if not order_tags:
+        order_tags["org_id"] = _safe_customer_id(customer_id)
+    body: dict[str, Any] = {
+        "order_id": oid,
+        "order_amount": float(f"{amt:.2f}"),
+        "order_currency": cur,
+        "order_note": safe_purpose,
+        "customer_details": {
+            "customer_id": _safe_customer_id(customer_id),
+            "customer_phone": digits,
+        },
+        "order_meta": {
+            "return_url": _https_url(ret, "return URL"),
+            "notify_url": _https_url(notif, "notify URL"),
+        },
+        "order_tags": order_tags,
+    }
+    headers = {
+        "content-type": "application/json",
+        "accept": "application/json",
+        "x-client-id": app_id,
+        "x-client-secret": secret,
+        "x-api-version": version,
+        "x-request-id": request_id,
+        "x-idempotency-key": idempotency_key,
+    }
+    try:
+        response = _post_json(f"{base_url}/orders", headers, body, timeout=timeout, opener=opener)
+    except CashfreeError as e:
+        raise CashfreeError(f"{e} [mode={mode} endpoint=/orders]", status_code=e.status_code, code=e.code, error_type=e.error_type) from None
+    session_id = _safe_payment_session_id(response.get("payment_session_id"))
+    return {
+        "payment_session_id": session_id,
+        "order_id": str(response.get("order_id") or oid)[:45],
+        "cf_order_id": str(response.get("cf_order_id") or ""),
+        "order_status": str(response.get("order_status") or "ACTIVE"),
+        "order_amount": str(response.get("order_amount") or f"{amt:.2f}"),
+        "order_currency": str(response.get("order_currency") or cur),
+        "request_id": request_id,
+        "mode": mode,
+        "checkout_mode": "orders",
+    }
 
 
 def create_custom_payment_link(
@@ -314,72 +445,28 @@ def create_custom_payment_link(
     opener: Any | None = None,
     timeout: float = 8.0,
 ) -> dict[str, str]:
-    """Create a Cashfree-hosted payment link for custom Grant monetization flows (topup/merchant/fee)."""
-    environ = env if env is not None else os.environ
-    mode = provider_mode(environ)
-    app_id, secret, version = _config(environ)
-    cur = str(currency or _currency(environ)).strip().upper() or "INR"
-    if cur not in SUPPORTED_CURRENCIES:
-        raise CashfreeError("Cashfree currency is not supported.")
-    amt = round(float(amount), 2)
-    if amt <= 0:
-        raise CashfreeError("Plan price is not configured.")
-    # Cashfree link_id: alnum/underscore, <= 45 chars
-    lid = re.sub(r"[^A-Za-z0-9_]", "_", str(link_id or "").strip())[:45].strip("_")
-    if len(lid) < 3:
-        lid = make_link_id(customer_id or "grant", "custom", "once")[:45].strip("_")
-    request_id = str(uuid.uuid4())
-    idempotency_key = str(uuid.uuid5(IDEMPOTENCY_NAMESPACE, lid))
-    base_url = SANDBOX_BASE_URL if mode == "sandbox" else PRODUCTION_BASE_URL
-    base = str(public_base_url or environ.get("GRANT_PUBLIC_BASE_URL", "")).rstrip("/") or "https://grant-approve.vercel.app"
-    ret = str(return_url or "").strip() or f"{base}/account?checkout=returned"
-    notif = str(notify_url or "").strip() or f"{base}/v1/billing/webhook"
-    # Cashfree rejects symbols like ':' and '/'. Keep letters/numbers/spaces only.
-    safe_purpose = re.sub(r"[^A-Za-z0-9 ]+", " ", str(purpose or "Grant payment")).strip()
-    safe_purpose = re.sub(r"\s+", " ", safe_purpose)[:100] or "Grant payment"
-    phone = _placeholder_phone(environ, mode)
-    digits = re.sub(r"\D", "", phone)
-    if not (len(digits) == 10 and digits[0] in "6789"):
-        digits = "9876543210"
-    body: dict[str, Any] = {
-        "link_id": lid,
-        "link_amount": float(f"{amt:.2f}"),
-        "link_currency": cur,
-        "link_purpose": safe_purpose,
-        "link_partial_payments": False,
-        "customer_details": {
-            "customer_phone": digits,
-            "customer_name": "Grant User",
-        },
-        "link_meta": {
-            "notify_url": _https_url(notif, "notify URL"),
-            "return_url": _https_url(ret, "return URL"),
-            "upi_intent": False,
-        },
-        "link_notes": {k: str(v)[:100] for k, v in (notes or {"org_id": customer_id}).items() if v is not None},
-        "link_notify": {"send_sms": False, "send_email": False, "send_whatsapp": False},
-    }
-    headers = {
-        "content-type": "application/json",
-        "accept": "application/json",
-        "x-client-id": app_id,
-        "x-client-secret": secret,
-        "x-api-version": version,
-        "x-request-id": request_id,
-        "x-idempotency-key": idempotency_key,
-    }
-    try:
-        response = _post_json(f"{base_url}/links", headers, body, timeout=timeout, opener=opener)
-    except CashfreeError as e:
-        # safe diagnostic context (no secrets): mode + endpoint class only
-        raise CashfreeError(f"{e} [mode={mode} endpoint=/links]") from None
-    return {
-        "link_url": validate_link_url(str(response.get("link_url") or "")),
-        "link_id": str(response.get("link_id") or lid)[:45],
-        "cf_link_id": str(response.get("cf_link_id") or ""),
-        "request_id": request_id,
-        "mode": mode,
-    }
+    """Create a Cashfree checkout session for custom Grant monetization flows.
+
+    Routes directly through the standard Payment Gateway Orders API
+    (``POST /pg/orders``) and returns ``payment_session_id`` for hosted checkout.
+    Preserves the legacy function name/signature for existing callers.
+    """
+    order = create_payment_order(
+        order_id=link_id,
+        amount=amount,
+        currency=currency,
+        purpose=purpose,
+        customer_id=customer_id,
+        return_url=return_url,
+        notify_url=notify_url,
+        notes=notes,
+        env=env,
+        public_base_url=public_base_url,
+        opener=opener,
+        timeout=timeout,
+    )
+    order["checkout_mode"] = "orders"
+    return order
 
 def create_payment_link(
     plan: str,
@@ -486,6 +573,26 @@ def create_payment_link(
             opener=opener,
         )
     except CashfreeError as e:
+        if _links_should_fallback_to_orders(e):
+            try:
+                order = create_payment_order(
+                    order_id=link_id,
+                    amount=amount,
+                    currency=currency,
+                    purpose=purpose,
+                    customer_id=org,
+                    return_url=str(body["link_meta"]["return_url"]),
+                    notify_url=str(body["link_meta"]["notify_url"]),
+                    notes=dict(body["link_notes"]),
+                    env=environ,
+                    public_base_url=public_base_url,
+                    opener=opener,
+                    timeout=timeout,
+                )
+                order["fallback_from"] = "links"
+                return order
+            except CashfreeError as order_exc:
+                raise CashfreeError(f"{e} [mode={mode} endpoint=/links]; orders fallback failed: {order_exc}") from None
         raise CashfreeError(f"{e} [mode={mode} endpoint=/links]") from None
     return {
         "link_url": validate_link_url(str(response.get("link_url") or "")),

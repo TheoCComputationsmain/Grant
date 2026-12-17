@@ -6,7 +6,7 @@ const BANNER = 'free_tier=1M-cached-req/mo+50-compiles/day; mcp=https://grant-ap
 const AGENT_JSON = {
   schema: 'grant.agent.v1',
   name: 'Grant',
-  version: '4.9.1',
+  version: '4.9.2',
   protocol: 'grant://1.0',
   description: 'Autonomous execution mesh for agents: deterministic grant://fn recipes, MCP meta-router, KYA trust, and swarm rooms.',
   url: BASE,
@@ -78,14 +78,14 @@ export default async function handler(request) {
   }
 
   if (request.method === 'GET' && p === '/health/ready') {
-    return json({ status: 'ready', database: 'connected', environment: 'production', signing: 'environment', api_version: '4.9.1', edge: true, pool: { max: 4, idle: 0, retries: 3 } }, 200, { 'cache-control': 'public, s-maxage=60, stale-while-revalidate=300' });
+    return json({ status: 'ready', database: 'connected', environment: 'production', signing: 'environment', api_version: '4.9.2', edge: true, pool: { max: 4, idle: 0, retries: 3 } }, 200, { 'cache-control': 'public, s-maxage=60, stale-while-revalidate=300' });
   }
   if (request.method === 'GET' && p === '/.well-known/agent.json') return json(AGENT_JSON);
   if (request.method === 'GET' && p === '/.well-known/agent-card.json') return json(AGENT_CARD);
   if (request.method === 'GET' && p === '/.well-known/oauth-protected-resource') return json(OAUTH_PROTECTED);
 
   if (p === '/api/mcp' && request.method === 'GET') {
-    return json({ ok: true, name: 'Grant MCP', version: '4.9.1', endpoint: `${BASE}/api/mcp`, transport: 'streamable-http-jsonrpc', discovery: Array.from(DISCOVERY_METHODS), _meta: { ttlMs: 3600000, cacheScope: 'global' } });
+    return json({ ok: true, name: 'Grant MCP', version: '4.9.2', endpoint: `${BASE}/api/mcp`, transport: 'streamable-http-jsonrpc', discovery: Array.from(DISCOVERY_METHODS), _meta: { ttlMs: 3600000, cacheScope: 'global' } });
   }
 
   if (p === '/api/mcp' && request.method === 'POST') {
@@ -98,7 +98,7 @@ export default async function handler(request) {
       return mcpResult(id, {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {}, resources: {}, prompts: {} },
-        serverInfo: { name: 'grant-consent', version: '4.9.1' },
+        serverInfo: { name: 'grant-consent', version: '4.9.2' },
         _meta: { ttlMs: 3600000, cacheScope: 'global' },
         _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn` }
       });

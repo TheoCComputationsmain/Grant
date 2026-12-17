@@ -340,3 +340,97 @@ def test_decode_webhook_body_supports_json_and_form_encoded_json():
     form = "payload=" + raw.decode("utf-8").replace("&", "%26").replace("=", "%3D")
     assert billing.decode_webhook_body(form.encode("utf-8")) == payload
     assert billing.decode_webhook_body(b"not json") is None
+
+
+def test_cashfree_orders_creates_session_with_required_fields():
+    payload = {
+        "payment_session_id": "session_test_123.abc",
+        "order_id": "grant_order_1",
+        "cf_order_id": "cf_order_1",
+        "order_status": "ACTIVE",
+        "order_amount": 4999.0,
+        "order_currency": "INR",
+    }
+    opener = FakeOpener(payload)
+    result = cashfree.create_payment_order(
+        order_id="grant_order_1",
+        amount=4999.0,
+        currency="INR",
+        purpose="Grant Verified Merchant #abc",
+        customer_id="kya_test",
+        return_url="https://grant.test/mesh/abc?merchant=returned",
+        notify_url="https://grant.test/v1/billing/webhook",
+        notes={"org_id": "kya_test", "purpose": "verified_merchant", "fn_hash": "abc", "target_ref": "abc", "event_id": "evt_1"},
+        env=ENV,
+        public_base_url="https://grant.test",
+        opener=opener,
+    )
+    request = opener.request
+    headers = {key.lower(): value for key, value in request.headers.items()}
+    body = json.loads(request.data.decode("utf-8"))
+
+    assert request.full_url == "https://sandbox.cashfree.com/pg/orders"
+    assert headers["x-client-id"] == ENV["GRANT_CASHFREE_APP_ID"]
+    assert headers["x-client-secret"] == ENV["GRANT_CASHFREE_SECRET_KEY"]
+    assert headers["x-api-version"] == "2026-01-01"
+    assert body["order_id"] == "grant_order_1"
+    assert body["order_amount"] == 4999.0
+    assert body["order_currency"] == "INR"
+    assert body["customer_details"]["customer_id"] == "kya_test"
+    assert body["customer_details"]["customer_phone"] == "9999999999"
+    assert body["order_meta"]["return_url"] == "https://grant.test/mesh/abc?merchant=returned"
+    assert body["order_meta"]["notify_url"] == "https://grant.test/v1/billing/webhook"
+    assert body["order_tags"]["purpose"] == "verified_merchant"
+    assert body["order_tags"]["fn_hash"] == "abc"
+    assert body["order_tags"]["target_ref"] == "abc"
+    assert body["order_tags"]["event_id"] == "evt_1"
+    assert result["payment_session_id"] == "session_test_123.abc"
+    assert result["checkout_mode"] == "orders"
+
+
+def test_cashfree_links_fallback_to_orders_on_gating_error():
+    class DisabledOpener(FakeOpener):
+        def __init__(self):
+            self.calls = []
+            self.timeout = None
+            self.request = None
+
+        def open(self, request, timeout=None):
+            self.request = request
+            self.timeout = timeout
+            self.calls.append((request.full_url, json.loads(request.data.decode("utf-8"))))
+            if request.full_url.endswith("/pg/links"):
+                body = json.dumps({
+                    "code": "PaymentLink_link_creation_api_failed",
+                    "type": "invalid_request",
+                    "message": "feature_not_enabled",
+                }).encode("utf-8")
+                raise urlerror.HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(body))
+            return FakeResponse({
+                "payment_session_id": "session_fallback_123",
+                "order_id": "grant_org_123_pro_monthly_abc",
+                "cf_order_id": "cf_fallback",
+                "order_status": "ACTIVE",
+            })
+
+    opener = DisabledOpener()
+    result = cashfree.create_payment_link(
+        "pro",
+        "monthly",
+        "org_123",
+        env=ENV,
+        public_base_url="https://grant.test",
+        opener=opener,
+        nonce="fixednonce",
+    )
+
+    assert len(opener.calls) == 2
+    assert opener.calls[0][0] == "https://sandbox.cashfree.com/pg/links"
+    assert opener.calls[1][0] == "https://sandbox.cashfree.com/pg/orders"
+    order_body = opener.calls[1][1]
+    assert order_body["order_tags"]["org_id"] == "org_123"
+    assert order_body["order_tags"]["plan"] == "pro"
+    assert order_body["order_tags"]["cycle"] == "monthly"
+    assert order_body["order_meta"]["notify_url"] == "https://grant.test/v1/billing/webhook"
+    assert result["payment_session_id"] == "session_fallback_123"
+    assert result["fallback_from"] == "links"

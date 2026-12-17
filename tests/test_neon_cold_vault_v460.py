@@ -37,7 +37,7 @@ def test_mcp_discovery_zero_db_calls(monkeypatch):
         init = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         assert init.status_code == 200
         body = init.json()
-        assert body["result"]["serverInfo"]["version"] == "4.9.1"
+        assert body["result"]["serverInfo"]["version"] == "4.9.2"
 
         tools = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         assert tools.status_code == 200
