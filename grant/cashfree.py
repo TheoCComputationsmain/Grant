@@ -148,12 +148,17 @@ def _placeholder_phone(environ: Mapping[str, str], mode: str) -> str:
     configured = str(environ.get(PHONE_ENV_KEY, "")).strip()
     if configured:
         digits = re.sub(r"\D", "", configured)
-        if 6 <= len(digits) <= 15:
+        # Prefer a valid 10-digit Indian mobile (starts 6-9)
+        if len(digits) == 10 and digits[0] in "6789":
             return digits
+        if len(digits) > 10:
+            tail = digits[-10:]
+            if tail[0] in "6789":
+                return tail
         # fall through to safe default instead of hard-failing checkout
     # Cashfree requires a customer phone; use a neutral placeholder when not provided.
     # (Grant never collects payer phone; checkout happens on Cashfree.)
-    return "9999999999"
+    return "9876543210"
 
 
 def validate_link_url(url: str) -> str:
@@ -290,24 +295,31 @@ def create_custom_payment_link(
     amt = round(float(amount), 2)
     if amt <= 0:
         raise CashfreeError("Plan price is not configured.")
-    lid = re.sub(r"[^A-Za-z0-9_-]", "_", str(link_id or "").strip())[:MAX_LINK_ID_LENGTH].strip("_")
+    # Cashfree link_id: alnum/underscore, <= 45 chars
+    lid = re.sub(r"[^A-Za-z0-9_]", "_", str(link_id or "").strip())[:45].strip("_")
     if len(lid) < 3:
-        lid = make_link_id(customer_id or "grant", "custom", "once")
+        lid = make_link_id(customer_id or "grant", "custom", "once")[:45].strip("_")
     request_id = str(uuid.uuid4())
     idempotency_key = str(uuid.uuid5(IDEMPOTENCY_NAMESPACE, lid))
     base_url = SANDBOX_BASE_URL if mode == "sandbox" else PRODUCTION_BASE_URL
     base = str(public_base_url or environ.get("GRANT_PUBLIC_BASE_URL", "")).rstrip("/") or "https://grant-approve.vercel.app"
     ret = str(return_url or "").strip() or f"{base}/account?checkout=returned"
     notif = str(notify_url or "").strip() or f"{base}/v1/billing/webhook"
-    # Cashfree link_amount is a number (max 2 decimals). Keep as float.
+    # Cashfree rejects symbols like ':' and '/'. Keep letters/numbers/spaces only.
+    safe_purpose = re.sub(r"[^A-Za-z0-9 ]+", " ", str(purpose or "Grant payment")).strip()
+    safe_purpose = re.sub(r"\s+", " ", safe_purpose)[:100] or "Grant payment"
+    phone = _placeholder_phone(environ, mode)
+    digits = re.sub(r"\D", "", phone)
+    if not (len(digits) == 10 and digits[0] in "6789"):
+        digits = "9876543210"
     body: dict[str, Any] = {
         "link_id": lid,
-        "link_amount": float(amt),
+        "link_amount": float(f"{amt:.2f}"),
         "link_currency": cur,
-        "link_purpose": str(purpose or "Grant payment")[:100],
+        "link_purpose": safe_purpose,
         "link_partial_payments": False,
         "customer_details": {
-            "customer_phone": _placeholder_phone(environ, mode),
+            "customer_phone": digits,
             "customer_name": "Grant User",
         },
         "link_meta": {
@@ -330,7 +342,7 @@ def create_custom_payment_link(
     response = _post_json(f"{base_url}/links", headers, body, timeout=timeout, opener=opener)
     return {
         "link_url": validate_link_url(str(response.get("link_url") or "")),
-        "link_id": str(response.get("link_id") or lid)[:MAX_LINK_ID_LENGTH],
+        "link_id": str(response.get("link_id") or lid)[:45],
         "cf_link_id": str(response.get("cf_link_id") or ""),
         "request_id": request_id,
         "mode": mode,

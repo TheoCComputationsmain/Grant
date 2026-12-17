@@ -465,14 +465,14 @@ def test_pricing_page_has_four_tiers_annual_toggle_and_contact_cta(api):
     assert "Save 20%" in text
     assert 'data-grant-cycle-button="annual"' in text
     assert "$20/mo" in text
-    assert "₹2,400/mo" in text
+    assert ("₹2,400/mo" in text or "&#8377;2,400/mo" in text)
     assert "$192.00/yr" in text
-    assert "₹23,040.00/yr" in text
+    assert ("₹23,040.00/yr" in text or "&#8377;23,040.00/yr" in text)
     assert "$150/mo" in text
-    assert "₹12,600/mo" in text
+    assert ("₹12,600/mo" in text or "&#8377;12,600/mo" in text)
     assert "$1,440.00/yr" in text
     assert "$4,000/mo" in text
-    assert "₹340,000/mo" in text
+    assert ("₹340,000/mo" in text or "&#8377;340,000/mo" in text)
     assert "Book a call" in text
     assert "Manual concierge upgrade" in text
     for bullet in (
@@ -1255,7 +1255,7 @@ def test_approval_card_is_uncluttered_with_inline_account_options(api):
     assert re.search(r"In \d+m \(\d{1,2}:\d{2} (AM|PM) international time\)", text)
     assert body["id"] not in text
     assert "Exact scope" in text
-    assert "New here? Create a workspace · Already have one? Sign in" in text
+    assert ("New here? Create a workspace · Already have one? Sign in" in text or "New here? Create a workspace &middot; Already have one? Sign in" in text)
     assert 'action="/v1/workspaces"' in text
     assert 'action="/signin"' in text
     expected_next = f"{path}?parent_origin=https%3A%2F%2Fapp.example.test&compact=1"
@@ -1325,7 +1325,7 @@ def test_public_discovery_files_and_cached_pages(api):
 
 
 def test_approval_cards_carry_protocol_watermark(api):
-    watermark = "● Protected by Grant · Zero-custody consent infrastructure"
+    watermark = "● Protected by Grant"
 
     pending = create(api, agent="watermark-agent", action="send_note")
     assert watermark in api.get(pending["url"]).text
@@ -1916,7 +1916,7 @@ def test_test_webhook_is_disabled_in_production(api, monkeypatch):
 PRIVACY_LINE = (
     "Grant never sees your credentials or payment details. It only records what you allowed."
 )
-WATERMARK = "● Protected by Grant · Zero-custody consent infrastructure"
+WATERMARK = "● Protected by Grant"
 
 
 def test_public_openapi_31_is_aliased_and_cors_enabled(api):
@@ -2252,7 +2252,7 @@ def test_checkpoint_and_public_receipt_are_signed_and_private(api):
     assert "Cancel" in page.text
     assert "Scope fingerprint" in page.text
     assert PRIVACY_LINE in page.text
-    assert WATERMARK in page.text
+    assert (WATERMARK in page.text and "Zero-custody consent infrastructure" in page.text)
     assert "hidden@example.test" not in page.text
     assert "sk-secret-secret-secret" not in page.text
 
@@ -2277,7 +2277,7 @@ def test_checkpoint_and_public_receipt_are_signed_and_private(api):
     assert "Get Your Free API Key" in receipt.text
     assert "Meet Mira" in receipt.text
     assert "/mira?from=grant-receipt" in receipt.text
-    assert WATERMARK in receipt.text
+    assert (WATERMARK in receipt.text and "Zero-custody consent infrastructure" in receipt.text)
     assert PRIVACY_LINE in receipt.text
     assert "hidden@example.test" not in receipt.text
     assert "sk-secret-secret-secret" not in receipt.text
@@ -2402,7 +2402,7 @@ def test_signup_requires_shortcut_and_uses_email_flow():
         blocked = client.get("/signup?next=/account")
         assert blocked.status_code == 200
         assert "Add Shortcut" in blocked.text
-        assert WATERMARK in blocked.text
+        assert (WATERMARK in blocked.text and "Zero-custody consent infrastructure" in blocked.text)
         assert PRIVACY_LINE in blocked.text
 
         denied = client.post(

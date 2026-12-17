@@ -33,8 +33,9 @@ def test_homepage_is_mesh_first_and_nav_is_clean(api):
     assert "Explore Live Mesh" in body
     assert "Get Listed #1" in body
     # clean nav
-    for label in ("Live Mesh", "Directories", "Get Listed · Premium KYA", "MCP / API"):
+    for label in ("Live Mesh", "Directories", "MCP / API"):
         assert label in body
+    assert ("Get Listed · Premium KYA" in body or "Get Listed &middot; Premium KYA" in body)
     for gone in ("Meet Mira", "Grant Web", "My workspace", "Sign in", ">Activity<", "How it works"):
         # nav should not expose these; allow footer-less pages to be strict on nav labels
         assert gone not in body.split("</nav>")[0].split("<nav")[-1]

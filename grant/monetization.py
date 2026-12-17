@@ -511,6 +511,7 @@ def create_fee_link(*, kind: str, ref: str, kya_id: str, amount_paise: int, curr
             (event_id, order_id, kid, r, amt, cur, purpose, json.dumps({"kind": k, "ref": r}, ensure_ascii=False), now, now),
         )
     url = f"{_base()}/pay/fee?kind={k}&ref={r}&kya_id={kid}&amount_paise={amt}&currency={cur}&order_id={order_id}"
+    err = ""
     try:
         from grant import cashfree as cf
         base = _base()
@@ -531,9 +532,12 @@ def create_fee_link(*, kind: str, ref: str, kya_id: str, amount_paise: int, curr
                 url = str(link["link_url"])
                 with transaction() as conn:
                     conn.execute("UPDATE grant_payment_ledger SET meta_json=?, updated_at=? WHERE event_id=?", (json.dumps({"kind": k, "ref": r, "link_url": url, "cf": link}, ensure_ascii=False), _now(), event_id))
-    except Exception:
-        pass
-    return {"ok": True, "checkout_url": url, "payment_link": url, "order_id": order_id, "event_id": event_id, "kind": k, "ref": r, "kya_id": kid, "amount_paise": amt, "currency": cur, "purpose": purpose}
+    except Exception as e:
+        err = str(e)[:200]
+    out = {"ok": True, "checkout_url": url, "payment_link": url, "order_id": order_id, "event_id": event_id, "kind": k, "ref": r, "kya_id": kid, "amount_paise": amt, "currency": cur, "purpose": purpose}
+    if err:
+        out["error"] = err
+    return out
 def settlement_fee_paise(amount_paise: int, currency: str = "INR") -> int:
     if int(amount_paise or 0) <= 0:
         return 0

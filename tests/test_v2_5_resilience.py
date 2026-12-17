@@ -393,12 +393,12 @@ def test_public_read_endpoints_are_cached(api):
     openapi = api.get("/openapi.json")
     assert openapi.status_code == 200
     assert openapi.headers["cache-control"].startswith("public")
-    assert openapi.json()["info"]["version"] == "4.9.0"
+    assert openapi.json()["info"]["version"] == "4.9.1"
 
     ready = api.get("/health/ready")
     assert ready.status_code == 200
     assert ready.headers["cache-control"].startswith("public")
-    assert ready.json()["api_version"] == "4.9.0"
+    assert ready.json()["api_version"] == "4.9.1"
     assert "pool" in ready.json()
 
     spec = api.post("/v1/robotics/verify-offline-spec")
@@ -425,9 +425,9 @@ def test_v25_metadata_and_mcp_tools_are_published(api):
 
     root = Path(__file__).resolve().parents[1]
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "4.9.0"
+    assert server["version"] == "4.9.1"
     assert len(server["description"]) <= 100
-    assert 'version = "4.9.0"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "4.9.1"' in (root / "pyproject.toml").read_text(encoding="utf-8")
 
     listing = api.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     tools = {tool["name"] for tool in listing.json()["result"]["tools"]}
@@ -671,7 +671,7 @@ def test_all_time_service_totals_update_immediately_with_no_store(
     )
     assert rewind.status_code == 201, rewind.text
 
-    # v4.9.0 cold-vault: stats is cached in-process; clear for fresh aggregate read.
+    # v4.9.1 cold-vault: stats is cached in-process; clear for fresh aggregate read.
     with main._MESH_READ_CACHE_LOCK:
         main._MESH_READ_CACHE.pop("stats_json", None)
         main._MESH_READ_CACHE.pop("stats_json:stale", None)
