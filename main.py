@@ -8662,6 +8662,138 @@ async def handle_billing_webhook(http_request: Request) -> JSONResponse:
 
 
 
+def _polar_webhook_seen(event_key: str) -> bool:
+    try:
+        conn = db()
+        try:
+            conn.execute("""CREATE TABLE IF NOT EXISTS polar_webhook_events (
+                event_key TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL
+            )""")
+            row = conn.execute("SELECT 1 FROM polar_webhook_events WHERE event_key=?", (event_key,)).fetchone()
+            return bool(row)
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def _polar_webhook_mark(event_key: str) -> None:
+    try:
+        conn = db()
+        try:
+            conn.execute("""CREATE TABLE IF NOT EXISTS polar_webhook_events (
+                event_key TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL
+            )""")
+            conn.execute("INSERT OR IGNORE INTO polar_webhook_events(event_key, created_at) VALUES (?,?)", (event_key, datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        return
+
+
+@app.post("/webhooks/polar")
+async def polar_webhook(http_request: Request) -> JSONResponse:
+    """Polar Standard Webhooks handler (idempotent, fast)."""
+    raw = await http_request.body()
+    webhook_id = str(http_request.headers.get("webhook-id") or "").strip()
+    webhook_ts = str(http_request.headers.get("webhook-timestamp") or "").strip()
+    webhook_sig = str(http_request.headers.get("webhook-signature") or "").strip()
+    secret = str(os.environ.get("POLAR_WEBHOOK_SECRET") or "").strip()
+    from grant import polar as polar_pay
+    ok, reason = polar_pay.verify_webhook(
+        raw_body=raw,
+        webhook_id=webhook_id,
+        webhook_timestamp=webhook_ts,
+        webhook_signature=webhook_sig,
+        secret=secret,
+        tolerance_seconds=300,
+    )
+    if not ok:
+        return JSONResponse(content={"ok": False, "error": "invalid_signature", "reason": reason}, status_code=403)
+
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return JSONResponse(content={"ok": False, "error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse(content={"ok": True, "ignored": True}, status_code=202)
+
+    evt = polar_pay.normalize_event(payload)
+    if not evt:
+        return JSONResponse(content={"ok": True, "ignored": True}, status_code=202)
+
+    provider = "polar"
+    event_id = str(evt.get("event_id") or webhook_id or "").strip()
+    dedupe_key = f"{provider}:{webhook_id or event_id}"
+    if webhook_id and _polar_webhook_seen(f"polar:webhook_id:{webhook_id}"):
+        return JSONResponse(content={"ok": True, "duplicate": True, "event_id": event_id}, status_code=202)
+    if event_id and _polar_webhook_seen(f"polar:event_id:{event_id}"):
+        # still mark webhook-id if present
+        if webhook_id:
+            _polar_webhook_mark(f"polar:webhook_id:{webhook_id}")
+        return JSONResponse(content={"ok": True, "duplicate": True, "event_id": event_id}, status_code=202)
+
+    kya_id = str(evt.get("kya_id") or "kya_anon").strip() or "kya_anon"
+    tier = str(evt.get("tier") or "").strip().lower()
+    status = str(evt.get("status") or "inactive").strip().lower()
+    checkout_id = str(evt.get("checkout_id") or "").strip()
+    event_type = str(evt.get("event_type") or "").strip().lower()
+    amount_cents = int(evt.get("amount_cents") or 0)
+    currency = str(evt.get("currency") or "USD").strip().upper() or "USD"
+
+    applied: dict[str, Any] | bool = False
+    purpose = ""
+
+    try:
+        if tier == "meter_settlement":
+            # Activate meter settlement via the same paid-event helper used by Cashfree.
+            purpose = "meter_settlement"
+            applied = grant_monetization.record_paid_event(
+                event_id=event_id or ("evt_polar_" + hashlib.sha256(raw).hexdigest()[:24]),
+                cf_order_id=str(evt.get("order_id") or checkout_id or "")[:120],
+                kya_id=kya_id,
+                target_ref="meter_buffer_5000",
+                amount_paise=amount_cents if currency == "USD" else amount_cents,
+                currency=currency,
+                purpose="meter_settlement",
+                meta={"provider": "polar", "raw_type": event_type, "status": status, "checkout_id": checkout_id, "webhook_id": webhook_id},
+            )
+        elif tier in {"plus", "pro", "enterprise"} and status == "active":
+            # Activate subscription tier via the same helper used by /webhooks/cashfree.
+            purpose = f"subscription_{tier}"
+            action = {
+                "org_id": kya_id,
+                "event_id": event_id or ("evt_polar_" + hashlib.sha256(raw).hexdigest()[:24]),
+                "tier": tier,
+                "status": "active",
+                "checkout_id": checkout_id or str(evt.get("order_id") or "")[:120],
+                "customer_ref": str(evt.get("order_id") or "")[:120],
+                "email": str((evt.get("metadata") or {}).get("email") or "")[:200],
+                "provider": "polar",
+            }
+            applied = apply_billing_event(action)
+        else:
+            # Known event types but no actionable tier/status mapping.
+            applied = False
+    except Exception:
+        # Do not leak internals; return 202 so provider doesn't retry-storm on our transient issue.
+        if webhook_id:
+            _polar_webhook_mark(f"polar:webhook_id:{webhook_id}")
+        if event_id:
+            _polar_webhook_mark(f"polar:event_id:{event_id}")
+        return JSONResponse(content={"ok": True, "accepted": True, "applied": False, "reason": "processing_error"}, status_code=202)
+
+    if webhook_id:
+        _polar_webhook_mark(f"polar:webhook_id:{webhook_id}")
+    if event_id:
+        _polar_webhook_mark(f"polar:event_id:{event_id}")
+
+    return JSONResponse(content={"ok": True, "applied": applied, "event_id": event_id, "provider": "polar", "tier": tier, "purpose": purpose}, status_code=202)
+
+
 @app.post("/v1/billing/cashfree-v42")
 async def cashfree_v42_webhook(http_request: Request) -> JSONResponse:
     raw = await http_request.body()
@@ -16498,7 +16630,73 @@ def _usd_tier_catalog() -> dict[str, dict[str, Any]]:
     }
 
 
-def _pay_confirm_page(*, plan: str, kya_id: str) -> str:
+def _pay_country(request: Request | None) -> str:
+    if request is None:
+        return ""
+    hdr = str(request.headers.get("x-vercel-ip-country") or request.headers.get("cf-ipcountry") or "").strip().upper()
+    if len(hdr) == 2 and hdr.isalpha():
+        return hdr
+    return ""
+
+
+def _pay_default_rail(country: str) -> str:
+    return "cashfree_inr" if str(country or "").strip().upper() == "IN" else "polar_usd"
+
+
+def _normalize_rail(value: str, *, country: str = "") -> str:
+    v = str(value or "").strip().lower()
+    if v in {"inr", "india", "cashfree", "cashfree_inr", "in"}:
+        return "cashfree_inr"
+    if v in {"usd", "international", "polar", "polar_usd", "non-in", "non_in"}:
+        return "polar_usd"
+    return _pay_default_rail(country)
+
+
+def _usd_to_inr_amount(usd: float) -> float:
+    try:
+        rate = float(os.environ.get("GRANT_USD_TO_INR_RATE", "90") or "90")
+    except Exception:
+        rate = 90.0
+    rate = max(1.0, min(rate, 500.0))
+    return round(float(usd) * rate, 2)
+
+
+def _save_polar_pending(*, email: str, kya_id: str, tier: str, country: str, reason: str) -> None:
+    # Best-effort persistence for fail-safe fallback (no secrets).
+    try:
+        conn = db()
+        try:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS polar_pending_checkouts (
+                    id TEXT PRIMARY KEY,
+                    kya_id TEXT NOT NULL,
+                    tier TEXT NOT NULL,
+                    email TEXT,
+                    country TEXT,
+                    reason TEXT,
+                    created_at TEXT NOT NULL
+                )"""
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO polar_pending_checkouts (id,kya_id,tier,email,country,reason,created_at) VALUES (?,?,?,?,?,?,?)",
+                (
+                    "pp_" + hashlib.sha256(f"{kya_id}|{tier}|{email}|{country}|{reason}|{datetime.now(timezone.utc).isoformat()}".encode("utf-8")).hexdigest()[:24],
+                    str(kya_id or "kya_anon")[:200],
+                    str(tier or "")[:80],
+                    str(email or "")[:200],
+                    str(country or "")[:8],
+                    str(reason or "")[:120],
+                    datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        return
+
+
+def _pay_confirm_page(*, plan: str, kya_id: str, country: str = "") -> str:
     catalog = _usd_tier_catalog()
     item = catalog[plan]
     base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
@@ -16506,6 +16704,10 @@ def _pay_confirm_page(*, plan: str, kya_id: str) -> str:
     plan_name = html.escape(item["name"])
     usd = int(item["usd"]) if float(item["usd"]).is_integer() else item["usd"]
     desc = html.escape(str(item["desc"]))
+    default_rail = _pay_default_rail(country)
+    inr_selected = " selected" if default_rail == "cashfree_inr" else ""
+    usd_selected = " selected" if default_rail == "polar_usd" else ""
+    country_note = f"Detected country: <code>{html.escape(country)}</code>. " if country else "Country not detected (defaulting to international). "
     return f"""<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
 <title>Grant {plan_name} Checkout</title>
 <style>
@@ -16524,11 +16726,11 @@ h1{{margin:10px 0 12px;font-size:34px;line-height:1.1;color:var(--burgundy2)}}
 .note{{margin-top:16px;color:var(--muted);font-size:14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;line-height:1.6}}
 .stamp{{display:inline-block;border:2px solid var(--burgundy);color:var(--burgundy);padding:4px 10px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:12px;transform:rotate(-2deg);margin-bottom:10px}}
 label{{display:block;margin-top:14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:var(--muted)}}
-input[type=email]{{width:100%;max-width:420px;margin-top:6px;padding:12px 14px;border:2px solid var(--line);border-radius:8px;background:#FBF8F2;color:var(--ink);font-size:16px}}
+input[type=email],select{{width:100%;max-width:420px;margin-top:6px;padding:12px 14px;border:2px solid var(--line);border-radius:8px;background:#FBF8F2;color:var(--ink);font-size:16px}}
 </style></head><body><div class='wrap'>
 <div class='top'><a href='{base}'>GRANT / MESH</a><a href='{base}/pricing'>Back to Pricing</a></div>
 <div class='card'>
-  <div class='stamp'>CASHFREE SECURE CHECKOUT</div>
+  <div class='stamp'>SECURE DUAL-RAIL CHECKOUT</div>
   <div class='eyebrow'>Grant Mesh Settlement</div>
   <h1>Grant {plan_name} — ${usd}/mo</h1>
   <p class='pay-line'>Plan: <strong>{plan_name} (${usd}/mo)</strong></p>
@@ -16539,14 +16741,18 @@ input[type=email]{{width:100%;max-width:420px;margin-top:6px;padding:12px 14px;b
     <input type='hidden' name='kya_id' value='{kid}'/>
     <label for='email'>Email (for receipt &amp; activation)</label>
     <input id='email' name='email' type='email' placeholder='you@company.com' autocomplete='email'/>
+    <label for='rail'>Currency / Payment rail</label>
+    <select id='rail' name='rail'>
+      <option value='cashfree_inr'{inr_selected}>INR — India (Cashfree)</option>
+      <option value='polar_usd'{usd_selected}>USD — International (Polar)</option>
+    </select>
     <div class='actions'>
       <button class='btn' type='submit'>Proceed to Secure Payment</button>
       <a class='btn ghost' href='{base}/pricing'>Back to Pricing</a>
     </div>
   </form>
-  <div class='note'>No order is created until you click Proceed to Secure Payment. Grant never handles card data. Payment completes on Cashfree hosted checkout (USD).</div>
+  <div class='note'>{country_note}No order is created until you click Proceed to Secure Payment. Grant never handles card data. India payments complete on Cashfree (INR). International payments complete on Polar (USD).</div>
 </div></div></body></html>"""
-
 
 def _create_usd_checkout(*, plan: str, kya_id: str, email: str = "") -> dict[str, Any]:
     catalog = _usd_tier_catalog()
@@ -16611,28 +16817,33 @@ async def toll_passage(request: Request) -> Response:
 
 
 @app.get("/pay/plus")
-async def pay_plus(kya_id: str = "kya_anon") -> Response:
-    # GET never creates a Cashfree order (prevents phantom crawler orders).
-    return HTMLResponse(_pay_confirm_page(plan="plus", kya_id=str(kya_id or "kya_anon")), status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+async def pay_plus(request: Request, kya_id: str = "kya_anon") -> Response:
+    # GET never creates a Cashfree/Polar order (prevents phantom crawler orders).
+    return HTMLResponse(_pay_confirm_page(plan="plus", kya_id=str(kya_id or "kya_anon"), country=_pay_country(request)), status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
 
 @app.get("/pay/pro")
-async def pay_pro(kya_id: str = "kya_anon") -> Response:
-    # GET never creates a Cashfree order (prevents phantom crawler orders).
-    return HTMLResponse(_pay_confirm_page(plan="pro", kya_id=str(kya_id or "kya_anon")), status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+async def pay_pro(request: Request, kya_id: str = "kya_anon") -> Response:
+    # GET never creates a Cashfree/Polar order (prevents phantom crawler orders).
+    return HTMLResponse(_pay_confirm_page(plan="pro", kya_id=str(kya_id or "kya_anon"), country=_pay_country(request)), status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
 
 @app.get("/pay/enterprise")
-async def pay_enterprise(kya_id: str = "kya_anon") -> Response:
-    # GET never creates a Cashfree order (prevents phantom crawler orders).
-    return HTMLResponse(_pay_confirm_page(plan="enterprise", kya_id=str(kya_id or "kya_anon")), status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+async def pay_enterprise(request: Request, kya_id: str = "kya_anon") -> Response:
+    # GET never creates a Cashfree/Polar order (prevents phantom crawler orders).
+    return HTMLResponse(_pay_confirm_page(plan="enterprise", kya_id=str(kya_id or "kya_anon"), country=_pay_country(request)), status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
 
 @app.get("/pay/meter-settle")
-async def pay_meter_settle(kya_id: str = "kya_anon") -> Response:
-    # GET never creates a Cashfree order.
+async def pay_meter_settle(request: Request, kya_id: str = "kya_anon") -> Response:
+    # GET never creates a Cashfree/Polar order.
     base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
     kid = html.escape(str(kya_id or "kya_anon"))
+    country = _pay_country(request)
+    default_rail = _pay_default_rail(country)
+    inr_selected = " selected" if default_rail == "cashfree_inr" else ""
+    usd_selected = " selected" if default_rail == "polar_usd" else ""
+    country_note = f"Detected country: <code>{html.escape(country)}</code>. " if country else "Country not detected (defaulting to international). "
     body = f"""<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Grant Meter Settlement</title>
 <style>
 :root{{--paper:#F7F3EB;--paper2:#EFE8DA;--ink:#2B1E1A;--muted:#6A5A52;--burgundy:#7B1E3A;--burgundy2:#6E1832;--line:#D8CCBB;}}
@@ -16642,7 +16853,7 @@ h1{{margin:10px 0 12px;font-size:34px;line-height:1.1;color:var(--burgundy2)}} .
 .btn{{display:inline-block;background:var(--burgundy);color:#FFF8F2;padding:12px 18px;border-radius:8px;font-weight:700;border:2px solid var(--burgundy);cursor:pointer}}
 .note{{margin-top:16px;color:var(--muted);font-size:14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;line-height:1.6}}
 label{{display:block;margin-top:14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:var(--muted)}}
-input[type=email]{{width:100%;max-width:420px;margin-top:6px;padding:12px 14px;border:2px solid var(--line);border-radius:8px;background:#FBF8F2;color:var(--ink);font-size:16px}}
+input[type=email],select{{width:100%;max-width:420px;margin-top:6px;padding:12px 14px;border:2px solid var(--line);border-radius:8px;background:#FBF8F2;color:var(--ink);font-size:16px}}
 code{{background:#FBF8F2;border:1px solid var(--line);padding:2px 6px;border-radius:4px}}
 </style></head><body><div class='wrap'><div class='card'>
 <div style='font-family:ui-monospace,monospace;font-size:12px;letter-spacing:.12em;color:#7B1E3A;font-weight:700'>ZERO-CUSTODY METER SETTLEMENT</div>
@@ -16654,52 +16865,120 @@ code{{background:#FBF8F2;border:1px solid var(--line);padding:2px 6px;border-rad
   <input type='hidden' name='kya_id' value='{kid}'/>
   <label for='email'>Email (optional)</label>
   <input id='email' name='email' type='email' placeholder='you@company.com'/>
+  <label for='rail'>Currency / Payment rail</label>
+  <select id='rail' name='rail'>
+    <option value='cashfree_inr'{inr_selected}>INR — India (Cashfree)</option>
+    <option value='polar_usd'{usd_selected}>USD — International (Polar)</option>
+  </select>
   <div style='margin-top:20px'><button class='btn' type='submit'>Proceed to Secure Payment</button></div>
 </form>
-<div class='note'>No order is created until you click Proceed to Secure Payment.</div>
+<div class='note'>{country_note}No order is created until you click Proceed to Secure Payment. India payments complete on Cashfree (INR). International payments complete on Polar (USD).</div>
 </div></div></body></html>"""
     return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
-
 @app.post("/pay/create-order")
 async def pay_create_order(request: Request) -> Response:
-    """Create a Cashfree USD order only on explicit user/agent action (POST)."""
+    """Create a checkout only on explicit user/agent action (POST).
+
+    Dual-rail routing:
+    - IN (or explicit INR/Cashfree) -> Cashfree INR
+    - non-IN (or explicit USD/Polar)  -> Polar USD
+    """
     base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
     content_type = str(request.headers.get("content-type") or "").lower()
     plan = ""
     kya_id = "kya_anon"
     email = ""
+    rail_input = ""
+    is_json = "application/json" in content_type
     try:
-        if "application/json" in content_type:
+        if is_json:
             payload = await request.json()
             if isinstance(payload, dict):
                 plan = str(payload.get("plan") or "")
                 kya_id = str(payload.get("kya_id") or "kya_anon")
                 email = str(payload.get("email") or "")
+                rail_input = str(payload.get("rail") or payload.get("currency") or payload.get("provider") or "")
         else:
             form = await request.form()
             plan = str(form.get("plan") or "")
             kya_id = str(form.get("kya_id") or "kya_anon")
             email = str(form.get("email") or "")
+            rail_input = str(form.get("rail") or form.get("currency") or form.get("provider") or "")
     except Exception:
         pass
+
     plan = plan.strip().lower()
+    kid = str(kya_id or "kya_anon").strip() or "kya_anon"
+    email = str(email or "").strip()[:200]
+    country = _pay_country(request)
+    rail = _normalize_rail(rail_input, country=country)
     catalog = _usd_tier_catalog()
 
+    def _json_or_html_error(*, title: str, heading: str, lines: list[str], action_url: str, action_label: str = "Back to Checkout", status_code: int = 200) -> Response:
+        if is_json:
+            return JSONResponse({"ok": False, "error": "checkout_unavailable", "message": " ".join(html.unescape(l).replace("<strong>", "").replace("</strong>", "").replace("<code>", "").replace("</code>", "") for l in lines)[:500], "retry_url": action_url, "rail": rail, "country": country}, status_code=status_code)
+        body = _pay_page(title=title, heading=heading, lines=lines, action_url=action_url, action_label=action_label, back_href=f"{base}/pricing", back_label="Back to Pricing")
+        return HTMLResponse(body, status_code=status_code, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+
+    # ---- Polar rail (USD international) ----
+    if rail == "polar_usd":
+        from grant import polar as polar_pay
+        plan_key = plan
+        if plan_key not in catalog and plan_key != "meter_settlement":
+            raise HTTPException(status_code=400, detail="Invalid plan.")
+        if not polar_pay.polar_ready_for_plan(plan_key):
+            _save_polar_pending(email=email, kya_id=kid, tier=plan_key, country=country, reason="polar_not_configured")
+            return _json_or_html_error(
+                title="Checkout pending",
+                heading="International checkout is being prepared",
+                lines=[
+                    f"Country detected: <code>{html.escape(country or 'unknown')}</code>.",
+                    "We saved your request (email/KYA/tier/country) safely. International USD checkout (Polar) is not configured in this environment yet.",
+                    "No charge was made. Please retry shortly, or choose INR (Cashfree) only if you intentionally want an India/INR checkout.",
+                ],
+                action_url=f"{base}/pay/{('meter-settle' if plan_key == 'meter_settlement' else plan_key)}?kya_id={quote_plus(kid)}",
+                action_label="Retry checkout",
+            )
+        try:
+            meta = {"kya_id": kid, "tier": plan_key, "intent": plan_key}
+            success_url = f"{base}/pay/success?provider=polar&checkout_id={{CHECKOUT_ID}}"
+            res = polar_pay.create_checkout(plan=plan_key, kya_id=kid, email=email, success_url=success_url, metadata=meta)
+            checkout_url = str(res.get("checkout_url") or res.get("url") or "")
+            if not checkout_url.startswith("https://"):
+                raise RuntimeError("Polar checkout URL missing")
+            if is_json:
+                return JSONResponse({"ok": True, "provider": "polar", "checkout_url": checkout_url, "url": checkout_url, "checkout_id": str(res.get("checkout_id") or ""), "rail": rail, "country": country})
+            return RedirectResponse(checkout_url, status_code=303)
+        except Exception as e:
+            msg = str(e)[:220]
+            _save_polar_pending(email=email, kya_id=kid, tier=plan_key, country=country, reason="polar_create_failed")
+            return _json_or_html_error(
+                title="Checkout unavailable",
+                heading="International checkout could not be started",
+                lines=[
+                    f"Polar status: <code>{html.escape(msg)}</code>",
+                    "No order was completed and no INR charge was made. You can retry safely.",
+                ],
+                action_url=f"{base}/pay/{('meter-settle' if plan_key == 'meter_settlement' else plan_key)}?kya_id={quote_plus(kid)}",
+                action_label="Retry checkout",
+            )
+
+    # ---- Cashfree rail (INR India) ----
     if plan == "meter_settlement":
-        kid = str(kya_id or "kya_anon").strip() or "kya_anon"
         try:
             from grant import cashfree as cf
             order_id = f"meter_{uuid.uuid4().hex[:18]}"
-            event_id = "evt_" + hashlib.sha256(f"meter|{kid}|{order_id}".encode("utf-8")).hexdigest()[:24]
-            notes = {"org_id": kid, "kya_id": kid, "plan": "meter_settlement", "purpose": "meter_settlement", "event_id": event_id, "target_ref": "meter_buffer_5000", "email": str(email or "")[:200]}
+            event_id = "evt_" + hashlib.sha256(f"meter|{kid}|{order_id}|inr".encode("utf-8")).hexdigest()[:24]
+            inr_amount = _usd_to_inr_amount(10.0)
+            notes = {"org_id": kid, "kya_id": kid, "plan": "meter_settlement", "purpose": "meter_settlement", "event_id": event_id, "target_ref": "meter_buffer_5000", "email": email[:200], "currency": "INR", "usd_amount": "10.00"}
             res = cf.create_payment_order(
                 order_id=order_id,
-                amount=10.00,
-                currency="USD",
+                amount=inr_amount,
+                currency="INR",
                 purpose="Grant Meter Settlement ($10.00 / 5000 passages)",
                 customer_id=kid,
-                customer_email=str(email or "").strip() or None,
+                customer_email=email or None,
                 return_url=f"{base}/account?checkout=returned&plan=meter_settlement&kya_id={quote_plus(kid)}",
                 notify_url=f"{base}/v1/billing/webhook",
                 notes=notes,
@@ -16711,69 +16990,52 @@ async def pay_create_order(request: Request) -> Response:
             body = _pay_page(title="Grant Meter Settlement", heading="Meter Settlement — $10.00", lines=[f"Cashfree status: <code>{html.escape(msg)}</code>", "No order was completed. You can retry safely."], action_url=f"{base}/pay/meter-settle?kya_id={quote_plus(kid)}", action_label="Back to Checkout", back_href=f"{base}/pricing", back_label="Back to Pricing")
             return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
         session_id = str(res.get("payment_session_id") or "").strip()
-        lines = ["Plan: <strong>Meter Settlement ($10.00 USD)</strong>", f"KYA: <code>{html.escape(kid)}</code>", "Settles accrued overage buffer and unlocks the next 5,000 passages. Zero custody: Grant never holds prepaid balance."]
+        lines = ["Plan: <strong>Meter Settlement ($10.00 USD / INR equivalent)</strong>", f"KYA: <code>{html.escape(kid)}</code>", "Settles accrued overage buffer and unlocks the next 5,000 passages. Zero custody: Grant never holds prepaid balance."]
         if session_id:
-            return _cashfree_checkout_response(payment_session_id=session_id, title="Grant Meter Settlement", heading="Meter Settlement — $10.00", lines=lines, back_href=f"{base}/pricing", back_label="Back to Pricing")
+            return _cashfree_checkout_response(payment_session_id=session_id, title="Grant Meter Settlement", heading="Meter Settlement — $10.00 USD", lines=lines, back_href=f"{base}/pricing", back_label="Back to Pricing")
         url = str(res.get("link_url") or "")
         if url.startswith("https://"):
             return RedirectResponse(url, status_code=302)
-        body = _pay_page(title="Grant Meter Settlement", heading="Meter Settlement — $10.00", lines=lines + [f"Cashfree status: <code>{html.escape(str(res.get('error') or 'checkout_not_ready')[:200])}</code>"], action_url=f"{base}/pay/meter-settle?kya_id={quote_plus(kid)}", action_label="Retry", back_href=f"{base}/pricing", back_label="Back to Pricing")
+        body = _pay_page(title="Grant Meter Settlement", heading="Meter Settlement — $10.00 USD", lines=lines + [f"Cashfree status: <code>{html.escape(str(res.get('error') or 'checkout_not_ready')[:200])}</code>"], action_url=f"{base}/pay/meter-settle?kya_id={quote_plus(kid)}", action_label="Retry", back_href=f"{base}/pricing", back_label="Back to Pricing")
         return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
     if plan not in catalog:
         raise HTTPException(status_code=400, detail="Invalid plan.")
     item = catalog[plan]
-    def _usd_to_inr(usd: float) -> float:
-        try:
-            rate = float(os.environ.get("GRANT_USD_TO_INR_RATE", "90") or "90")
-        except Exception:
-            rate = 90.0
-        rate = max(1.0, min(rate, 500.0))
-        return round(float(usd) * rate, 2)
 
     try:
-        res = _create_usd_checkout(plan=plan, kya_id=kya_id, email=email)
+        from grant import cashfree as cf
+        inr_amount = _usd_to_inr_amount(float(item["usd"]))
+        order_id = f"sub_{plan}_{uuid.uuid4().hex[:18]}"
+        event_id = "evt_" + hashlib.sha256(f"{plan}|{kid}|{order_id}|inr".encode("utf-8")).hexdigest()[:24]
+        notes = {"org_id": kid, "kya_id": kid, "plan": plan, "cycle": "monthly", "purpose": f"subscription_{plan}", "event_id": event_id, "target_ref": plan, "email": email[:200], "currency": "INR", "usd_amount": str(item["usd"])}
+        res = cf.create_payment_order(
+            order_id=order_id,
+            amount=inr_amount,
+            currency="INR",
+            purpose=f"Grant {item['name']} ({int(item['usd'])} USD/mo)",
+            customer_id=kid,
+            customer_email=email or None,
+            return_url=f"{base}/account?checkout=returned&plan={plan}&kya_id={quote_plus(kid)}",
+            notify_url=f"{base}/v1/billing/webhook",
+            notes=notes,
+            env=os.environ,
+            public_base_url=base,
+        )
+        res["plan"] = plan
+        res["kya_id"] = kid
+        res["amount_usd"] = item["usd"]
+        res["amount_inr"] = inr_amount
+        res["event_id"] = event_id
     except HTTPException:
         raise
     except Exception as e:
-        msg = str(e)
-        # Currency-safe fallback: USD international not enabled -> INR with configured FX rate.
-        if "order_currency" in msg.lower() or "currency not enabled" in msg.lower():
-            try:
-                from grant import cashfree as cf
-                kid = str(kya_id or "kya_anon").strip() or "kya_anon"
-                inr_amount = _usd_to_inr(float(item["usd"]))
-                order_id = f"sub_{plan}_{uuid.uuid4().hex[:18]}"
-                event_id = "evt_" + hashlib.sha256(f"{plan}|{kid}|{order_id}|inr".encode("utf-8")).hexdigest()[:24]
-                notes = {"org_id": kid, "kya_id": kid, "plan": plan, "cycle": "monthly", "purpose": f"subscription_{plan}", "event_id": event_id, "target_ref": plan, "email": str(email or "")[:200], "currency_fallback": "USD->INR", "usd_amount": str(item["usd"])}
-                res = cf.create_payment_order(
-                    order_id=order_id,
-                    amount=inr_amount,
-                    currency="INR",
-                    purpose=f"Grant {item['name']} ({int(item['usd'])} USD/mo)",
-                    customer_id=kid,
-                    customer_email=str(email or "").strip() or None,
-                    return_url=f"{base}/account?checkout=returned&plan={plan}&kya_id={quote_plus(kid)}",
-                    notify_url=f"{base}/v1/billing/webhook",
-                    notes=notes,
-                    env=os.environ,
-                    public_base_url=base,
-                )
-                res["plan"] = plan
-                res["kya_id"] = kid
-                res["amount_usd"] = item["usd"]
-                res["amount_inr"] = inr_amount
-                res["event_id"] = event_id
-            except Exception as e2:
-                msg2 = str(e2)[:220]
-                body = _pay_page(title=f"Grant {item['name']}", heading=f"Grant {item['name']} — ${int(item['usd'])}/mo", lines=[f"Cashfree status: <code>{html.escape(msg2)}</code>", "No order was completed. You can retry safely."], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kya_id or 'kya_anon')}", action_label="Back to Checkout", back_href=f"{base}/pricing", back_label="Back to Pricing")
-                return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
-        else:
-            msg = msg[:220]
-            body = _pay_page(title=f"Grant {item['name']}", heading=f"Grant {item['name']} — ${int(item['usd'])}/mo", lines=[f"Cashfree status: <code>{html.escape(msg)}</code>", "No order was completed. You can retry safely."], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kya_id or 'kya_anon')}", action_label="Back to Checkout", back_href=f"{base}/pricing", back_label="Back to Pricing")
-            return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+        msg = str(e)[:220]
+        body = _pay_page(title=f"Grant {item['name']}", heading=f"Grant {item['name']} — ${int(item['usd'])}/mo", lines=[f"Cashfree status: <code>{html.escape(msg)}</code>", "No order was completed. You can retry safely."], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kid)}", action_label="Back to Checkout", back_href=f"{base}/pricing", back_label="Back to Pricing")
+        return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+
     session_id = str(res.get("payment_session_id") or "").strip()
-    lines = [f"Plan: <strong>{item['name']} (${int(item['usd'])}/mo)</strong>", f"KYA: <code>{html.escape(str(res.get('kya_id') or kya_id))}</code>", item["desc"]]
+    lines = [f"Plan: <strong>{item['name']} (${int(item['usd'])}/mo)</strong>", f"KYA: <code>{html.escape(str(res.get('kya_id') or kid))}</code>", item["desc"], f"Rail: <strong>Cashfree (INR)</strong>"]
     if email:
         lines.append(f"Receipt email: <code>{html.escape(email[:200])}</code>")
     if session_id:
@@ -16781,9 +17043,34 @@ async def pay_create_order(request: Request) -> Response:
     url = str(res.get("link_url") or "")
     if url.startswith("https://"):
         return RedirectResponse(url, status_code=302)
-    body = _pay_page(title=f"Grant {item['name']}", heading=f"Grant {item['name']} — ${int(item['usd'])}/mo", lines=lines + [f"Cashfree status: <code>{html.escape(str(res.get('error') or 'checkout_not_ready')[:200])}</code>"], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kya_id or 'kya_anon')}", action_label="Retry", back_href=f"{base}/pricing", back_label="Back to Pricing")
+    body = _pay_page(title=f"Grant {item['name']}", heading=f"Grant {item['name']} — ${int(item['usd'])}/mo", lines=lines + [f"Cashfree status: <code>{html.escape(str(res.get('error') or 'checkout_not_ready')[:200])}</code>"], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kid)}", action_label="Retry", back_href=f"{base}/pricing", back_label="Back to Pricing")
     return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
+
+@app.get("/pay/success")
+async def pay_success(provider: str = "", checkout_id: str = "", order_id: str = "", kya_id: str = "") -> Response:
+    """Payment return landing page. Never grants access on redirect alone."""
+    base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
+    prov = html.escape(str(provider or "checkout")[:40])
+    ref = html.escape(str(checkout_id or order_id or "")[:120])
+    kid = html.escape(str(kya_id or "")[:120])
+    lines = [
+        f"Provider: <code>{prov}</code>",
+        f"Reference: <code>{ref or 'pending'}</code>",
+        "Payment status is confirmed by webhook. This page does not activate a tier by itself.",
+    ]
+    if kid:
+        lines.append(f"KYA: <code>{kid}</code>")
+    body = _pay_page(
+        title="Grant Payment Received",
+        heading="Payment return received",
+        lines=lines,
+        action_url=f"{base}/account?kya_id={quote_plus(str(kya_id or 'kya_anon'))}",
+        action_label="Go to Account",
+        back_href=f"{base}/pricing",
+        back_label="Back to Pricing",
+    )
+    return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
 @app.get("/pay/topup")
 async def pay_topup(kya_id: str = "", pack: str = "starter") -> Response:

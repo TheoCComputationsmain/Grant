@@ -168,33 +168,67 @@ def test_get_pay_pages_never_create_orders(api, monkeypatch):
 
 
 def test_post_create_order_uses_usd(api, monkeypatch):
-    import grant.cashfree as cf
+    # Dual-rail: non-IN defaults to Polar USD (no silent INR). Explicit IN uses Cashfree INR.
+    from grant import polar
     seen = {}
+    def fake_polar(*, plan, kya_id, email, success_url, metadata):
+        seen.update({"plan": plan, "kya_id": kya_id, "email": email, "success_url": success_url, "metadata": metadata})
+        return {"checkout_url": "https://polar.sh/checkout/usd123", "url": "https://polar.sh/checkout/usd123", "checkout_id": "co_usd123"}
+    monkeypatch.setattr(polar, "create_checkout", fake_polar)
+    monkeypatch.setattr(polar, "polar_ready_for_plan", lambda plan: True)
+    r = api.post("/pay/create-order", json={"plan": "plus", "kya_id": "kya_buy", "email": "buyer@example.com"}, headers={"x-vercel-ip-country": "US"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["provider"] == "polar"
+    assert seen["plan"] == "plus"
+    assert seen["metadata"]["tier"] == "plus"
+    assert seen["email"] == "buyer@example.com"
+    # India explicit rail still uses Cashfree INR
+    import grant.cashfree as cf
+    seen_cf = {}
     def fake_order(**kwargs):
-        seen.update(kwargs)
+        seen_cf.update(kwargs)
         return {"payment_session_id": "ps_v5_created"}
     monkeypatch.setattr(cf, "create_payment_order", fake_order)
-    r = api.post("/pay/create-order", json={"plan": "plus", "kya_id": "kya_buy", "email": "buyer@example.com"})
-    assert r.status_code == 200
-    assert seen["currency"] == "USD"
-    assert seen["amount"] == 50.0
-    assert seen["customer_email"] == "buyer@example.com"
-    assert seen["notes"]["purpose"] == "subscription_plus"
-    assert seen["order_id"].startswith("sub_plus_")
+    monkeypatch.setenv("GRANT_USD_TO_INR_RATE", "90")
+    r2 = api.post("/pay/create-order", json={"plan": "plus", "kya_id": "kya_buy_in", "email": "buyer@example.com", "rail": "cashfree_inr"}, headers={"x-vercel-ip-country": "IN"})
+    assert r2.status_code == 200
+    assert seen_cf["currency"] == "INR"
+    assert seen_cf["amount"] == 4500.0
+    assert seen_cf["customer_email"] == "buyer@example.com"
+    assert seen_cf["notes"]["purpose"] == "subscription_plus"
+    assert seen_cf["order_id"].startswith("sub_plus_")
 
 
 def test_meter_settlement_order_is_ten_usd(api, monkeypatch):
-    import grant.cashfree as cf
+    # Dual-rail: non-IN defaults to Polar USD for meter settlement
+    from grant import polar
     seen = {}
+    def fake_polar(*, plan, kya_id, email, success_url, metadata):
+        seen.update({"plan": plan, "metadata": metadata, "success_url": success_url})
+        return {"checkout_url": "https://polar.sh/checkout/meter123", "url": "https://polar.sh/checkout/meter123", "checkout_id": "co_meter123"}
+    monkeypatch.setattr(polar, "create_checkout", fake_polar)
+    monkeypatch.setattr(polar, "polar_ready_for_plan", lambda plan: True)
+    r = api.post("/pay/create-order", json={"plan": "meter_settlement", "kya_id": "kya_meter"}, headers={"x-vercel-ip-country": "US"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["provider"] == "polar"
+    assert seen["plan"] == "meter_settlement"
+    assert seen["metadata"]["tier"] == "meter_settlement"
+
+    # IN uses Cashfree INR (FX converted)
+    import grant.cashfree as cf
+    seen_cf = {}
     def fake_order(**kwargs):
-        seen.update(kwargs)
+        seen_cf.update(kwargs)
         return {"payment_session_id": "ps_meter"}
     monkeypatch.setattr(cf, "create_payment_order", fake_order)
-    r = api.post("/pay/create-order", json={"plan": "meter_settlement", "kya_id": "kya_meter"})
-    assert r.status_code == 200
-    assert seen["currency"] == "USD"
-    assert seen["amount"] == 10.0
-    assert seen["notes"]["purpose"] == "meter_settlement"
+    monkeypatch.setenv("GRANT_USD_TO_INR_RATE", "90")
+    r2 = api.post("/pay/create-order", json={"plan": "meter_settlement", "kya_id": "kya_meter_in"}, headers={"x-vercel-ip-country": "IN"})
+    assert r2.status_code == 200
+    assert seen_cf["currency"] == "INR"
+    assert seen_cf["amount"] == 900.0
+    assert seen_cf["notes"]["purpose"] == "meter_settlement"
 
 
 def test_payment_required_receipt_and_idempotent_settlement():
@@ -259,3 +293,142 @@ def test_homepage_has_json_ld_software_application(api):
     r = api.get("/")
     assert r.status_code == 200
     assert "SoftwareApplication" in r.text
+
+
+# ---------------------------------------------------------------------------
+# Dual-rail (Cashfree INR for IN, Polar USD for non-IN)
+# ---------------------------------------------------------------------------
+
+def test_get_pay_pages_never_create_orders_dual_rail(api, monkeypatch):
+    import grant.cashfree as cf
+    from grant import polar
+    calls = {"cashfree": 0, "polar": 0}
+
+    def fake_order(**kwargs):
+        calls["cashfree"] += 1
+        return {"payment_session_id": "ps_should_not_happen"}
+    def fake_polar(**kwargs):
+        calls["polar"] += 1
+        return {"checkout_url": "https://polar.sh/checkout/should-not-happen"}
+
+    monkeypatch.setattr(cf, "create_payment_order", fake_order)
+    monkeypatch.setattr(polar, "create_checkout", fake_polar)
+
+    for plan in ("plus", "pro", "enterprise", "meter-settle"):
+        r = api.get(f"/pay/{plan}", headers={"x-vercel-ip-country": "US"})
+        assert r.status_code == 200
+        assert "Proceed to Secure Payment" in r.text
+        assert "No order is created until you click" in r.text
+    assert calls["cashfree"] == 0
+    assert calls["polar"] == 0
+
+
+def test_create_order_routes_in_to_cashfree_inr(api, monkeypatch):
+    import grant.cashfree as cf
+    seen = {}
+    def fake_order(**kwargs):
+        seen.update(kwargs)
+        return {"payment_session_id": "ps_inr_test"}
+    monkeypatch.setattr(cf, "create_payment_order", fake_order)
+    monkeypatch.setenv("GRANT_USD_TO_INR_RATE", "90")
+    r = api.post("/pay/create-order", json={"plan": "plus", "kya_id": "kya_in", "email": "in@example.com"}, headers={"x-vercel-ip-country": "IN"})
+    assert r.status_code == 200
+    assert seen["currency"] == "INR"
+    assert seen["amount"] == 4500.0  # $50 * 90
+    assert seen["notes"]["purpose"] == "subscription_plus"
+
+
+def test_create_order_routes_non_in_to_polar_usd(api, monkeypatch):
+    from grant import polar
+    seen = {}
+    def fake_polar(*, plan, kya_id, email, success_url, metadata):
+        seen["plan"] = plan
+        seen["kya_id"] = kya_id
+        seen["email"] = email
+        seen["success_url"] = success_url
+        seen["metadata"] = metadata
+        return {"checkout_url": "https://polar.sh/checkout/test123", "url": "https://polar.sh/checkout/test123", "checkout_id": "co_test123"}
+    monkeypatch.setattr(polar, "create_checkout", fake_polar)
+    monkeypatch.setattr(polar, "polar_ready_for_plan", lambda plan: True)
+
+    for country in ("US", "GB", "BR"):
+        seen.clear()
+        r = api.post(
+            "/pay/create-order",
+            json={"plan": "pro", "kya_id": f"kya_{country.lower()}", "email": "buyer@example.com", "rail": "polar_usd"},
+            headers={"x-vercel-ip-country": country},
+            follow_redirects=False,
+        )
+        # JSON path returns JSON with checkout_url
+        assert r.status_code == 200
+        body = r.json()
+        assert body["provider"] == "polar"
+        assert body["checkout_url"].startswith("https://polar.sh/")
+        assert seen["metadata"]["kya_id"] == f"kya_{country.lower()}"
+        assert seen["metadata"]["tier"] == "pro"
+        assert "checkout_id={CHECKOUT_ID}" in seen["success_url"]
+
+
+def test_polar_webhook_rejects_bad_signature(api, monkeypatch):
+    monkeypatch.setenv("POLAR_WEBHOOK_SECRET", "whsec_test_secret")
+    raw = b'{"type":"order.paid","data":{"id":"ord_1","metadata":{"kya_id":"kya_x","tier":"plus"}}}'
+    r = api.post("/webhooks/polar", content=raw, headers={"content-type": "application/json", "webhook-id": "evt_bad", "webhook-timestamp": str(int(time.time())), "webhook-signature": "v1,badsig"})
+    assert r.status_code == 403
+
+
+def test_polar_webhook_rejects_stale_timestamp(api, monkeypatch):
+    monkeypatch.setenv("POLAR_WEBHOOK_SECRET", "whsec_test_secret")
+    raw = b'{"type":"order.paid","data":{"id":"ord_2","metadata":{"kya_id":"kya_x","tier":"plus"}}}'
+    stale_ts = str(int(time.time()) - 301)
+    # compute a valid signature for the stale timestamp so failure is due to staleness
+    import hmac as _hmac, hashlib as _hashlib, base64 as _b64
+    secret = b"whsec_test_secret"
+    signed = f"evt_stale.{stale_ts}.".encode() + raw
+    sig = _b64.b64encode(_hmac.new(secret, signed, _hashlib.sha256).digest()).decode()
+    r = api.post("/webhooks/polar", content=raw, headers={"content-type": "application/json", "webhook-id": "evt_stale", "webhook-timestamp": stale_ts, "webhook-signature": f"v1,{sig}"})
+    assert r.status_code == 403
+    assert r.json().get("reason") == "stale_timestamp"
+
+
+def _polar_signed_headers(monkeypatch, *, raw: bytes, webhook_id: str, secret: str = "whsec_test_secret", ts: int | None = None):
+    monkeypatch.setenv("POLAR_WEBHOOK_SECRET", secret)
+    import hmac as _hmac, hashlib as _hashlib, base64 as _b64
+    ts_i = int(time.time()) if ts is None else int(ts)
+    signed = f"{webhook_id}.{ts_i}.".encode() + raw
+    sig = _b64.b64encode(_hmac.new(secret.encode(), signed, _hashlib.sha256).digest()).decode()
+    return {"content-type": "application/json", "webhook-id": webhook_id, "webhook-timestamp": str(ts_i), "webhook-signature": f"v1,{sig}"}
+
+
+def test_polar_webhook_dedupes_repeated_delivery_and_activates_plus(api, monkeypatch):
+    raw = json.dumps({"type": "order.paid", "id": "evt_pol_plus_1", "data": {"id": "order_pol_plus_1", "status": "paid", "metadata": {"kya_id": "kya_polar_plus", "tier": "plus"}}}).encode()
+    headers = _polar_signed_headers(monkeypatch, raw=raw, webhook_id="wh_pol_plus_1")
+    r1 = api.post("/webhooks/polar", content=raw, headers=headers)
+    r2 = api.post("/webhooks/polar", content=raw, headers=headers)
+    assert r1.status_code == 202
+    assert r2.status_code == 202
+    j1 = r1.json()
+    j2 = r2.json()
+    assert j1.get("ok") is True
+    assert j2.get("duplicate") is True
+    # Tier activation should be applied (same helper as cashfree path).
+    assert j1.get("tier") == "plus"
+
+
+def test_polar_webhook_activates_pro_enterprise_and_meter(api, monkeypatch):
+    # pro
+    raw_pro = json.dumps({"type": "subscription.active", "id": "evt_pol_pro_1", "data": {"id": "sub_pol_pro_1", "status": "active", "metadata": {"kya_id": "kya_polar_pro", "tier": "pro"}}}).encode()
+    rp = api.post("/webhooks/polar", content=raw_pro, headers=_polar_signed_headers(monkeypatch, raw=raw_pro, webhook_id="wh_pol_pro_1"))
+    assert rp.status_code == 202 and rp.json().get("tier") == "pro"
+
+    # enterprise
+    raw_ent = json.dumps({"type": "subscription.updated", "id": "evt_pol_ent_1", "data": {"id": "sub_pol_ent_1", "status": "active", "metadata": {"kya_id": "kya_polar_ent", "tier": "enterprise"}}}).encode()
+    re = api.post("/webhooks/polar", content=raw_ent, headers=_polar_signed_headers(monkeypatch, raw=raw_ent, webhook_id="wh_pol_ent_1"))
+    assert re.status_code == 202 and re.json().get("tier") == "enterprise"
+
+    # meter settlement
+    raw_meter = json.dumps({"type": "order.paid", "id": "evt_pol_meter_1", "data": {"id": "ord_pol_meter_1", "status": "paid", "amount": 1000, "currency": "USD", "metadata": {"kya_id": "kya_polar_meter", "tier": "meter_settlement"}}}).encode()
+    rm = api.post("/webhooks/polar", content=raw_meter, headers=_polar_signed_headers(monkeypatch, raw=raw_meter, webhook_id="wh_pol_meter_1"))
+    assert rm.status_code == 202
+    jm = rm.json()
+    assert jm.get("tier") == "meter_settlement"
+    assert jm.get("purpose") == "meter_settlement"
