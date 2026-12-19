@@ -16723,14 +16723,55 @@ async def pay_create_order(request: Request) -> Response:
     if plan not in catalog:
         raise HTTPException(status_code=400, detail="Invalid plan.")
     item = catalog[plan]
+    def _usd_to_inr(usd: float) -> float:
+        try:
+            rate = float(os.environ.get("GRANT_USD_TO_INR_RATE", "90") or "90")
+        except Exception:
+            rate = 90.0
+        rate = max(1.0, min(rate, 500.0))
+        return round(float(usd) * rate, 2)
+
     try:
         res = _create_usd_checkout(plan=plan, kya_id=kya_id, email=email)
     except HTTPException:
         raise
     except Exception as e:
-        msg = str(e)[:220]
-        body = _pay_page(title=f"Grant {item['name']}", heading=f"Grant {item['name']} — ${int(item['usd'])}/mo", lines=[f"Cashfree status: <code>{html.escape(msg)}</code>", "No order was completed. You can retry safely."], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kya_id or 'kya_anon')}", action_label="Back to Checkout", back_href=f"{base}/pricing", back_label="Back to Pricing")
-        return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+        msg = str(e)
+        # Currency-safe fallback: USD international not enabled -> INR with configured FX rate.
+        if "order_currency" in msg.lower() or "currency not enabled" in msg.lower():
+            try:
+                from grant import cashfree as cf
+                kid = str(kya_id or "kya_anon").strip() or "kya_anon"
+                inr_amount = _usd_to_inr(float(item["usd"]))
+                order_id = f"sub_{plan}_{uuid.uuid4().hex[:18]}"
+                event_id = "evt_" + hashlib.sha256(f"{plan}|{kid}|{order_id}|inr".encode("utf-8")).hexdigest()[:24]
+                notes = {"org_id": kid, "kya_id": kid, "plan": plan, "cycle": "monthly", "purpose": f"subscription_{plan}", "event_id": event_id, "target_ref": plan, "email": str(email or "")[:200], "currency_fallback": "USD->INR", "usd_amount": str(item["usd"])}
+                res = cf.create_payment_order(
+                    order_id=order_id,
+                    amount=inr_amount,
+                    currency="INR",
+                    purpose=f"Grant {item['name']} ({int(item['usd'])} USD/mo)",
+                    customer_id=kid,
+                    customer_email=str(email or "").strip() or None,
+                    return_url=f"{base}/account?checkout=returned&plan={plan}&kya_id={quote_plus(kid)}",
+                    notify_url=f"{base}/v1/billing/webhook",
+                    notes=notes,
+                    env=os.environ,
+                    public_base_url=base,
+                )
+                res["plan"] = plan
+                res["kya_id"] = kid
+                res["amount_usd"] = item["usd"]
+                res["amount_inr"] = inr_amount
+                res["event_id"] = event_id
+            except Exception as e2:
+                msg2 = str(e2)[:220]
+                body = _pay_page(title=f"Grant {item['name']}", heading=f"Grant {item['name']} — ${int(item['usd'])}/mo", lines=[f"Cashfree status: <code>{html.escape(msg2)}</code>", "No order was completed. You can retry safely."], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kya_id or 'kya_anon')}", action_label="Back to Checkout", back_href=f"{base}/pricing", back_label="Back to Pricing")
+                return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+        else:
+            msg = msg[:220]
+            body = _pay_page(title=f"Grant {item['name']}", heading=f"Grant {item['name']} — ${int(item['usd'])}/mo", lines=[f"Cashfree status: <code>{html.escape(msg)}</code>", "No order was completed. You can retry safely."], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kya_id or 'kya_anon')}", action_label="Back to Checkout", back_href=f"{base}/pricing", back_label="Back to Pricing")
+            return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
     session_id = str(res.get("payment_session_id") or "").strip()
     lines = [f"Plan: <strong>{item['name']} (${int(item['usd'])}/mo)</strong>", f"KYA: <code>{html.escape(str(res.get('kya_id') or kya_id))}</code>", item["desc"]]
     if email:
