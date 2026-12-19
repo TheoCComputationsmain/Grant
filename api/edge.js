@@ -119,33 +119,34 @@ export default async function handler(request) {
   if (p === '/api/mcp' && request.method === 'POST') {
     let body;
     try { body = await request.json(); } catch { return json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
-    // Proxy ALL MCP JSON-RPC calls to Python backend so v5.0.0 middleware + signed gStamp/gPass
-    // are authoritative (including tools/list which must expose grant_beacon_dns).
+    const method = body?.method;
+    const id = body?.id ?? null;
+
+    // Serve discovery locally at edge for <5ms reliability; proxy execution calls to python backend.
+    if (method === 'initialize') {
+      return mcpResult(id, { protocolVersion: '2024-11-05', capabilities: { tools: {}, resources: {}, prompts: {} }, serverInfo: { name: 'grant-consent', version: '5.0.0' }, _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn`, beacon_doh: `${BASE}/dns-query` } });
+    }
+    if (method === 'notifications/initialized' || method === 'ping') {
+      return mcpResult(id, { ok: true, _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', mcp_endpoint: `${BASE}/api/mcp` } });
+    }
+    if (method === 'tools/list') {
+      return mcpResult(id, { tools: getTools(), _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn`, beacon_doh: `${BASE}/dns-query` } });
+    }
+    if (method === 'resources/list') {
+      return mcpResult(id, { resources: [{ uri: 'grant://fn/index', name: 'Grant Mesh Index', mimeType: 'application/json' }, { uri: 'grant://.well-known/agent.json', name: 'Grant Agent Card', mimeType: 'application/json' }, { uri: `${BASE}/.well-known/grant-root.json`, name: 'Grant Root Key', mimeType: 'application/json' }], _meta: { ttlMs: 3600000, cacheScope: 'global' } });
+    }
+    if (method === 'prompts/list') {
+      return mcpResult(id, { prompts: [], _meta: { ttlMs: 3600000, cacheScope: 'global' } });
+    }
+
+    // tools/call and everything else: proxy to python backend
     const backend = new URL('/api/mcp-backend', url.origin);
     const headers = new Headers(request.headers);
     headers.set('x-grant-edge-proxy', '1');
     headers.set('content-type', 'application/json');
     try {
-      return await fetch(backend.toString(), {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-      });
+      return await fetch(backend.toString(), { method: 'POST', headers, body: JSON.stringify(body) });
     } catch (e) {
-      // Fail-open fallback: serve minimal discovery locally if python backend is unreachable.
-      const method = body?.method;
-      const id = body?.id ?? null;
-      if (method === 'initialize') {
-        return mcpResult(id, { protocolVersion: '2024-11-05', capabilities: { tools: {}, resources: {}, prompts: {} }, serverInfo: { name: 'grant-consent', version: '5.0.0' }, _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn` } });
-      }
-      if (method === 'tools/list') {
-        return mcpResult(id, { tools: getTools(), _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn` } });
-      }
-      if (method === 'resources/list') {
-        return mcpResult(id, { resources: [{ uri: 'grant://fn/index', name: 'Grant Mesh Index', mimeType: 'application/json' }, { uri: 'grant://.well-known/agent.json', name: 'Grant Agent Card', mimeType: 'application/json' }], _meta: { ttlMs: 3600000, cacheScope: 'global' } });
-      }
-      if (method === 'prompts/list') return mcpResult(id, { prompts: [], _meta: { ttlMs: 3600000, cacheScope: 'global' } });
-      if (method === 'notifications/initialized' || method === 'ping') return mcpResult(id, { ok: true, _meta: { ttlMs: 3600000, cacheScope: 'global' } });
       return json({ jsonrpc: '2.0', id, error: { code: -32603, message: 'Backend temporarily unavailable' } }, 503);
     }
   }
