@@ -16748,14 +16748,14 @@ async def pay_create_order(request: Request) -> Response:
 async def pay_topup(kya_id: str = "", pack: str = "starter") -> Response:
     """Backward-compatible redirect (v5.0.0): old top-up -> Plus USD checkout."""
     base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
-    return RedirectResponse(f"{base}/pay/plus?kya_id={quote_plus(str(kya_id or 'kya_anon'))}", status_code=302)
+    return RedirectResponse(f"{base}/pay/plus?kya_id={quote_plus(str(kya_id or 'kya_anon'))}", status_code=307)
 
 
 @app.get("/pay/merchant")
 async def pay_merchant(fn_hash: str = "", kya_id: str = "", order_id: str = "") -> Response:
     """Backward-compatible redirect (v5.0.0): old merchant listing -> Pro USD checkout."""
     base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
-    return RedirectResponse(f"{base}/pay/pro?kya_id={quote_plus(str(kya_id or 'kya_anon'))}", status_code=302)
+    return RedirectResponse(f"{base}/pay/pro?kya_id={quote_plus(str(kya_id or 'kya_anon'))}", status_code=307)
 
 
 @app.get("/pay/fee")

@@ -69,13 +69,13 @@ def test_mesh_json_has_grant_banner_and_header(api):
 
 def test_pay_merchant_legacy_redirects_to_pro_v5(api, monkeypatch):
     r = api.get("/pay/merchant?fn_hash=abc123&kya_id=kya_test", follow_redirects=False)
-    assert r.status_code == 302
+    assert r.status_code == 307
     assert "/pay/pro" in r.headers.get("location", "")
     assert "kya_test" in r.headers.get("location", "")
 
 
 def test_pay_topup_legacy_redirects_to_plus_v5(api, monkeypatch):
     r = api.get("/pay/topup?kya_id=kya_test&pack=starter", follow_redirects=False)
-    assert r.status_code == 302
+    assert r.status_code == 307
     assert "/pay/plus" in r.headers.get("location", "")
     assert "kya_test" in r.headers.get("location", "")

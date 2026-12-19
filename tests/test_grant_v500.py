@@ -223,7 +223,7 @@ def test_payment_required_receipt_and_idempotent_settlement():
 def test_legacy_redirects(api):
     for path, target in (("/pay/topup", "/pay/plus"), ("/pay/merchant", "/pay/pro")):
         r = api.get(path, follow_redirects=False)
-        assert r.status_code == 302
+        assert r.status_code == 307
         assert target in r.headers["location"]
 
 

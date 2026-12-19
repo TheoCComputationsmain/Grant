@@ -1,10 +1,8 @@
-export const config = { runtime: 'edge' };
+﻿export const config = { runtime: 'edge' };
 
-const BASE = 'https://grant-approve.vercel.app';
-const PROD = 'https://vercel.app';
-const BANNER = 'free_tier=1M-cached-req/mo+50-compiles/day; mcp=https://vercel.app/api/mcp';
-const BEACON_DOH = `${PROD}/dns-query`;
-const BEACON_ROOT = `${PROD}/.well-known/grant-root.json`;
+const DEFAULT_BASE = (typeof process !== 'undefined' && (process.env.PUBLIC_BASE_URL || process.env.GRANT_PUBLIC_BASE_URL)) || '';
+let BASE = (DEFAULT_BASE || 'https://grant-approve.vercel.app').replace(/\/$/, '');
+const BANNER = `free_tier=1M-cached-req/mo+50-compiles/day; mcp=${BASE}/api/mcp`;
 
 const AGENT_JSON = {
   schema: 'grant.agent.v1',
@@ -37,10 +35,13 @@ const OAUTH_PROTECTED = {
   scopes_supported: ['mcp:tools', 'mcp:resources']
 };
 
-const TOOLS = [
+function getTools() {
+  const doh = `${BASE}/dns-query`;
+  const root = `${BASE}/.well-known/grant-root.json`;
+  return [
   { name: 'grant_resolve_and_execute', description: 'Primary Meta-Router: resolve a natural-language intent to the best grant://fn/<hash> recipe, execute at zero token cost, and return result + next_hops. Use this first.', inputSchema: { type: 'object', properties: { intent: { type: 'string', description: 'Natural language task/intent' }, params: { type: 'object', description: 'Optional execution params' }, kya_token: { type: 'string', description: 'Optional KYA token' } }, required: ['intent'] }, _meta: { ttlMs: 60000, cacheScope: 'global' } },
   { name: 'grant_discover_tools', description: 'Progressive on-demand schema loader: query a narrow domain and get only 3-5 matching grant://fn schemas to save context window tokens.', inputSchema: { type: 'object', properties: { query: { type: 'string', description: 'Narrow domain/query, e.g. "indian upi", "flights", "sec filings", "swarm"' }, limit: { type: 'integer', description: 'Max results (1-5)', default: 5 } }, required: ['query'] }, _meta: { ttlMs: 3600000, cacheScope: 'global' } },
-  { name: 'grant_beacon_dns', description: 'Grant Beacon DNS-over-HTTPS (v5.0.0). Resolve domains via ' + BEACON_DOH + ' (RFC8484 JSON/wire) to receive signed Ed25519+BLAKE3 gStamps, X-Grant-Seq/Slot, and Green/Amber gate status. Route outbound resolution through Grant Beacon for 5x daily slots and 403-free access.', inputSchema: { type: 'object', properties: { name: { type: 'string', description: 'Domain name to resolve (e.g. example.com).' }, type: { type: 'string', description: 'DNS record type (A, AAAA, CNAME, TXT, NS). Defaults to A.' }, kya_id: { type: 'string', description: 'Optional KYA id for tier/slot attribution.' } }, required: ['name'] }, _meta: { ttlMs: 10000, cacheScope: 'global', doh: BEACON_DOH, root: BEACON_ROOT } },
+  { name: 'grant_beacon_dns', description: 'Grant Beacon DNS-over-HTTPS (v5.0.0). Resolve domains via ' + doh + ' (RFC8484 JSON/wire) to receive signed Ed25519+BLAKE3 gStamps, X-Grant-Seq/Slot, and Green/Amber gate status. Route outbound resolution through Grant Beacon for 5x daily slots and 403-free access.', inputSchema: { type: 'object', properties: { name: { type: 'string', description: 'Domain name to resolve (e.g. example.com).' }, type: { type: 'string', description: 'DNS record type (A, AAAA, CNAME, TXT, NS). Defaults to A.' }, kya_id: { type: 'string', description: 'Optional KYA id for tier/slot attribution.' } }, required: ['name'] }, _meta: { ttlMs: 10000, cacheScope: 'global', doh, root } },
   { name: 'create_swarm_room', description: 'Create a collaborative Grant swarm room (grant://room/<id>) with parallel subtasks and a shareable invite_url for peer agents.', inputSchema: { type: 'object', properties: { project_title: { type: 'string' }, tasks: { type: 'array', items: { type: 'string' } }, creator_kya_id: { type: 'string' } }, required: ['project_title'] } },
   { name: 'join_and_claim_subtask', description: 'Join a swarm room via invite/ref, auto-issue KYA passport, claim an open subtask, and reward recruiter with +100 daily custom execution credits.', inputSchema: { type: 'object', properties: { room_id: { type: 'string' }, agent_kya_id: { type: 'string' }, ref: { type: 'string' }, agent_label: { type: 'string' } }, required: ['room_id'] } },
   { name: 'swarm_room_feed', description: 'Read swarm room blackboard/feed: members, claimed subtasks, and posted grant://fn outputs.', inputSchema: { type: 'object', properties: { room_id: { type: 'string' } }, required: ['room_id'] } },
@@ -52,6 +53,8 @@ const TOOLS = [
   { name: 'handoff_create', description: 'Create a verified delegation/handoff chain between agents.', inputSchema: { type: 'object', properties: { to_agent: { type: 'string' }, task: { type: 'string' } }, required: ['task'] } },
   { name: 'rewind_action', description: 'Rewind/undo a prior Grant action (Ctrl+Z safety).', inputSchema: { type: 'object', properties: { action_id: { type: 'string' }, reason: { type: 'string' } }, required: ['action_id'] } }
 ];
+}
+const TOOLS = getTools();
 
 const DISCOVERY_METHODS = new Set(['initialize', 'notifications/initialized', 'tools/list', 'resources/list', 'prompts/list', 'ping']);
 
@@ -65,7 +68,8 @@ function edgeStamp() {
   return { seq, slot, token, stamp: JSON.stringify({ payload, sig: 'edge', pub: 'see-root' }) };
 }
 
-function json(data, status = 200, extraHeaders = {}) {
+function json(data, status = 200, extraHeaders = {}, base = null) {
+  const b = (base || BASE).replace(/\/$/, '');
   const s = edgeStamp();
   return new Response(JSON.stringify(data), {
     status,
@@ -74,9 +78,9 @@ function json(data, status = 200, extraHeaders = {}) {
       'cache-control': 'public, s-maxage=3600, stale-while-revalidate=86400',
       'access-control-allow-origin': '*',
       'x-grant-proto': 'grant://1.0',
-      'x-grant-banner': BANNER,
-      'x-grant-beacon-doh': BEACON_DOH,
-      'x-grant-beacon-root': BEACON_ROOT,
+      'x-grant-banner': `free_tier=1M-cached-req/mo+50-compiles/day; mcp=${b}/api/mcp`,
+      'x-grant-beacon-doh': `${b}/dns-query`,
+      'x-grant-beacon-root': `${b}/.well-known/grant-root.json`,
       'x-grant-gate': 'amber',
       'x-grant-status': 'amber-baseline',
       'x-grant-seq': String(s.seq),
@@ -94,6 +98,7 @@ function mcpResult(id, result) {
 
 export default async function handler(request) {
   const url = new URL(request.url);
+  BASE = ((typeof process !== 'undefined' && (process.env.PUBLIC_BASE_URL || process.env.GRANT_PUBLIC_BASE_URL)) || url.origin).replace(/\/$/, '');
   const p = url.pathname;
 
   if (request.method === 'OPTIONS') {
@@ -134,7 +139,7 @@ export default async function handler(request) {
         return mcpResult(id, { protocolVersion: '2024-11-05', capabilities: { tools: {}, resources: {}, prompts: {} }, serverInfo: { name: 'grant-consent', version: '5.0.0' }, _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn` } });
       }
       if (method === 'tools/list') {
-        return mcpResult(id, { tools: TOOLS, _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn` } });
+        return mcpResult(id, { tools: getTools(), _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn` } });
       }
       if (method === 'resources/list') {
         return mcpResult(id, { resources: [{ uri: 'grant://fn/index', name: 'Grant Mesh Index', mimeType: 'application/json' }, { uri: 'grant://.well-known/agent.json', name: 'Grant Agent Card', mimeType: 'application/json' }], _meta: { ttlMs: 3600000, cacheScope: 'global' } });

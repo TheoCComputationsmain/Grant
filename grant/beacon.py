@@ -11,8 +11,28 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 import httpx
-from blake3 import blake3
-from nacl.signing import SigningKey, VerifyKey
+
+try:
+    from blake3 import blake3 as _blake3
+except Exception:  # pragma: no cover - fallback when wheel unavailable
+    _blake3 = None
+
+try:
+    from nacl.signing import SigningKey as _SigningKey, VerifyKey as _VerifyKey
+except Exception:  # pragma: no cover
+    _SigningKey = None
+    _VerifyKey = None
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey as _Ed25519PrivateKey,
+        Ed25519PublicKey as _Ed25519PublicKey,
+    )
+    from cryptography.hazmat.primitives import serialization as _serialization
+except Exception:  # pragma: no cover
+    _Ed25519PrivateKey = None
+    _Ed25519PublicKey = None
+    _serialization = None
 
 DEFAULT_TTL = 10
 VERIFIED_TTL = 5
@@ -64,6 +84,11 @@ def url_host(url: str) -> str:
         return ""
 
 
+def _is_prod_env() -> bool:
+    env = (os.environ.get("VERCEL_ENV") or os.environ.get("ENV") or os.environ.get("APP_ENV") or "").strip().lower()
+    return env in {"production", "prod"}
+
+
 def _signing_seed() -> bytes:
     raw = (os.environ.get("GRANT_BEACON_SIGNING_KEY") or os.environ.get("GRANT_ROOT_PRIVATE_KEY") or "").strip()
     if raw:
@@ -74,16 +99,56 @@ def _signing_seed() -> bytes:
         except Exception:
             pass
         return hashlib.sha256(raw.encode("utf-8")).digest()
+    # Safety gate: deterministic fallback ONLY in explicit test/development.
+    # Production fails loudly (no predictable seed) to prevent token forgery.
+    env = (os.environ.get("VERCEL_ENV") or os.environ.get("ENV") or os.environ.get("APP_ENV") or "").strip().lower()
+    if env in {"production", "prod"}:
+        raise RuntimeError("GRANT_ROOT_PRIVATE_KEY (or GRANT_BEACON_SIGNING_KEY) is required in production")
     anchor = (os.environ.get("GRANT_ID_SECRET") or "grant-beacon-v5-public-root").strip()
     return hashlib.sha256(("grant-beacon-ed25519:" + anchor).encode("utf-8")).digest()
 
 
-def _signing_key() -> SigningKey:
-    return SigningKey(_signing_seed())
+class _KeyPair:
+    def __init__(self, seed: bytes):
+        self.seed = seed
+        if _SigningKey is not None:
+            self._sk = _SigningKey(seed)
+            self._vk = self._sk.verify_key
+            self._mode = "nacl"
+        elif _Ed25519PrivateKey is not None:
+            self._sk = _Ed25519PrivateKey.from_private_bytes(seed)
+            self._vk = self._sk.public_key()
+            self._mode = "cryptography"
+        else:
+            raise RuntimeError("Ed25519 signing backend unavailable (install pynacl or cryptography)")
+
+    def public_bytes(self) -> bytes:
+        if self._mode == "nacl":
+            return bytes(self._vk.encode())
+        return self._vk.public_bytes(encoding=_serialization.Encoding.Raw, format=_serialization.PublicFormat.Raw)
+
+    def sign(self, msg: bytes) -> bytes:
+        if self._mode == "nacl":
+            return bytes(self._sk.sign(msg).signature)
+        return self._sk.sign(msg)
+
+    def verify(self, msg: bytes, sig: bytes) -> bool:
+        try:
+            if self._mode == "nacl":
+                _VerifyKey(self.public_bytes()).verify(msg, sig)
+                return True
+            self._vk.verify(sig, msg)
+            return True
+        except Exception:
+            return False
+
+
+def _signing_key() -> _KeyPair:
+    return _KeyPair(_signing_seed())
 
 
 def public_key_hex() -> str:
-    return _signing_key().verify_key.encode().hex()
+    return _signing_key().public_bytes().hex()
 
 
 def _b64u(data: bytes) -> str:
@@ -95,7 +160,10 @@ def _canon(obj: Mapping[str, Any]) -> bytes:
 
 
 def blake3_hex(data: bytes) -> str:
-    return blake3(data).hexdigest()
+    if _blake3 is not None:
+        return _blake3(data).hexdigest()
+    # Fallback: BLAKE2b-256 (deterministic, same API shape) when blake3 wheel unavailable.
+    return hashlib.blake2b(data, digest_size=32).hexdigest()
 
 
 def _normalize_name(name: str) -> str:
@@ -211,7 +279,7 @@ def issue_gpass(*, kya_id: str, tier: str, seq: int, slot: str, name: str, statu
         "commitment": domain_commitment(name, kya_id, seq, slot),
     }
     msg = _canon(payload)
-    sig = _signing_key().sign(msg).signature
+    sig = _signing_key().sign(msg)
     token = _b64u(msg) + "." + _b64u(sig)
     return {"token": token, "commitment": str(payload["commitment"])}
 
@@ -224,7 +292,7 @@ def build_stamp(*, kya_id: str, tier: str, seq: int, slot: str, name: str, statu
         "iat": now, "exp": now + 300, "commitment": domain_commitment(name, kya_id, seq, slot),
     }
     msg = _canon(payload)
-    sig = _signing_key().sign(msg).signature
+    sig = _signing_key().sign(msg)
     return {"payload": payload, "sig": _b64u(sig), "pub": public_key_hex()}
 
 
@@ -238,7 +306,12 @@ def verify_stamp(stamp: Mapping[str, Any], *, public_key: str | None = None) -> 
         msg = _canon(payload)
         sig_b = base64.urlsafe_b64decode(sig + "=" * (-len(sig) % 4))
         pub_b = bytes.fromhex(pub)
-        VerifyKey(pub_b).verify(msg, sig_b)
+        if _VerifyKey is not None:
+            _VerifyKey(pub_b).verify(msg, sig_b)
+        elif _Ed25519PublicKey is not None:
+            _Ed25519PublicKey.from_public_bytes(pub_b).verify(sig_b, msg)
+        else:
+            return False
         expected = domain_commitment(str(payload.get("domain") or ""), str(payload.get("kya_id") or ""), int(payload.get("seq") or 0), str(payload.get("slot") or ""))
         return expected == str(payload.get("commitment") or "")
     except Exception:
