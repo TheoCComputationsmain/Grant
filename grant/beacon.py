@@ -371,6 +371,16 @@ def _upstream_json(name: str, qtype: str) -> dict[str, Any] | None:
     return None
 
 
+def _upstream_json_status(name: str, qtype: str) -> tuple[dict[str, Any] | None, str]:
+    cached = _cache_get(name, qtype)
+    if cached is not None:
+        return cached, "hit"
+    res = _upstream_json(name, qtype)  # monkeypatch-friendly wrapper
+    if res is None:
+        return None, "fallback"
+    return res, "miss"
+
+
 def _encode_name(name: str) -> bytes:
     out = b""
     n = _normalize_name(name)
@@ -487,11 +497,13 @@ def build_wire_response(query_buf: bytes, *, answers: list[dict[str, Any]], stat
     return header + question + body
 
 
-def resolve(*, name: str, qtype: str = "A", kya_id: str = "anon", ip: str = "", tier: str = "free", user_agent: str = "", path_hint: str = "/dns-query") -> dict[str, Any]:
-    n = _normalize_name(name)
+def resolve_with_beacon(hostname: str, qtype: str = "A", kya_id: str | None = None, tier: str = "free", client_ip: str | None = None, *, user_agent: str = "", path_hint: str = "/dns-query") -> dict[str, Any]:
+    """Shared in-process resolver for /dns-query and /api/mcp (no DB, no self-HTTP)."""
+    n = _normalize_name(hostname)
     qt = _qtype_name(qtype)
     kid = (kya_id or "anon").strip() or "anon"
     eff_tier = str(tier or "free").strip().lower() or "free"
+    ip = str(client_ip or "").strip()
     key = _client_key(kid, ip)
     count = _resolution_count(key)
     seq, slot, minute_count = _mint_seq_and_window(eff_tier)
@@ -510,9 +522,9 @@ def resolve(*, name: str, qtype: str = "A", kya_id: str = "anon", ip: str = "", 
         gpass = issue_gpass(kya_id=kid, tier=eff_tier, seq=seq, slot=slot, name=n, status="red")
         headers = {"X-Grant-Stamp": json.dumps(stamp, separators=(",", ":")), "X-Grant-Pass": gpass["token"], "X-Grant-Seq": str(seq), "X-Grant-Slot": slot, "X-Grant-Gate": "red", "X-Grant-Status": "blocked"}
         json_body = {"Status": 3, "Comment": "Grant Gate: blocked", "Question": [{"name": n, "type": _qtype_int(qt)}], "Answer": []}
-        return {"ok": False, "gate": "red", "status": "blocked", "ttl": ttl, "seq": seq, "slot": slot, "stamp": stamp, "gpass": gpass, "headers": headers, "json": json_body, "name": n, "qtype": qt, "upgrade_url": upgrade_url}
+        return {"ok": False, "gate": "red", "status": "blocked", "cache": "policy", "ttl": ttl, "seq": seq, "slot": slot, "stamp": stamp, "gpass": gpass, "headers": headers, "json": json_body, "name": n, "qtype": qt, "upgrade_url": upgrade_url}
 
-    upstream = _upstream_json(n, qt)
+    upstream, cache_status = _upstream_json_status(n, qt)
     answers: list[dict[str, Any]] = []
     rcode = 0
     if isinstance(upstream, dict):
@@ -550,4 +562,9 @@ def resolve(*, name: str, qtype: str = "A", kya_id: str = "anon", ip: str = "", 
         "Comment": f"Grant Beacon v5.0.0 ({grant_status})",
         "Grant": {"gate": gate, "status": grant_status, "seq": seq, "slot": slot, "ttl": ttl, "upgrade_url": upgrade_url if status == "amber-capped" else None, "root": f"{base}/.well-known/grant-root.json"},
     }
-    return {"ok": True, "gate": gate, "status": grant_status, "ttl": ttl, "seq": seq, "slot": slot, "stamp": stamp, "gpass": gpass, "headers": headers, "json": json_body, "name": n, "qtype": qt, "upgrade_url": upgrade_url, "count": count}
+    return {"ok": True, "gate": gate, "status": grant_status, "cache": cache_status, "ttl": ttl, "seq": seq, "slot": slot, "stamp": stamp, "gpass": gpass, "headers": headers, "json": json_body, "name": n, "qtype": qt, "upgrade_url": upgrade_url, "count": count}
+
+
+def resolve(*, name: str, qtype: str = "A", kya_id: str = "anon", ip: str = "", tier: str = "free", user_agent: str = "", path_hint: str = "/dns-query") -> dict[str, Any]:
+    # Backward-compatible wrapper (used by /dns-query and existing tests).
+    return resolve_with_beacon(name, qtype=qtype, kya_id=kya_id, tier=tier, client_ip=ip, user_agent=user_agent, path_hint=path_hint)

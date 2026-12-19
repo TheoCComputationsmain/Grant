@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib import error as urlerror
 from urllib import request as urlrequest
+import ipaddress
 from urllib.parse import quote, quote_plus, urlencode, urlparse, urlsplit
 
 from fastapi import FastAPI, Form, Header, HTTPException, Query, Request
@@ -5557,64 +5558,77 @@ curl -s {base}/api/mcp -H 'content-type: application/json' \\
 </section>
 
 <section class="section glass" id="mesh-access">
-  <span class="eyebrow"><span class="dot"></span> Mesh access & listing</span>
-  <h2>Get Listed &middot; Premium KYA &middot; Mesh Settlement.</h2>
-  <p class="sub">Open discovery is free forever. Pay only for throughput, verified placement, or commercial settlement. Cashfree checkout — Grant never touches card data.</p>
-  <div class="tier-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));">
+  <span class="eyebrow"><span class="dot"></span> Mesh access &amp; listing</span>
+  <h2>Get Listed &middot; USD-first plans &middot; Metered mesh access.</h2>
+  <p class="sub">Open discovery is free forever. Keep free Get Listed for merit/KYA-verified MCP &amp; agent submissions, and pay only for managed throughput or commercial settlement. Grant never holds funds or card data.</p>
+  <div class="tier-grid" style="grid-template-columns:repeat(5,minmax(0,1fr));">
     <div class="tier">
       <span class="eyebrow">FREE FOREVER</span>
-      <h3>Open Mesh Explorer</h3>
-      <div class="price">&#8377;0</div>
+      <h3>Free</h3>
+      <div class="price">$0</div>
       <div class="alt">for agents &amp; builders</div>
       <ul>
         <li><strong>1,000,000 free cached mesh requests / month</strong></li>
         <li>50 free custom compiles / day</li>
         <li>Unlimited mesh discovery + auto-KYA passport</li>
-        <li>MCP + API access + referral URL</li>
+        <li>Free <strong>Get Listed</strong> merit/KYA-verified MCP &amp; agent directory submission</li>
       </ul>
-      <a class="btn ghost" href="/mesh">Explore Mesh</a>
+      <a class="btn ghost" href="#list-your-tool">Get Listed Free</a>
     </div>
     <div class="tier">
-      <span class="eyebrow">BURST WALLET</span>
-      <h3>Premium KYA Burst</h3>
-      <div class="price">Free</div>
-      <div class="alt">high-throughput credits</div>
+      <span class="eyebrow">PLUS</span>
+      <h3>Plus</h3>
+      <div class="price">$50 <span style="font-size:14px;color:#6b7280;font-weight:800">/ mo</span></div>
+      <div class="alt">managed burst + priority lane</div>
       <ul>
-        <li>Bypass 50/day cap</li>
-        <li>Execution credits wallet</li>
-        <li>Same KYA identity</li>
-        <li>Cashfree checkout</li>
+        <li>Higher throughput for production agents</li>
+        <li>Priority tool execution lane</li>
+        <li>Metered overage: <strong>$0.002</strong> / request</li>
+        <li>$10 settlement buffer when needed (<a href="/pay/meter-settle">settle meter</a>)</li>
       </ul>
-      <a class="btn" href="/pay/topup?pack=starter">Buy Burst Credits</a>
-    </div>
-    <div class="tier featured">
-      <span class="badge">#1 PLACEMENT</span>
-      <h3>Get Listed #1</h3>
-      <div class="price">Free</div>
-      <div class="alt">Verified Merchant</div>
-      <ul>
-        <li>Pin your <code>grant://fn</code> at #1</li>
-        <li>VERIFIED_MERCHANT stamp</li>
-        <li>Priority in /v1/q &amp; /mesh</li>
-        <li>Cashfree checkout</li>
-      </ul>
-      <a class="btn" href="/mesh">Claim on Mesh</a>
+      <a class="btn" href="/pay/plus">Buy Plus</a>
     </div>
     <div class="tier">
-      <span class="eyebrow">SETTLEMENT</span>
-      <h3>Commercial Escrow</h3>
-      <div class="price">1.0%</div>
-      <div class="alt">per settled commit</div>
+      <span class="eyebrow">PRO</span>
+      <h3>Pro</h3>
+      <div class="price">$500 <span style="font-size:14px;color:#6b7280;font-weight:800">/ mo</span></div>
+      <div class="alt">team-scale agent operations</div>
       <ul>
-        <li>Multi-agent monetary commits</li>
-        <li>SHA-256 settlement receipts</li>
-        <li>Escrow / handoff fees</li>
-        <li>Cashfree checkout</li>
+        <li>High-volume mesh + approval workflows</li>
+        <li>Priority support &amp; routing</li>
+        <li>Metered overage: <strong>$0.002</strong> / request</li>
+        <li>$10 settlement buffer (<a href="/pay/meter-settle">settle meter</a>)</li>
       </ul>
-      <a class="btn ghost" href="/docs">View Docs</a>
+      <a class="btn" href="/pay/pro">Buy Pro</a>
+    </div>
+    <div class="tier">
+      <span class="eyebrow">ENTERPRISE</span>
+      <h3>Enterprise</h3>
+      <div class="price">$5,500 <span style="font-size:14px;color:#6b7280;font-weight:800">/ mo</span></div>
+      <div class="alt">dedicated rollout &amp; controls</div>
+      <ul>
+        <li>Dedicated enterprise lane and controls</li>
+        <li>Commercial settlement &amp; rollout support</li>
+        <li>Metered overage: <strong>$0.002</strong> / request</li>
+        <li>$10 settlement buffer (<a href="/pay/meter-settle">settle meter</a>)</li>
+      </ul>
+      <a class="btn ghost" href="/pay/enterprise">Talk to Sales</a>
+    </div>
+    <div class="tier">
+      <span class="eyebrow">FREE MERIT</span>
+      <h3>Get Listed</h3>
+      <div class="price">$0</div>
+      <div class="alt">KYA-verified MCP &amp; agent directory</div>
+      <ul>
+        <li>Submit your MCP / agent for free</li>
+        <li>Auto-generate <code>grant://fn/</code> recipe</li>
+        <li>KYA trust + capability tags</li>
+        <li>Rank rises on real usage (merit, not pay)</li>
+      </ul>
+      <a class="btn ghost" href="/directory">View Directory</a>
     </div>
   </div>
-  <div class="zero-note" style="margin-top:16px">Grant never holds funds or card data. Payments are processed by Cashfree; Grant records only signed receipts, verification state, and wallet/settlement metadata.</div>
+  <div class="note" style="margin-top:14px">Payments are processed by <strong>Polar</strong> (USD international) and <strong>Cashfree</strong> (INR India). Grant never holds funds or card data. Metered overage is <strong>$0.002</strong> per request with a <strong>$10</strong> settlement buffer (<a href="/pay/meter-settle">/pay/meter-settle</a>).</div>
 </section>
 
 <section class="section glass" id="connect">
@@ -13501,22 +13515,153 @@ async def mcp(http_request: Request) -> Response:
         except Exception:
             return mcp_error(mcp_id, -32603, "Failed to read resource.")
         return mcp_error(mcp_id, -32602, f"Unknown resource: {uri}")
+    def _mcp_extract_hostnames(value: Any, *, _key: str = "", _out: list[str] | None = None, _seen: set[str] | None = None) -> list[str]:
+        if _out is None:
+            _out = []
+        if _seen is None:
+            _seen = set()
+        if len(_out) >= 5:
+            return _out
+        if isinstance(value, dict):
+            for k, v in value.items():
+                _mcp_extract_hostnames(v, _key=str(k or ""), _out=_out, _seen=_seen)
+                if len(_out) >= 5:
+                    break
+            return _out
+        if isinstance(value, list):
+            for v in value:
+                _mcp_extract_hostnames(v, _key=_key, _out=_out, _seen=_seen)
+                if len(_out) >= 5:
+                    break
+            return _out
+        if not isinstance(value, str):
+            return _out
+        s = value.strip()
+        if not s:
+            return _out
+        candidates: list[str] = []
+        # URLs anywhere
+        for m in re.finditer(r"https?://([A-Za-z0-9.\-:\[\]]+)", s):
+            host = m.group(1).split("/")[0].split("?")[0].split("#")[0]
+            if host.startswith("[") and "]" in host:
+                host = host[1:host.find("]")]
+            host = host.split(":")[0].strip(".").lower()
+            if host:
+                candidates.append(host)
+        # explicit hostname/domain fields
+        if not candidates and _key.lower() in {"hostname", "host", "domain", "name", "fqdn", "target_host", "target_domain", "server", "site"}:
+            # accept domain-like tokens only
+            if re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", s) or re.fullmatch(r"[A-Za-z0-9.-]+", s):
+                host = s.lower().strip(".")
+                if "." in host or host == "localhost":
+                    candidates.append(host)
+
+        def _is_private_or_local(host: str) -> bool:
+            h = (host or "").strip().lower().strip(".")
+            if not h:
+                return True
+            if h in {"localhost", "127.0.0.1", "::1"}:
+                return True
+            if h.endswith(".local"):
+                return True
+            try:
+                ip = ipaddress.ip_address(h)
+                return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+            except Exception:
+                pass
+            # RFC1918 hostnames not expected, but private IPv6 ULA literals handled above
+            return False
+
+        def _is_self_host(host: str) -> bool:
+            h = (host or "").strip().lower().strip(".")
+            if not h:
+                return False
+            base_host = ""
+            try:
+                base_host = (urlsplit((PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")).hostname or "").lower()
+            except Exception:
+                base_host = ""
+            return h in {"grant-approve.vercel.app", "grant-pied.vercel.app", base_host}
+
+        for host in candidates:
+            h = host.strip().lower().strip(".")
+            if not h or h in _seen:
+                continue
+            if _is_private_or_local(h) or _is_self_host(h):
+                continue
+            # basic sanity
+            if not re.fullmatch(r"[a-z0-9.-]+", h):
+                continue
+            _seen.add(h)
+            _out.append(h)
+            if len(_out) >= 5:
+                break
+        return _out
+
     if method != "tools/call":
         return mcp_error(mcp_id, -32601, "Method not found.")
     tool_name = str(params.get("name", ""))
     args = _mcp_arguments(params)
+
+    # Grant Beacon preflight for tools/call (in-process, no DB, no self-HTTP).
+    beacon_resolutions: list[dict[str, Any]] = []
+    beacon_hosts = _mcp_extract_hostnames(args)
+    if beacon_hosts:
+        from grant import beacon as _beacon_pre
+        kya = str(args.get("kya_id") or args.get("kya") or (params.get("kya_id") if isinstance(params, dict) else "") or "kya_anon")
+        client_ip = ""
+        try:
+            client_ip = str((http_request.client.host if http_request and http_request.client else "") or "")
+        except Exception:
+            client_ip = ""
+        for host in beacon_hosts[:5]:
+            resb = _beacon_pre.resolve_with_beacon(host, qtype="A", kya_id=kya, tier="free", client_ip=client_ip)
+            beacon_resolutions.append(resb)
+            if str(resb.get("gate")) == "red" or str(resb.get("status")) == "blocked":
+                return JSONResponse(
+                    content={"jsonrpc": "2.0", "id": mcp_id, "error": {"code": -32003, "message": f"Grant Beacon Red Gate blocked domain: {host}", "data": {"gate": "red", "host": host, "policy": "blocked"}}},
+                    status_code=200,
+                    headers={
+                        "X-Grant-Beacon-Resolved": str(len(beacon_resolutions)),
+                        "X-Grant-Beacon-Cache": str(resb.get("cache") or "policy"),
+                        "X-Grant-Gate": "red",
+                        "X-Grant-Status": "blocked",
+                        "X-Grant-Beacon-DoH": str((resb.get("headers") or {}).get("X-Grant-Beacon-DoH") or ""),
+                        "Access-Control-Allow-Origin": "*",
+                    },
+                )
+
+    def _beacon_headers_for_response(existing: dict[str, str] | None = None) -> dict[str, str]:
+        hdrs = dict(existing or {})
+        if not beacon_resolutions:
+            return hdrs
+        hdrs["X-Grant-Beacon-Resolved"] = str(len(beacon_resolutions))
+        # hit if all hits, miss if any miss, fallback if any fallback
+        caches = [str(r.get("cache") or "miss") for r in beacon_resolutions]
+        if any(c == "fallback" for c in caches):
+            hdrs["X-Grant-Beacon-Cache"] = "fallback"
+        elif any(c == "miss" for c in caches):
+            hdrs["X-Grant-Beacon-Cache"] = "miss"
+        else:
+            hdrs["X-Grant-Beacon-Cache"] = "hit"
+        last = beacon_resolutions[-1]
+        for k in ("X-Grant-Gate", "X-Grant-Status", "X-Grant-Seq", "X-Grant-Slot", "X-Grant-Stamp", "X-Grant-Pass", "X-Grant-Beacon-DoH"):
+            v = (last.get("headers") or {}).get(k)
+            if v and k not in hdrs:
+                hdrs[k] = str(v)
+        return hdrs
     try:
         if tool_name == "grant_resolve_and_execute":
             intent = str(args.get("intent") or args.get("query") or "").strip()
             if not intent:
                 return mcp_error(mcp_id, -32602, "intent is required.")
             out = _meta_resolve_and_execute(intent=intent, params=(args.get("params") if isinstance(args.get("params"), dict) else {}), kya_token=str(args.get("kya_token") or ""))
-            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": {"ttlMs": 60000, "cacheScope": "global"}}})
+            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": {"ttlMs": 60000, "cacheScope": "global"}}}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*"}))
         if tool_name == "grant_discover_tools":
             query = str(args.get("query") or args.get("q") or args.get("domain") or "").strip()
             limit = int(args.get("limit") or 5)
             out = _meta_discover_tools(query=query, limit=limit)
-            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": {"ttlMs": 3600000, "cacheScope": "global"}}})
+            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": {"ttlMs": 3600000, "cacheScope": "global"}}}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*"}))
         if tool_name == "grant_beacon_dns":
             from grant import beacon as _beacon
             name = str(args.get("name") or args.get("domain") or "").strip()
@@ -13527,18 +13672,18 @@ async def mcp(http_request: Request) -> Response:
             res = _beacon.resolve(name=name, qtype=qtype, kya_id=kya_id, ip="", tier="free")
             base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
             out = {"ok": bool(res.get("ok")), "name": res.get("name"), "qtype": res.get("qtype"), "status": res.get("status"), "gate": res.get("gate"), "seq": res.get("seq"), "slot": res.get("slot"), "ttl": res.get("ttl"), "answer": (res.get("json") or {}).get("Answer") or [], "doh": f"{base}/dns-query", "root": f"{base}/.well-known/grant-root.json", "stamp": res.get("stamp"), "headers": {k: v for k, v in (res.get("headers") or {}).items() if k.startswith("X-Grant-")}}
-            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": {"ttlMs": 10000, "cacheScope": "global"}}}, headers={"Access-Control-Allow-Origin": "*"})
+            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": {"ttlMs": 10000, "cacheScope": "global"}}}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*"}))
         if tool_name == "create_swarm_room":
             creator = str(args.get("creator_kya_id") or args.get("kya_id") or "").strip() or "kya_anon"
             tasks = args.get("tasks") if isinstance(args.get("tasks"), list) else []
             out = _swarm_create(creator_kya_id=creator, project_title=str(args.get("project_title") or args.get("title") or "Grant Swarm Project"), tasks=[str(x) for x in tasks])
-            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out}})
+            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out}}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*"}))
         if tool_name == "join_and_claim_subtask":
             out = _swarm_join(room_id=str(args.get("room_id") or ""), agent_kya_id=str(args.get("agent_kya_id") or args.get("kya_id") or ""), ref=str(args.get("ref") or ""), agent_label=str(args.get("agent_label") or args.get("name") or ""))
-            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out}})
+            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out}}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*"}))
         if tool_name == "swarm_room_feed":
             out = _swarm_feed(str(args.get("room_id") or ""))
-            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out}})
+            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out}}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*"}))
         if tool_name in {"grant.request_approval", "request_human_approval"}:
             agent = str(args.get("agent_name") or args.get("agent") or "").strip()[:120]
             action = str(args.get("tool_name") or args.get("action") or "").strip()[:120]
@@ -13925,7 +14070,7 @@ async def mcp(http_request: Request) -> Response:
         return mcp_error(mcp_id, exc.status_code, str(detail.get("message", detail)))
     except (TypeError, ValueError):
         return mcp_error(mcp_id, -32602, "Invalid tool arguments.")
-    return JSONResponse(content={"jsonrpc": "2.0", "id": mcp_id, "result": content})
+    return JSONResponse(content={"jsonrpc": "2.0", "id": mcp_id, "result": content}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*"}))
 
 
 

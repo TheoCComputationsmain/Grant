@@ -432,3 +432,173 @@ def test_polar_webhook_activates_pro_enterprise_and_meter(api, monkeypatch):
     jm = rm.json()
     assert jm.get("tier") == "meter_settlement"
     assert jm.get("purpose") == "meter_settlement"
+
+
+def test_mcp_tools_list_advertises_beacon_and_triggers_zero_upstream_dns(api, monkeypatch):
+    calls = {"n": 0}
+
+    def boom(*args, **kwargs):
+        calls["n"] += 1
+        raise AssertionError("upstream DNS should not be called for tools/list")
+
+    monkeypatch.setattr("grant.beacon._upstream_json_status", boom)
+    monkeypatch.setattr("grant.beacon._upstream_json", boom)
+
+    r = api.post("/api/mcp", json={"jsonrpc": "2.0", "id": "tl1", "method": "tools/list", "params": {}})
+    assert r.status_code == 200
+    j = r.json()
+    tools = j.get("result", {}).get("tools", [])
+    names = {t.get("name") for t in tools if isinstance(t, dict)}
+    assert "grant_beacon_dns" in names
+    assert calls["n"] == 0
+
+
+def test_mcp_tools_call_resolves_external_url_inprocess_and_warm_cache(api, monkeypatch):
+    import grant.beacon as beacon
+
+    upstream_calls = {"n": 0}
+    real = beacon._upstream_json_status
+
+    def fake_upstream(name, qtype):
+        cached = beacon._cache_get(name, qtype)
+        if cached is not None:
+            return cached, "hit"
+        upstream_calls["n"] += 1
+        n = str(name).lower().strip(".")
+        out = {"Status": 0, "Answer": [{"name": n, "type": 1, "TTL": 60, "data": "93.184.216.34"}]}
+        beacon._cache_put(name, qtype, out, 60)
+        return out, "miss"
+
+    monkeypatch.setattr(beacon, "_upstream_json_status", fake_upstream)
+    # prevent real HTTP by ensuring no httpx client is used; _upstream_json_status is the only upstream path
+    httpx_calls = {"n": 0}
+    try:
+        import httpx
+        real_client = httpx.Client
+        class GuardClient:
+            def __init__(self, *a, **k):
+                httpx_calls["n"] += 1
+                raise AssertionError("self-HTTP/upstream HTTP client must not be used by MCP preflight test")
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        monkeypatch.setattr(httpx, "Client", GuardClient)
+    except Exception:
+        pass
+
+    # clear cache for deterministic behavior
+    try:
+        beacon._CACHE.clear()
+    except Exception:
+        pass
+
+    body = {
+        "jsonrpc": "2.0",
+        "id": "tc1",
+        "method": "tools/call",
+        "params": {"name": "grant_discover_tools", "arguments": {"query": "check https://example.com/path for tools", "limit": 2}},
+    }
+    r1 = api.post("/api/mcp", json=body)
+    assert r1.status_code == 200
+    assert r1.headers.get("X-Grant-Beacon-Resolved") == "1"
+    assert r1.headers.get("X-Grant-Beacon-Cache") in {"miss", "hit", "fallback"}
+    j1 = r1.json()
+    assert j1.get("error") is None
+    assert (j1.get("result") or {}).get("structuredContent") is not None
+    assert upstream_calls["n"] == 1
+
+    # repeat call should be served from warm cache (no extra upstream call)
+    r2 = api.post("/api/mcp", json={**body, "id": "tc2"})
+    assert r2.status_code == 200
+    assert r2.headers.get("X-Grant-Beacon-Resolved") == "1"
+    assert r2.headers.get("X-Grant-Beacon-Cache") == "hit"
+    assert upstream_calls["n"] == 1
+
+
+def test_mcp_tools_call_red_gate_blocks_without_tool_execution(api, monkeypatch):
+    import grant.beacon as beacon
+
+    called = {"upstream": 0, "status_for": 0}
+
+    def fake_upstream(name, qtype):
+        called["upstream"] += 1
+        return ({"Status": 0, "Answer": []}, "miss")
+
+    def fake_status_for(name, tier, count):
+        called["status_for"] += 1
+        if "blocked.example" in str(name):
+            return "red", "blocked"
+        return "green", "ok"
+
+    monkeypatch.setattr(beacon, "_upstream_json_status", fake_upstream)
+    monkeypatch.setattr(beacon, "_status_for", fake_status_for)
+
+    body = {
+        "jsonrpc": "2.0",
+        "id": "tc_red",
+        "method": "tools/call",
+        "params": {"name": "grant_discover_tools", "arguments": {"query": "visit https://blocked.example now", "limit": 2}},
+    }
+    r = api.post("/api/mcp", json=body)
+    assert r.status_code == 200
+    j = r.json()
+    assert j.get("result") is None
+    err = j.get("error") or {}
+    assert err.get("code") == -32003
+    assert "red gate" in str(err.get("message", "")).lower()
+    assert r.headers.get("X-Grant-Gate") == "red"
+    assert r.headers.get("X-Grant-Beacon-Resolved") == "1"
+    # tool execution skipped: no structuredContent/result and no upstream DNS needed
+    assert called["upstream"] == 0
+
+
+def test_mcp_tools_call_caps_5_hosts_and_skips_loopback_and_self(api, monkeypatch):
+    import grant.beacon as beacon
+
+    seen = []
+
+    def fake_resolve(hostname, qtype="A", kya_id=None, tier="free", client_ip=None, **kw):
+        seen.append(str(hostname))
+        return {"ok": True, "gate": "green", "status": "ok", "cache": "hit", "seq": 1, "slot": "free:test", "ttl": 60,
+                "headers": {"X-Grant-Gate": "green", "X-Grant-Status": "ok", "X-Grant-Seq": "1", "X-Grant-Slot": "free:test", "X-Grant-Beacon-DoH": "https://grant-approve.vercel.app/dns-query"},
+                "json": {"Status": 0, "Answer": []}, "name": hostname, "qtype": "A"}
+
+    monkeypatch.setattr(beacon, "resolve_with_beacon", fake_resolve)
+
+    args = {
+        "query": " ".join([
+            "https://a1.example.com/x",
+            "https://a2.example.com/x",
+            "https://a3.example.com/x",
+            "https://a4.example.com/x",
+            "https://a5.example.com/x",
+            "https://a6.example.com/x",  # should be capped
+            "http://localhost:3000/local",
+            "http://127.0.0.1/secret",
+            "https://grant-approve.vercel.app/api/mcp",
+            "https://grant-pied.vercel.app/pay/plus",
+            "https://192.168.1.10/internal",
+            "https://10.0.0.5/internal",
+        ]),
+        "limit": 2,
+    }
+    r = api.post("/api/mcp", json={"jsonrpc": "2.0", "id": "cap1", "method": "tools/call", "params": {"name": "grant_discover_tools", "arguments": args}})
+    assert r.status_code == 200
+    j = r.json()
+    assert j.get("error") is None
+    assert seen == ["a1.example.com", "a2.example.com", "a3.example.com", "a4.example.com", "a5.example.com"]
+    assert r.headers.get("X-Grant-Beacon-Resolved") == "5"
+
+
+def test_homepage_shows_dual_rail_pricing_and_disclosure(api):
+    r = api.get("/")
+    assert r.status_code == 200
+    html = r.text
+    for token in ["$0", "$50", "$500", "$5,500", "/pay/plus", "/pay/pro", "/pay/enterprise", "/pay/meter-settle", "$0.002"]:
+        assert token in html
+    assert "Get Listed" in html
+    # Disclosure: Polar (USD international) and Cashfree (INR India)
+    assert "Polar" in html
+    assert "Cashfree" in html
+    assert "USD" in html
+    assert "INR" in html
+    assert "never holds funds or card data" in html.lower()
