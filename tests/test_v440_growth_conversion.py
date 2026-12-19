@@ -149,11 +149,14 @@ def test_cashfree_topup_and_merchant_wiring_uses_custom_link(api: TestClient, mo
 
     pr = api.get("/pay/topup", params={"kya_id": "kya_pay1", "pack": "starter"}, follow_redirects=False)
     assert pr.status_code in (302, 303, 307)
-    assert "cashfree.com" in (pr.headers.get("location") or "")
+    loc = pr.headers.get("location") or ""
+    assert "/pay/plus" in loc
+    assert "kya_pay1" in loc
 
     pm = api.get("/pay/merchant", params={"fn_hash": fn, "kya_id": "kya_merch1"}, follow_redirects=False)
     assert pm.status_code in (302, 303, 307)
-    assert "cashfree.com" in (pm.headers.get("location") or "")
+    assert "/pay/pro" in (pm.headers.get("location") or "")
+    assert "kya_merch1" in (pm.headers.get("location") or "")
 
 
 def test_mesh_shows_verified_merchant_cta(api: TestClient):
@@ -164,7 +167,10 @@ def test_mesh_shows_verified_merchant_cta(api: TestClient):
     assert r.status_code == 200
     body = r.text
     assert "Get Listed #1" in body
-    assert "4,999" in body
+    assert "4,999" not in body
+    assert "2,000" not in body
+    assert "$60" not in body
+    assert "$25" not in body
     assert f"/pay/merchant?fn_hash={fn}" in body
 
 

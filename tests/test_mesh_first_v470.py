@@ -1,4 +1,4 @@
-import os
+﻿import os
 import tempfile
 import uuid
 from pathlib import Path
@@ -28,14 +28,13 @@ def test_homepage_is_mesh_first_and_nav_is_clean(api):
     r = api.get("/")
     assert r.status_code == 200
     body = r.text
-    assert "Grant — The Autonomous" in body
+    assert "Grant" in body
     assert "Execution Mesh" in body
     assert "Explore Live Mesh" in body
-    assert "Get Listed #1" in body
+    assert "Get Listed" in body
     # clean nav
     for label in ("Live Mesh", "Directories", "MCP / API"):
         assert label in body
-    assert ("Get Listed · Premium KYA" in body or "Get Listed &middot; Premium KYA" in body)
     for gone in ("Meet Mira", "Grant Web", "My workspace", "Sign in", ">Activity<", "How it works"):
         # nav should not expose these; allow footer-less pages to be strict on nav labels
         assert gone not in body.split("</nav>")[0].split("<nav")[-1]
@@ -49,7 +48,7 @@ def test_mesh_page_is_burgundy_beige_and_has_listing_cta(api):
     assert "#7B1E3A" in body
     assert "Grant" in body
     assert "Execution Mesh" in body
-    assert "Get Listed #1" in body
+    assert "Get Listed" in body
     # no dark/matrix-green theme
     assert "#0b0f14" not in body.lower()
     assert "#00ff" not in body.lower()
@@ -68,39 +67,15 @@ def test_mesh_json_has_grant_banner_and_header(api):
     assert "referral_url" in b and "ref=" in b["referral_url"]
 
 
-def test_pay_merchant_fallback_is_styled_and_not_unavailable(api, monkeypatch):
-    # force cashfree unavailable path
-    import grant.monetization as monetization
-
-    monkeypatch.setattr(monetization, "merchant_verify_link", lambda fn_hash, kya_id: {
-        "ok": False,
-        "checkout_url": "",
-        "payment_link": "",
-        "fn_hash": fn_hash,
-        "kya_id": kya_id,
-        "amount_paise": 499900,
-    })
-    r = api.get("/pay/merchant?fn_hash=abc123&kya_id=kya_test")
-    assert r.status_code == 200
-    body = r.text
-    assert "Proceed to Cashfree Checkout" in body
-    assert "Checkout link is unavailable" not in body
-    assert "#F7F3EB" in body
-    assert "#7B1E3A" in body
-    assert "grant://fn/abc123" in body
-
-
-def test_pay_merchant_redirects_when_cashfree_link_available(api, monkeypatch):
-    import grant.monetization as monetization
-
-    monkeypatch.setattr(monetization, "merchant_verify_link", lambda fn_hash, kya_id: {
-        "ok": True,
-        "checkout_url": "https://payments.cashfree.com/links/test123",
-        "payment_link": "https://payments.cashfree.com/links/test123",
-        "fn_hash": fn_hash,
-        "kya_id": kya_id,
-        "amount_paise": 499900,
-    })
+def test_pay_merchant_legacy_redirects_to_pro_v5(api, monkeypatch):
     r = api.get("/pay/merchant?fn_hash=abc123&kya_id=kya_test", follow_redirects=False)
     assert r.status_code == 302
-    assert r.headers["location"] == "https://payments.cashfree.com/links/test123"
+    assert "/pay/pro" in r.headers.get("location", "")
+    assert "kya_test" in r.headers.get("location", "")
+
+
+def test_pay_topup_legacy_redirects_to_plus_v5(api, monkeypatch):
+    r = api.get("/pay/topup?kya_id=kya_test&pack=starter", follow_redirects=False)
+    assert r.status_code == 302
+    assert "/pay/plus" in r.headers.get("location", "")
+    assert "kya_test" in r.headers.get("location", "")

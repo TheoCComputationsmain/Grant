@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grant-mesh"
-version = "4.9.2"
+version = "5.0.0"
 description = "Zero-dependency stdio-to-HTTP MCP bridge for Grant"
 readme = "README.md"
 requires-python = ">=3.9"

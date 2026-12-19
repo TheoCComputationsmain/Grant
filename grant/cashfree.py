@@ -342,6 +342,7 @@ def create_payment_order(
     currency: str = "INR",
     purpose: str,
     customer_id: str,
+    customer_email: str = "",
     return_url: str = "",
     notify_url: str = "",
     notes: dict[str, Any] | None = None,
@@ -403,6 +404,9 @@ def create_payment_order(
         },
         "order_tags": order_tags,
     }
+    email = re.sub(r"\s+", "", str(customer_email or "").strip().lower())[:200]
+    if re.fullmatch(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", email):
+        body["customer_details"]["customer_email"] = email
     headers = {
         "content-type": "application/json",
         "accept": "application/json",

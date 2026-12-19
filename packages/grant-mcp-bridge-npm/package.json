@@ -1,6 +1,6 @@
 {
   "name": "@grant-mesh/mcp",
-  "version": "4.9.2",
+  "version": "5.0.0",
   "description": "Zero-dependency stdio-to-HTTP MCP bridge for Grant (https://grant-approve.vercel.app/api/mcp)",
   "license": "MIT",
   "type": "commonjs",

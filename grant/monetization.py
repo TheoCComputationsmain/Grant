@@ -528,8 +528,11 @@ def paid_event_from_payload(payload: Mapping[str, Any]) -> dict[str, Any] | None
     purpose_key = purpose_raw.replace("-", "_").replace(" ", "_")
     if purpose_key.startswith("topup"):
         purpose = "topup"
-    elif purpose_key in {"verified_merchant", "escrow_fee", "handoff_fee"}:
+    elif purpose_key in {"verified_merchant", "escrow_fee", "handoff_fee", "meter_settlement"}:
         purpose = purpose_key
+    elif purpose_key.startswith("subscription_"):
+        # handled by billing plan pipeline, not custom topup/merchant path
+        return None
     else:
         return None
 
@@ -690,7 +693,15 @@ def record_paid_event(*, event_id: str, cf_order_id: str = "", kya_id: str, targ
             except Exception:
                 pass
 
-    return {"ok": True, "event_id": eid, "purpose": purpose, "kya_id": kid, "target_ref": target_ref, "credited": bool(credit_res.get("credited")), "duplicate": bool(credit_res.get("duplicate"))}
+    meter_res = None
+    if purpose == "meter_settlement":
+        try:
+            from grant.toll import settle_meter
+            meter_res = settle_meter(kya_id=kid, tier=str((meta or {}).get('tier') or 'free'), event_id=eid, amount_usd=float((amount_paise or 0)) / 100.0 if str(currency or '').upper() != 'USD' else float((amount_paise or 0)) / 100.0)
+        except Exception:
+            meter_res = {"ok": False}
+
+    return {"ok": True, "event_id": eid, "purpose": purpose, "kya_id": kid, "target_ref": target_ref, "credited": bool(credit_res.get("credited")), "duplicate": bool(credit_res.get("duplicate")), "meter": meter_res}
 
 
 def merchant_verify_link(fn_hash: str, kya_id: str) -> dict[str, Any]:

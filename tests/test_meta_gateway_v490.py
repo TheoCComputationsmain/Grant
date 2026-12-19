@@ -103,7 +103,7 @@ def test_fn_detail_includes_next_hops_and_meta(api):
 def test_server_json_valid_and_has_packages():
     root = Path(__file__).resolve().parents[1]
     data = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert data["version"] == "4.9.2"
+    assert data["version"] == "5.0.0"
     assert data["name"] == "io.github.TheoCComputationsmain/grant-consent"
     # remotes
     remotes = data.get("remotes") or []
@@ -112,8 +112,8 @@ def test_server_json_valid_and_has_packages():
     pkgs = data.get("packages") or []
     npm = [p for p in pkgs if p.get("registryType") == "npm"]
     pypi = [p for p in pkgs if p.get("registryType") == "pypi"]
-    assert any(p.get("identifier") == "@grant-mesh/mcp" and p.get("version") == "4.9.2" for p in npm)
-    assert any(p.get("identifier") == "grant-mesh" and p.get("version") == "4.9.2" for p in pypi)
+    assert any(p.get("identifier") == "@grant-mesh/mcp" and p.get("version") == "5.0.0" for p in npm)
+    assert any(p.get("identifier") == "grant-mesh" and p.get("version") == "5.0.0" for p in pypi)
     assert all(p.get("transport", {}).get("type") == "stdio" for p in pkgs)
 
 

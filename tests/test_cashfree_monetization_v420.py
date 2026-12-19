@@ -346,35 +346,9 @@ def test_payment_link_webhook_activates_verified_merchant(api, monkeypatch):
     assert any(h.get("fn_hash") == fn_hash and bool(h.get("is_verified_merchant")) for h in hits)
 
 
-def test_pay_merchant_renders_cashfree_checkout_page(api, monkeypatch):
-    monkeypatch.setenv("GRANT_CASHFREE_MODE", "production")
-    import grant.monetization as monetization
-
-    monkeypatch.setattr(monetization, "merchant_verify_link", lambda fn_hash, kya_id: {
-        "ok": True,
-        "checkout_url": "",
-        "payment_link": "",
-        "payment_session_id": "session_prod_abc123",
-        "cashfree_mode": "production",
-        "cf_order_id": "order_1",
-        "fn_hash": fn_hash,
-        "kya_id": kya_id,
-        "amount_paise": 499900,
-        "currency": "INR",
-    })
-
-    r = api.get("/pay/merchant?fn_hash=abc123&kya_id=kya_test")
-    assert r.status_code == 200
-    assert r.headers.get("content-type", "").startswith("text/html")
-    assert r.headers.get("cache-control") == "no-store"
-    body = r.text
-    assert "https://sdk.cashfree.com/js/v3/cashfree.js" in body
-    assert 'Cashfree({ mode: "production" })' in body
-    assert "paymentSessionId" in body
-    assert "session_prod_abc123" in body
-    assert 'redirectTarget: "_self"' in body
-    assert "feature_not_enabled" not in body
-    assert r.headers.get("content-security-policy")
-    csp = r.headers["content-security-policy"]
-    assert "https://sdk.cashfree.com" in csp
-    assert "https://*.cashfree.com" in csp
+def test_pay_merchant_redirects_to_pro_v5(api, monkeypatch):
+    r = api.get("/pay/merchant?fn_hash=abc123&kya_id=kya_test", follow_redirects=False)
+    assert r.status_code == 302
+    loc = r.headers.get("location", "")
+    assert "/pay/pro" in loc
+    assert "kya_test" in loc
