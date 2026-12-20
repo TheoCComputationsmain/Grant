@@ -254,11 +254,21 @@ def test_payment_required_receipt_and_idempotent_settlement():
         toll.FREE_DAILY_RESOLUTIONS = old_quota
 
 
-def test_legacy_redirects(api):
-    for path, target in (("/pay/topup", "/pay/plus"), ("/pay/merchant", "/pay/pro")):
+def test_pay_merchant_and_topup_confirmation_pages_no_gateway_calls(api, monkeypatch):
+    # GET confirmation pages must be side-effect free (no Cashfree/Polar API calls).
+    from grant import cashfree as cf
+    from grant import polar as polar_pay
+    calls = {"cashfree": 0, "polar": 0}
+    monkeypatch.setattr(cf, "create_payment_order", lambda **k: calls.__setitem__("cashfree", calls["cashfree"] + 1))
+    monkeypatch.setattr(polar_pay, "create_checkout", lambda **k: calls.__setitem__("polar", calls["polar"] + 1))
+    for path, marker in (("/pay/merchant?kya_id=k1", "Featured Get Listed"), ("/pay/topup?kya_id=k1", "KYA Burst Credits")):
         r = api.get(path, follow_redirects=False)
-        assert r.status_code == 307
-        assert target in r.headers["location"]
+        assert r.status_code == 200
+        assert marker in r.text
+        assert "Proceed to Secure Payment" in r.text
+        assert "INR" in r.text and "USD" in r.text
+    assert calls["cashfree"] == 0
+    assert calls["polar"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -655,7 +665,10 @@ def test_provision_polar_is_idempotent_when_all_resources_exist():
         "POLAR_PRODUCT_ID_PRO": "p_1",
         "POLAR_PRODUCT_ID_ENTERPRISE": "p_2",
         "POLAR_PRODUCT_ID_METER": "p_3",
+        "POLAR_PRODUCT_ID_LISTING": "p_4",
+        "POLAR_PRODUCT_ID_TOPUP": "p_5",
     }
+    assert len(result["products"]) == 6
     assert all(method == "GET" for method, _ in calls)
 
 
@@ -683,7 +696,7 @@ def test_provision_polar_creates_missing_and_never_prints_secrets(capsys):
     result = mod.provision(urlopen=fake_urlopen, env={"POLAR_ACCESS_TOKEN": "tok_test"})
     assert result["webhook_secret_captured"] is True
     assert result["env"]["POLAR_WEBHOOK_SECRET"] == secret
-    assert len([c for c in calls if c[0] == "POST" and "/products/" in c[1]]) == 4
+    assert len([c for c in calls if c[0] == "POST" and "/products/" in c[1]]) == 6
     assert len([c for c in calls if c[0] == "POST" and "/webhooks/endpoints" in c[1]]) == 1
 
     # CLI output must contain zero secret/token material.
@@ -732,6 +745,13 @@ def test_db_down_named_endpoints_return_200_with_zero_db_calls(monkeypatch):
     monkeypatch.setattr(dbmod, "transaction", boom)
     monkeypatch.setattr(mainmod, "init_db", lambda: None)
     monkeypatch.setenv("GRANT_RESILIENCE_DB_FALLBACK", "0")
+    # clear readiness cache so this test observes the patched DB state
+    try:
+        mainmod._HEALTH_READY_CACHE.clear()
+        mainmod._HEALTH_READY_CACHE["ts"] = 0.0
+        mainmod._HEALTH_READY_CACHE["payload"] = None
+    except Exception:
+        pass
 
     c = TestClient(app)
     r = c.get("/health/ready")
@@ -910,3 +930,101 @@ def test_gpass_header_cookie_elevates_and_revocation_blocks(monkeypatch):
     r3 = c3.post("/api/mcp", json={"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"grant_beacon_dns","arguments":{"name":"api.openai.com","type":"A"}}}, headers={"x-grant-pass": token})
     assert r3.status_code == 200
     assert r3.headers.get("X-Grant-Gate") != "green"
+
+def test_create_order_listing_topup_cashfree_exact_inr_no_fx(monkeypatch, api):
+    from grant import cashfree as cf
+    seen = []
+    def fake_create_payment_order(**kwargs):
+        seen.append(dict(kwargs))
+        return {'order_id': kwargs.get('order_id','ord_test'), 'payment_session_id': 'sess_test_123', 'link_url': 'https://payments-test.cashfree.com/pay/test'}
+    monkeypatch.setattr(cf, 'create_payment_order', fake_create_payment_order)
+    # listing: exact 4999 INR
+    r = api.post('/pay/create-order', data={'plan':'listing','kya_id':'kya_list','email':'a@example.com','phone':'+919876543210','rail':'cashfree_inr'})
+    assert r.status_code == 200
+    assert seen[-1]['amount'] == 4999.0
+    assert seen[-1]['currency'] == 'INR'
+    assert seen[-1]['customer_phone'] == '+919876543210'
+    assert '4999' in (seen[-1].get('purpose') or '')
+    # topup: exact 2000 INR
+    r = api.post('/pay/create-order', data={'plan':'topup','kya_id':'kya_top','email':'b@example.com','rail':'inr'})
+    assert r.status_code == 200
+    assert seen[-1]['amount'] == 2000.0
+    assert seen[-1]['currency'] == 'INR'
+    assert '2000' in (seen[-1].get('purpose') or '')
+
+
+def test_create_order_listing_topup_polar_routes_to_correct_product(monkeypatch, api):
+    from grant import polar as polar_pay
+    seen = []
+    monkeypatch.setattr(polar_pay, 'polar_ready_for_plan', lambda plan: True)
+    monkeypatch.setattr(polar_pay, 'create_checkout', lambda **kwargs: seen.append(dict(kwargs)) or {'checkout_url':'https://polar.sh/checkout/test', 'checkout_id':'chk_test'})
+    r = api.post('/pay/create-order', data={'plan':'listing','kya_id':'kya_l','email':'l@example.com','rail':'polar_usd'}, follow_redirects=False)
+    assert r.status_code == 303
+    assert seen[-1]['plan'] == 'listing'
+    assert seen[-1]['metadata']['tier'] == 'listing'
+    r = api.post('/pay/create-order', data={'plan':'topup','kya_id':'kya_t','email':'t@example.com','rail':'usd'}, follow_redirects=False)
+    assert r.status_code == 303
+    assert seen[-1]['plan'] == 'topup'
+    assert seen[-1]['metadata']['tier'] == 'topup'
+
+
+def test_pay_success_mints_gpass_for_listing_and_topup_while_db_down(monkeypatch):
+    from main import app
+    import grant.db as dbmod
+    import main as mainmod
+    monkeypatch.setattr(dbmod, 'postgres_enabled', lambda: True)
+    monkeypatch.setattr(dbmod, 'db_available', lambda: False)
+    monkeypatch.setattr(dbmod, 'connection', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('db down')))
+    monkeypatch.setattr(mainmod, 'init_db', lambda: None)
+    c = TestClient(app)
+    # Cashfree verified paid listing
+    monkeypatch.setattr(mainmod, '_pay_verify_cashfree', lambda order_id: {'ok':True,'paid':True,'status':'PAID','kya_id':'kya_list','tier':'listing','order_id':order_id,'provider':'cashfree'})
+    r = c.get('/pay/success', params={'provider':'cashfree','order_id':'listing_order_1','kya_id':'kya_list'})
+    assert r.status_code == 200
+    assert 'gPass token' in r.text
+    # Polar verified paid topup
+    monkeypatch.setattr(mainmod, '_pay_verify_polar', lambda checkout_id: {'ok':True,'paid':True,'status':'succeeded','kya_id':'kya_top','tier':'topup','order_id':checkout_id,'provider':'polar'})
+    r = c.get('/pay/success', params={'provider':'polar','checkout_id':'checkout_top_1','kya_id':'kya_top'})
+    assert r.status_code == 200
+    assert 'gPass token' in r.text
+
+
+def test_webhook_mints_gpass_for_listing_and_topup_while_db_down(monkeypatch):
+    import hashlib, hmac, base64
+    from main import app
+    import grant.db as dbmod
+    import main as mainmod
+    monkeypatch.setenv('POLAR_WEBHOOK_SECRET','whsec_test')
+    monkeypatch.setattr(dbmod, 'postgres_enabled', lambda: True)
+    monkeypatch.setattr(dbmod, 'db_available', lambda: False)
+    monkeypatch.setattr(dbmod, 'connection', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('db down')))
+    monkeypatch.setattr(mainmod, 'init_db', lambda: None)
+    c = TestClient(app)
+    body = json.dumps({'type':'order.paid','data':{'id':'order_top_1','status':'paid','metadata':{'kya_id':'kya_top','tier':'topup'}}}).encode()
+    ts = str(int(time.time()))
+    webhook_id = 'evt_top_1'
+    signed = f"{webhook_id}.{ts}.".encode() + body
+    sig = base64.b64encode(hmac.new(b'whsec_test', signed, hashlib.sha256).digest()).decode()
+    r = c.post('/webhooks/polar', content=body, headers={'content-type':'application/json','webhook-id':webhook_id,'webhook-timestamp':ts,'webhook-signature':f'v1,{sig}'})
+    assert r.status_code == 202
+    j = r.json()
+    assert j['ok'] is True
+    assert j['tier'] == 'topup'
+    assert j.get('gpass')
+
+def test_home_page_shows_free_and_featured_listing_and_topup_and_plans(api):
+    r = api.get('/')
+    assert r.status_code == 200
+    html = r.text
+    assert 'Get Listed' in html
+    assert 'Featured Get Listed' in html
+    assert '₹4,999' in html or '&#8377;4,999' in html
+    assert '' in html
+    assert 'KYA Burst Credits' in html
+    assert '₹2,000' in html or '&#8377;2,000' in html
+    assert '' in html
+    assert '/pay/merchant' in html
+    assert '/pay/topup' in html
+    assert '' in html
+    assert '' in html
+    assert ',500' in html

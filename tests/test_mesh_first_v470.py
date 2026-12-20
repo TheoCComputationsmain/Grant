@@ -67,15 +67,19 @@ def test_mesh_json_has_grant_banner_and_header(api):
     assert "referral_url" in b and "ref=" in b["referral_url"]
 
 
-def test_pay_merchant_legacy_redirects_to_pro_v5(api, monkeypatch):
+def test_pay_merchant_confirmation_page_v5(api, monkeypatch):
     r = api.get("/pay/merchant?fn_hash=abc123&kya_id=kya_test", follow_redirects=False)
-    assert r.status_code == 307
-    assert "/pay/pro" in r.headers.get("location", "")
-    assert "kya_test" in r.headers.get("location", "")
+    assert r.status_code == 200
+    assert "Featured Get Listed" in r.text
+    assert "4999" in r.text
+    assert "60" in r.text
+    assert "kya_test" in r.text
 
 
-def test_pay_topup_legacy_redirects_to_plus_v5(api, monkeypatch):
+def test_pay_topup_confirmation_page_v5(api, monkeypatch):
     r = api.get("/pay/topup?kya_id=kya_test&pack=starter", follow_redirects=False)
-    assert r.status_code == 307
-    assert "/pay/plus" in r.headers.get("location", "")
-    assert "kya_test" in r.headers.get("location", "")
+    assert r.status_code == 200
+    assert "KYA Burst Credits" in r.text
+    assert "2000" in r.text
+    assert "25" in r.text
+    assert "kya_test" in r.text

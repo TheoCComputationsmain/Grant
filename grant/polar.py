@@ -44,6 +44,10 @@ def polar_product_id(plan: str) -> str:
         "enterprise": "POLAR_PRODUCT_ID_ENTERPRISE",
         "meter_settlement": "POLAR_PRODUCT_ID_METER",
         "meter": "POLAR_PRODUCT_ID_METER",
+        "listing": "POLAR_PRODUCT_ID_LISTING",
+        "featured_listing": "POLAR_PRODUCT_ID_LISTING",
+        "topup": "POLAR_PRODUCT_ID_TOPUP",
+        "burst_topup": "POLAR_PRODUCT_ID_TOPUP",
     }
     env_name = mapping.get(key)
     if not env_name:

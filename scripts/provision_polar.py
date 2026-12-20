@@ -1,24 +1,20 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Idempotently provision Grant's Polar product catalog and webhook endpoint.
 
-This script never prints secret values: the Polar access token is read from the
-environment, and a newly-created webhook secret is held only in the returned
-in-memory payload. It uses only the stdlib urllib client so it has no extra
-runtime dependency.
+No stdout values: never print token/key/webhook secret values. Safe status lines only.
+Fail loudly if an existing same-name product price/interval mismatches.
+Skip webhook secret sync/rotation when endpoint already exists.
 
 Usage (token stays in env; no secret values are printed):
   python scripts/provision_polar.py
-
-Programmatic use (for piping values into `vercel env add` via stdin):
-  from scripts.provision_polar import provision
-  result = provision()
-  # result["env"]["POLAR_WEBHOOK_SECRET"] etc. are in-memory only
+  POLAR_ENV=sandbox python scripts/provision_polar.py
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -55,6 +51,18 @@ PRODUCTS: tuple[dict[str, Any], ...] = (
         "env": "POLAR_PRODUCT_ID_METER",
         "recurring_interval": None,
         "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 1000}],
+    },
+    {
+        "name": "Grant Featured Listing",
+        "env": "POLAR_PRODUCT_ID_LISTING",
+        "recurring_interval": None,
+        "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 6000}],
+    },
+    {
+        "name": "Grant KYA Burst Top-Up",
+        "env": "POLAR_PRODUCT_ID_TOPUP",
+        "recurring_interval": None,
+        "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 2500}],
     },
 )
 
@@ -209,7 +217,7 @@ def provision_webhook(
     same_url = [e for e in endpoints if str(e.get("url") or "").strip().rstrip("/") == WEBHOOK_URL.rstrip("/")]
     if same_url:
         endpoint_id = str(same_url[0].get("id") or "").strip()
-        return {"id": endpoint_id, "secret": ""}
+        return {"id": endpoint_id, "secret": "", "created": False}
 
     status, created = _request(
         "POST",
@@ -220,7 +228,7 @@ def provision_webhook(
     )
     if status not in (200, 201) or not created.get("id"):
         raise ProvisionError(f"Polar create webhook endpoint failed with HTTP {status}")
-    return {"id": str(created.get("id") or ""), "secret": str(created.get("secret") or "")}
+    return {"id": str(created.get("id") or ""), "secret": str(created.get("secret") or ""), "created": True}
 
 
 def provision(
@@ -243,25 +251,59 @@ def provision(
         "products": products,
         "webhook_endpoint_id": webhook.get("id", ""),
         "webhook_secret_captured": bool(webhook.get("secret")),
+        "webhook_created": bool(webhook.get("created")),
         "env": env_values,
     }
 
 
+def _vercel_env_add(name: str, value: str, *, project: str = "grant-consent", environment: str = "production") -> bool:
+    """Pipe a value to Vercel env add via stdin. Never prints the value."""
+    if not value:
+        return False
+    # --force updates existing value; --sensitive hides in dashboard where supported.
+    cmd = ["vercel", "env", "add", name, environment, "--force", "--yes"]
+    proc = subprocess.run(cmd, input=(value + "\n"), text=True, capture_output=True)
+    return proc.returncode == 0
+
+
+def sync_vercel_env(env_values: Mapping[str, str], *, token_present: bool, project: str = "grant-consent") -> dict[str, bool]:
+    """Pipe selected env vars to Vercel production via stdin. No secret output."""
+    results: dict[str, bool] = {}
+    # Always pipe POLAR_ACCESS_TOKEN only when present (value not passed here; caller handles).
+    for name, value in env_values.items():
+        if not value:
+            continue
+        # POLAR_WEBHOOK_SECRET is only included when newly created by provision().
+        results[name] = _vercel_env_add(name, value, project=project, environment="production")
+    if token_present:
+        # token value comes from environment; pipe without exposing.
+        tok = str(os.environ.get("POLAR_ACCESS_TOKEN") or "").strip()
+        if tok:
+            results["POLAR_ACCESS_TOKEN"] = _vercel_env_add("POLAR_ACCESS_TOKEN", tok, project=project, environment="production")
+    return results
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Provision Grant Polar catalog + webhook (no secret output)")
-    parser.add_argument(
-        "--print-env-keys",
-        action="store_true",
-        help="Print only environment variable names queued for Vercel (never values).",
-    )
+    parser.add_argument("--print-env-keys", action="store_true", help="Print only environment variable names queued for Vercel (never values).")
+    parser.add_argument("--sync-vercel", action="store_true", help="Pipe env values to Vercel production via stdin (no secret output).")
     args = parser.parse_args(argv)
+
+    token_present = bool(str(os.environ.get("POLAR_ACCESS_TOKEN") or "").strip())
+    if not token_present:
+        print(json.dumps({"ok": True, "skipped": True, "reason": "POLAR_ACCESS_TOKEN_missing", "message": "POLAR_ACCESS_TOKEN not present; script ready. No API calls made."}, separators=(",", ":")))
+        return 0
+
     try:
         result = provision()
     except ProvisionError as exc:
-        # Safe summary only; exception messages are token/secret-free by construction.
         print(f"provision_failed: {exc}", file=sys.stderr)
         return 1
-    queued = sorted(k for k in result["env"] if k not in SECRET_ENV_NAMES or k == "POLAR_WEBHOOK_SECRET")
+
+    queued = sorted(result["env"].keys())
+    vercel_sync = None
+    if args.sync_vercel:
+        vercel_sync = sync_vercel_env(result["env"], token_present=True)
     print(
         json.dumps(
             {
@@ -269,7 +311,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "api_base": result["api_base"],
                 "products_provisioned": len(result["products"]),
                 "webhook_secret_captured": result["webhook_secret_captured"],
+                "webhook_created": result["webhook_created"],
                 "env_keys_queued": queued,
+                "vercel_env_synced": None if vercel_sync is None else sorted([k for k, v in vercel_sync.items() if v]),
             },
             separators=(",", ":"),
         )

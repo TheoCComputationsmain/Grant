@@ -343,6 +343,7 @@ def create_payment_order(
     purpose: str,
     customer_id: str,
     customer_email: str = "",
+    customer_phone: str = "",
     return_url: str = "",
     notify_url: str = "",
     notes: dict[str, Any] | None = None,
@@ -374,8 +375,11 @@ def create_payment_order(
     notif = str(notify_url or "").strip() or f"{base}/v1/billing/webhook"
     safe_purpose = re.sub(r"[^A-Za-z0-9 ]+", " ", str(purpose or "Grant payment")).strip()
     safe_purpose = re.sub(r"\s+", " ", safe_purpose)[:200] or "Grant payment"
-    phone = _placeholder_phone(environ, mode)
+    phone = str(customer_phone or "").strip() or _placeholder_phone(environ, mode)
     digits = re.sub(r"\D", "", phone)
+    # Accept +91XXXXXXXXXX or 10-digit Indian mobile; fall back to safe placeholder only when invalid.
+    if len(digits) == 12 and digits.startswith("91") and digits[2] in "6789":
+        digits = digits[2:]
     if not (len(digits) == 10 and digits[0] in "6789"):
         digits = "9876543210"
     raw_notes = notes or {"org_id": _safe_customer_id(customer_id)}
