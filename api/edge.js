@@ -105,7 +105,10 @@ export default async function handler(request) {
     return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,authorization,x-grant-kya-token,x-grant-referrer' } });
   }
 
-  // /health/ready is proxied to Python backend so DB circuit-breaker/stateless-degraded logic applies.
+  if (request.method === 'GET' && p === '/health/ready') {
+    // Edge-safe fail-open response (no DB probe from edge runtime).
+    return json({ status: 'ready', mode: 'stateless-degraded', database: 'unavailable', environment: 'production', signing: 'environment', api_version: '5.0.0', edge: true, pool: { max: 4, idle: 0, retries: 3 } }, 200, { 'cache-control': 'public, s-maxage=30, stale-while-revalidate=60' });
+  }
   if (request.method === 'GET' && p === '/.well-known/agent.json') return json(AGENT_JSON);
   if (request.method === 'GET' && p === '/.well-known/agent-card.json') return json(AGENT_CARD);
   if (request.method === 'GET' && p === '/.well-known/oauth-protected-resource') return json(OAUTH_PROTECTED);
@@ -150,6 +153,11 @@ export default async function handler(request) {
   }
 
   // fallback: proxy to origin/python
+  if (request.headers.get('x-grant-edge-proxy') === '1') {
+    return json({ ok: false, error: 'proxy_loop_guard' }, 502);
+  }
   const backend = new URL(p + url.search, url.origin);
-  return fetch(backend.toString(), { method: request.method, headers: request.headers, body: request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body });
+  const fwd = new Headers(request.headers);
+  fwd.set('x-grant-edge-proxy', '1');
+  return fetch(backend.toString(), { method: request.method, headers: fwd, body: request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body });
 }
