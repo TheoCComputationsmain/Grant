@@ -183,3 +183,130 @@ def settle_meter(*, kya_id: str, tier: str, event_id: str, amount_usd: float = 1
             (settled, unlocked, str(event_id or "")[:200], now, meter_key),
         )
         return {"ok": True, "duplicate": False, "meter_key": meter_key, "settled_usd_micros": settled, "unlocked_passages": unlocked, "unlocked_next_passages": BUFFER_PASSAGES}
+
+# --- Stateless chained meter receipts (v5.0.0, fail-open) ---
+import base64, threading
+from collections import OrderedDict
+
+_MEM_COUNTERS: "OrderedDict[str, int]" = OrderedDict()
+_MEM_LAST: dict[str, str] = {}
+_MEM_LOCK = threading.Lock()
+_MEM_MAX = 4096
+
+def _b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+def _canon(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+def _ip64(ip: str) -> str:
+    s = str(ip or "").strip()
+    if not s:
+        return ""
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) >= 4:
+            return ":".join(parts[:4]) + "::/64"
+        return s
+    parts = s.split(".")
+    if len(parts) == 4:
+        return ".".join(parts[:3]) + ".0/24"
+    return s
+
+def _mem_incr(key: str, n: int = 1) -> int:
+    with _MEM_LOCK:
+        v = int(_MEM_COUNTERS.get(key) or 0) + n
+        _MEM_COUNTERS[key] = v
+        _MEM_COUNTERS.move_to_end(key)
+        while len(_MEM_COUNTERS) > _MEM_MAX:
+            _MEM_COUNTERS.popitem(last=False)
+        return v
+
+def _mem_last(key: str) -> str:
+    with _MEM_LOCK:
+        return str(_MEM_LAST.get(key) or "")
+
+def _mem_set_last(key: str, value: str) -> None:
+    with _MEM_LOCK:
+        _MEM_LAST[key] = value
+        if len(_MEM_LAST) > _MEM_MAX:
+            for k in list(_MEM_LAST.keys())[: len(_MEM_LAST) - _MEM_MAX]:
+                _MEM_LAST.pop(k, None)
+
+def issue_receipt(*, kya_id: str, tier: str = "free", kind: str = "dns_resolution", units: int = 1, client_ip: str = "") -> dict[str, Any]:
+    """Emit a tamper-proof BLAKE3 hash-chained usage receipt signed with GRANT_ROOT_PRIVATE_KEY.
+    Uses bounded in-memory counters keyed by kya_id and IPv6 /64 (or IPv4 /24)."""
+    kid = (kya_id or "anon").strip() or "anon"
+    t = (tier or "free").strip().lower() or "free"
+    ipk = _ip64(client_ip)
+    key = f"{kid}|{ipk or 'noip'}"
+    seq = _mem_incr(key, max(1, int(units or 1)))
+    prev = _mem_last(key)
+    now = int(time.time())
+    body = {
+        "v": "5.0",
+        "typ": "grant_receipt",
+        "kid_key": "grant-root-v5",
+        "kya_id": kid,
+        "tier": t,
+        "kind": str(kind or "passage"),
+        "units": max(1, int(units or 1)),
+        "seq": seq,
+        "ip64": ipk,
+        "prev": prev,
+        "iat": now,
+    }
+    try:
+        import blake3 as _blake3  # type: ignore
+        chain = _b64u(_blake3.blake3(_canon({"prev": prev, "body": body})).digest()[:16])
+    except Exception:
+        chain = _b64u(hashlib.sha256(_canon({"prev": prev, "body": body})).digest()[:16])
+    body["chain"] = chain
+    sig_b64 = ""
+    pub = ""
+    try:
+        from grant import beacon as _beacon
+        sk = _beacon._signing_key()  # type: ignore[attr-defined]
+        sig = sk.sign(_canon(body))
+        sig_b64 = _b64u(sig)
+        pub = _beacon.public_key_hex()
+    except Exception:
+        sig_b64 = ""
+        pub = ""
+    token = _b64u(_canon(body)) + "." + sig_b64
+    _mem_set_last(key, chain)
+
+    def _flush() -> None:
+        try:
+            from grant import db as _db
+            if hasattr(_db, "db_available") and not _db.db_available():
+                return
+            ensure_tables()
+            with transaction() as conn:
+                conn.execute(
+                    "INSERT INTO grant_toll_receipts (receipt_id,kya_id,meter_key,kind,units,usd_micros,status,meta_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (
+                        "mr_" + chain,
+                        kid,
+                        key,
+                        str(kind or "passage"),
+                        max(1, int(units or 1)),
+                        0,
+                        "stateless_receipt",
+                        json.dumps({"seq": seq, "prev": prev, "chain": chain, "tier": t, "ip64": ipk, "signed": bool(sig_b64)}, ensure_ascii=False),
+                        _now(),
+                    ),
+                )
+        except Exception:
+            return
+    try:
+        threading.Thread(target=_flush, daemon=True).start()
+    except Exception:
+        pass
+    return {"receipt": token, "chain": chain, "seq": seq, "prev": prev, "pub": pub, "tier": t, "kya_id": kid}
+
+def receipt_header_value(*, kya_id: str, tier: str = "free", kind: str = "dns_resolution", units: int = 1, client_ip: str = "") -> str:
+    try:
+        return str(issue_receipt(kya_id=kya_id, tier=tier, kind=kind, units=units, client_ip=client_ip).get("receipt") or "")
+    except Exception:
+        return ""

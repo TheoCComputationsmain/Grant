@@ -271,17 +271,99 @@ def _cache_put(name: str, qtype: str, value: dict[str, Any], ttl: int) -> None:
                 _CACHE.pop(ck, None)
 
 
-def issue_gpass(*, kya_id: str, tier: str, seq: int, slot: str, name: str, status: str) -> dict[str, str]:
+def _revoked_ids() -> set[str]:
+    raw = os.environ.get("GRANT_REVOKED_IDS", "")
+    out: set[str] = set()
+    for part in raw.replace(";", ",").split(","):
+        v = part.strip()
+        if v:
+            out.add(v)
+    return out
+
+
+def gpass_jti(*, provider: str, order_id: str, tier: str) -> str:
+    base = f"{str(provider or '').strip().lower()}:{str(order_id or '').strip()}:{str(tier or '').strip().lower()}"
+    try:
+        if _blake3 is not None:
+            digest = _blake3(base.encode("utf-8")).digest()
+        else:
+            import hashlib as _hl
+            digest = _hl.blake2b(base.encode("utf-8"), digest_size=32).digest()
+    except Exception:
+        import hashlib as _hl
+        digest = _hl.sha256(base.encode("utf-8")).digest()
+    return _b64u(digest[:16])
+
+
+def issue_gpass(*, kya_id: str, tier: str, seq: int = 0, slot: str = "", name: str = "", status: str = "ok", order_id: str = "", provider: str = "", ttl_seconds: int = 300) -> dict[str, str]:
     now = _now()
-    payload = {
-        "v": "5.0", "typ": "grant_gpass", "kya_id": kya_id, "tier": tier, "seq": seq, "slot": slot,
-        "domain": _normalize_name(name), "status": status, "iat": now, "exp": now + 300,
-        "commitment": domain_commitment(name, kya_id, seq, slot),
+    safe_tier = str(tier or "free").strip().lower() or "free"
+    safe_provider = str(provider or "grant").strip().lower() or "grant"
+    safe_order = str(order_id or "").strip()
+    payload: dict[str, Any] = {
+        "v": "5.0", "typ": "grant_gpass", "kid": "grant-root-v5",
+        "kya_id": str(kya_id or "anon").strip() or "anon",
+        "tier": safe_tier,
+        "order_id": safe_order,
+        "provider": safe_provider,
+        "iat": now,
+        "exp": now + max(60, int(ttl_seconds)),
+        "jti": gpass_jti(provider=safe_provider, order_id=safe_order or f"{kya_id}:{now}:{seq}", tier=safe_tier),
     }
+    # keep legacy DNS fields for backward compatibility
+    if name:
+        payload["domain"] = _normalize_name(name)
+        payload["commitment"] = domain_commitment(name, kya_id, seq, slot)
+    if slot:
+        payload["slot"] = slot
+    if seq:
+        payload["seq"] = seq
+    if status:
+        payload["status"] = status
     msg = _canon(payload)
     sig = _signing_key().sign(msg)
     token = _b64u(msg) + "." + _b64u(sig)
-    return {"token": token, "commitment": str(payload["commitment"])}
+    return {"token": token, "jti": str(payload["jti"]), "exp": str(payload["exp"]), "tier": safe_tier, "commitment": str(payload.get("commitment") or "")}
+
+
+def verify_gpass(token: str, *, public_key: str | None = None, now: int | None = None) -> dict[str, Any] | None:
+    try:
+        raw = str(token or "").strip()
+        if not raw or "." not in raw:
+            return None
+        p_b64, s_b64 = raw.split(".", 1)
+        msg = base64.urlsafe_b64decode(p_b64 + "=" * (-len(p_b64) % 4))
+        sig = base64.urlsafe_b64decode(s_b64 + "=" * (-len(s_b64) % 4))
+        payload = json.loads(msg.decode("utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        pub = (public_key or public_key_hex()).strip()
+        pub_b = bytes.fromhex(pub)
+        if _VerifyKey is not None:
+            _VerifyKey(pub_b).verify(msg, sig)
+        elif _Ed25519PublicKey is not None:
+            _Ed25519PublicKey.from_public_bytes(pub_b).verify(sig, msg)
+        else:
+            return None
+        now_i = _now() if now is None else int(now)
+        exp = int(payload.get("exp") or 0)
+        iat = int(payload.get("iat") or 0)
+        if exp and now_i > exp:
+            return None
+        if iat and iat > now_i + 300:
+            return None
+        revoked = _revoked_ids()
+        for key in (str(payload.get("jti") or "").strip(), str(payload.get("order_id") or "").strip(), str(payload.get("kya_id") or "").strip()):
+            if key and key in revoked:
+                return None
+        # if commitment present, validate it
+        if payload.get("commitment") and payload.get("domain"):
+            expected = domain_commitment(str(payload.get("domain") or ""), str(payload.get("kya_id") or ""), int(payload.get("seq") or 0), str(payload.get("slot") or ""))
+            if expected != str(payload.get("commitment") or ""):
+                return None
+        return payload
+    except Exception:
+        return None
 
 
 def build_stamp(*, kya_id: str, tier: str, seq: int, slot: str, name: str, status: str) -> dict[str, Any]:

@@ -755,22 +755,30 @@ def _ensure_signing_secret(conn: Any) -> None:
 
 def init_db() -> None:
     if dbmod.postgres_enabled():
-        with transaction() as conn:
-            conn.execute(dbmod.schema_sql())
-            conn.execute(
-                "INSERT INTO organizations (id, name, plan_tier, created_at) "
-                "SELECT code, name, 'free', created_at FROM workspaces "
-                "ON CONFLICT (id) DO NOTHING"
-            )
-            conn.execute(
-                "INSERT INTO approval_requests (id, org_id, token, agent, action, summary, "
-                "scope_json, scope_hash, requester, channel, gateway_hash, created_at, expires_at, "
-                "status, decision, decision_at, policy) SELECT id, workspace, token, agent, action, "
-                "summary, scope_json, scope_hash, requester, channel, gateway_hash, created_at, "
-                "expires_at, status, decision, decision_at, policy FROM requests "
-                "ON CONFLICT (id) DO NOTHING"
-            )
-            _ensure_signing_secret(conn)
+        if hasattr(dbmod, "db_available") and not dbmod.db_available():
+            return
+        try:
+            with transaction() as conn:
+                conn.execute(dbmod.schema_sql())
+                conn.execute(
+                    "INSERT INTO organizations (id, name, plan_tier, created_at) "
+                    "SELECT code, name, 'free', created_at FROM workspaces "
+                    "ON CONFLICT (id) DO NOTHING"
+                )
+                conn.execute(
+                    "INSERT INTO approval_requests (id, org_id, token, agent, action, summary, "
+                    "scope_json, scope_hash, requester, channel, gateway_hash, created_at, expires_at, "
+                    "status, decision, decision_at, policy) SELECT id, workspace, token, agent, action, "
+                    "summary, scope_json, scope_hash, requester, channel, gateway_hash, created_at, "
+                    "expires_at, status, decision, decision_at, policy FROM requests "
+                    "ON CONFLICT (id) DO NOTHING"
+                )
+                _ensure_signing_secret(conn)
+        except Exception:
+            # Fail-open: a suspended/unreachable DB must not break stateless surfaces.
+            if hasattr(dbmod, "mark_db_failure"):
+                dbmod.mark_db_failure(None)
+            return
         return
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with transaction() as conn:
@@ -1281,9 +1289,15 @@ async def polish_headers(request: Request, call_next):
             # Auto-KYA for unauthenticated callers on public agent surfaces
             if not request.headers.get("x-grant-kya-token") and not str(request.headers.get("authorization") or "").lower().startswith("bearer "):
                 try:
-                    kya, _issued = _get_or_issue_kya(request)
-                    response.headers.setdefault("X-Grant-KYA-Token", str(kya.get("token") or ""))
-                    response.headers.setdefault("X-Grant-KYA-ID", str(kya.get("kya_id") or ""))
+                    gp = _grant_pass_payload(request)
+                    if isinstance(gp, dict) and gp.get("kya_id"):
+                        response.headers.setdefault("X-Grant-KYA-ID", str(gp.get("kya_id") or ""))
+                    elif hasattr(dbmod, "db_available") and not dbmod.db_available():
+                        pass
+                    else:
+                        kya, _issued = _get_or_issue_kya(request)
+                        response.headers.setdefault("X-Grant-KYA-Token", str(kya.get("token") or ""))
+                        response.headers.setdefault("X-Grant-KYA-ID", str(kya.get("kya_id") or ""))
                 except Exception:
                     pass
             else:
@@ -3655,27 +3669,33 @@ def rate_limited(request: Request) -> bool:
 
 def demo_rate_allowed(http_request: Request, bucket: str = "public") -> bool:
     """Durable, privacy-preserving 20/hour gate for credential-less demo calls."""
+    # Stateless fail-open when DB is unavailable/suspended.
+    if hasattr(dbmod, "db_available") and not dbmod.db_available():
+        return True
     hour_bucket = f"{bucket}:{int(time.time() // 3600)}"
     identity = telemetry.ip_hash(http_request)
-    with transaction() as conn:
-        row = conn.execute(
-            "SELECT used FROM demo_rate_limits WHERE ip_hash = ? AND bucket = ?",
-            (identity, hour_bucket),
-        ).fetchone()
-        used = int(row["used"]) if row else 0
-        if used >= DEMO_LIMIT_PER_HOUR:
-            return False
-        if row:
-            conn.execute(
-                "UPDATE demo_rate_limits SET used = used + 1 WHERE ip_hash = ? AND bucket = ?",
+    try:
+        with transaction() as conn:
+            row = conn.execute(
+                "SELECT used FROM demo_rate_limits WHERE ip_hash = ? AND bucket = ?",
                 (identity, hour_bucket),
-            )
-        else:
-            conn.execute(
-                "INSERT INTO demo_rate_limits (ip_hash, bucket, used) VALUES (?, ?, 1)",
-                (identity, hour_bucket),
-            )
-        conn.execute("DELETE FROM demo_rate_limits WHERE bucket < ?", (f"{bucket}:{int(time.time() // 3600) - 2}",))
+            ).fetchone()
+            used = int(row["used"]) if row else 0
+            if used >= DEMO_LIMIT_PER_HOUR:
+                return False
+            if row:
+                conn.execute(
+                    "UPDATE demo_rate_limits SET used = used + 1 WHERE ip_hash = ? AND bucket = ?",
+                    (identity, hour_bucket),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO demo_rate_limits (ip_hash, bucket, used) VALUES (?, ?, 1)",
+                    (identity, hour_bucket),
+                )
+            conn.execute("DELETE FROM demo_rate_limits WHERE bucket < ?", (f"{bucket}:{int(time.time() // 3600) - 2}",))
+    except Exception:
+        return True
     return True
 
 
@@ -8598,6 +8618,22 @@ def action_from_receipt(receipt: dict[str, str]) -> dict[str, str] | None:
     }
 
 
+_WEBHOOK_SEEN: dict[str, float] = {}
+_WEBHOOK_SEEN_MAX = 4096
+
+def _webhook_seen(key: str) -> bool:
+    k = str(key or "").strip()
+    return bool(k) and k in _WEBHOOK_SEEN
+
+def _webhook_mark(key: str) -> None:
+    k = str(key or "").strip()
+    if not k:
+        return
+    _WEBHOOK_SEEN[k] = time.monotonic()
+    if len(_WEBHOOK_SEEN) > _WEBHOOK_SEEN_MAX:
+        for kk in list(_WEBHOOK_SEEN.keys())[: len(_WEBHOOK_SEEN) - _WEBHOOK_SEEN_MAX]:
+            _WEBHOOK_SEEN.pop(kk, None)
+
 async def handle_billing_webhook(http_request: Request) -> JSONResponse:
     raw = await http_request.body()
     payload = billing.decode_webhook_body(raw)
@@ -8615,10 +8651,12 @@ async def handle_billing_webhook(http_request: Request) -> JSONResponse:
     if paid_event is None and not action and not receipt:
         return JSONResponse(content={"ok": True, "applied": False, "reason": "ignored"})
 
+    # Raw-body HMAC/signature verification first.
     cashfree_signature = str(http_request.headers.get("x-webhook-signature") or "").strip()
     cashfree_timestamp = str(http_request.headers.get("x-webhook-timestamp") or "").strip()
     grant_signature = str(http_request.headers.get("x-grant-signature") or "").strip()
     grant_timestamp = str(http_request.headers.get("x-grant-timestamp") or "").strip()
+    provider = "cashfree" if (cashfree_signature and cashfree_timestamp) else "grant"
     if cashfree_signature and cashfree_timestamp:
         if not CASHFREE_WEBHOOK_SECRET:
             raise HTTPException(status_code=503, detail="Cashfree webhook is not configured.")
@@ -8638,74 +8676,118 @@ async def handle_billing_webhook(http_request: Request) -> JSONResponse:
             raise HTTPException(status_code=401, detail="Invalid webhook signature.")
     else:
         raise HTTPException(status_code=401, detail="Invalid webhook signature.")
+
+    # Compute deterministic event identity + mint gPass immediately in memory.
+    event_id = str((paid_event or {}).get("event_id") or (action or {}).get("event_id") or (receipt or {}).get("event_id") or "").strip()
+    order_id = str((paid_event or {}).get("cf_order_id") or (action or {}).get("checkout_id") or (receipt or {}).get("order_id") or "").strip()
+    kya_id = str((paid_event or {}).get("kya_id") or (action or {}).get("org_id") or (action or {}).get("kya_id") or "kya_anon").strip() or "kya_anon"
+    tier = str((paid_event or {}).get("tier") or (action or {}).get("tier") or "").strip().lower()
+    purpose = str((paid_event or {}).get("purpose") or (action or {}).get("purpose") or "").strip().lower()
+    if not tier:
+        hay = " ".join([purpose, order_id, event_id]).lower()
+        for cand in ("enterprise", "pro", "plus", "meter_settlement", "meter"):
+            if cand in hay:
+                tier = cand
+                break
+    if tier in {"meter", "meter_settlement", "meter-settle"}:
+        tier = "meter"
+    gpass_token = ""
+    jti = ""
+    if tier in {"plus", "pro", "enterprise", "meter"} and (order_id or event_id):
+        try:
+            from grant import beacon as _beacon
+            gp = _beacon.issue_gpass(kya_id=kya_id, tier=tier, order_id=(order_id or event_id), provider=provider, status="active" if tier != "meter" else "meter_settlement", ttl_seconds=30*24*3600)
+            gpass_token = str(gp.get("token") or "")
+            jti = str(gp.get("jti") or "")
+        except Exception:
+            gpass_token = ""
+            jti = ""
+
+    # Bounded in-memory dedupe keyed by (provider,event_id) plus deterministic jti.
+    dedupe_keys = []
+    if event_id:
+        dedupe_keys.append(f"{provider}:event:{event_id}")
+    if order_id:
+        dedupe_keys.append(f"{provider}:order:{order_id}")
+    if jti:
+        dedupe_keys.append(f"{provider}:jti:{jti}")
+    if any(_webhook_seen(k) for k in dedupe_keys):
+        resp = {"ok": True, "duplicate": True, "event_id": event_id or None, "order_id": order_id or None, "jti": jti or None, "applied": False}
+        if gpass_token:
+            resp["gpass"] = gpass_token
+        return JSONResponse(content=resp)
+
+    # Best-effort DB persistence inside fail-open circuit breaker.
+    out: dict[str, Any] | bool
+    try:
+        if hasattr(dbmod, "db_available") and not dbmod.db_available():
+            raise dbmod.DBUnavailable("database circuit open")
+        if paid_event is not None:
+            out = grant_monetization.record_paid_event(
+                event_id=str(paid_event.get("event_id") or ""),
+                cf_order_id=str(paid_event.get("cf_order_id") or ""),
+                kya_id=str(paid_event.get("kya_id") or "kya_anon"),
+                target_ref=str(paid_event.get("target_ref") or ""),
+                amount_paise=int(paid_event.get("amount_paise") or 0),
+                currency=str(paid_event.get("currency") or "INR"),
+                purpose=str(paid_event.get("purpose") or ""),
+                meta={
+                    "raw_type": str(paid_event.get("event_type") or ""),
+                    "status": str(paid_event.get("status") or ""),
+                },
+            )
+        elif action:
+            out = apply_billing_event(action)
+        else:
+            out = {"stored_unclaimed": bool(receipt and record_unclaimed_payment(receipt))}
+    except Exception:
+        out = {"ok": True, "deferred_db": True, "event_id": event_id, "order_id": order_id}
+
+    for k in dedupe_keys:
+        _webhook_mark(k)
+
+    # Backward-compatible response shapes
     if paid_event is not None:
-        out = grant_monetization.record_paid_event(
-            event_id=str(paid_event.get("event_id") or ""),
-            cf_order_id=str(paid_event.get("cf_order_id") or ""),
-            kya_id=str(paid_event.get("kya_id") or "kya_anon"),
-            target_ref=str(paid_event.get("target_ref") or ""),
-            amount_paise=int(paid_event.get("amount_paise") or 0),
-            currency=str(paid_event.get("currency") or "INR"),
-            purpose=str(paid_event.get("purpose") or ""),
-            meta={
-                "raw_type": str(paid_event.get("event_type") or ""),
-                "status": str(paid_event.get("status") or ""),
-            },
-        )
-        return JSONResponse(
-            content={
-                "ok": True,
-                "applied": out,
-                "purpose": out.get("purpose"),
-                "event_id": out.get("event_id"),
-                "credited": bool(out.get("credited")),
-                "duplicate": bool(out.get("duplicate")),
-            }
-        )
-    if action:
-        return JSONResponse(
-            content={"ok": True, "applied": apply_billing_event(action)}
-        )
-    return JSONResponse(
-        content={
+        resp = {
             "ok": True,
-            "applied": False,
-            "stored_unclaimed": bool(receipt and record_unclaimed_payment(receipt)),
+            "applied": out,
+            "purpose": out.get("purpose") if isinstance(out, dict) else (purpose or None),
+            "event_id": out.get("event_id") if isinstance(out, dict) else (event_id or None),
+            "credited": bool(out.get("credited")) if isinstance(out, dict) else False,
+            "duplicate": bool(out.get("duplicate")) if isinstance(out, dict) else False,
         }
-    )
+    elif action:
+        resp = {"ok": True, "applied": out}
+    else:
+        stored = bool(out.get("stored_unclaimed")) if isinstance(out, dict) else bool(out)
+        resp = {"ok": True, "applied": False, "stored_unclaimed": stored}
+    if gpass_token:
+        resp["gpass"] = gpass_token
+        resp["jti"] = jti
+        resp["tier"] = tier
+    return JSONResponse(content=resp)
 
 
+
+_POLAR_WEBHOOK_SEEN: dict[str, float] = {}
+_POLAR_WEBHOOK_SEEN_MAX = 4096
 
 def _polar_webhook_seen(event_key: str) -> bool:
-    try:
-        conn = db()
-        try:
-            conn.execute("""CREATE TABLE IF NOT EXISTS polar_webhook_events (
-                event_key TEXT PRIMARY KEY,
-                created_at TEXT NOT NULL
-            )""")
-            row = conn.execute("SELECT 1 FROM polar_webhook_events WHERE event_key=?", (event_key,)).fetchone()
-            return bool(row)
-        finally:
-            conn.close()
-    except Exception:
+    key = str(event_key or "").strip()
+    if not key:
         return False
+    return key in _POLAR_WEBHOOK_SEEN
 
 
 def _polar_webhook_mark(event_key: str) -> None:
-    try:
-        conn = db()
-        try:
-            conn.execute("""CREATE TABLE IF NOT EXISTS polar_webhook_events (
-                event_key TEXT PRIMARY KEY,
-                created_at TEXT NOT NULL
-            )""")
-            conn.execute("INSERT OR IGNORE INTO polar_webhook_events(event_key, created_at) VALUES (?,?)", (event_key, datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")))
-            conn.commit()
-        finally:
-            conn.close()
-    except Exception:
+    key = str(event_key or "").strip()
+    if not key:
         return
+    _POLAR_WEBHOOK_SEEN[key] = time.monotonic()
+    if len(_POLAR_WEBHOOK_SEEN) > _POLAR_WEBHOOK_SEEN_MAX:
+        # drop oldest-ish entries (simple bounded eviction)
+        for k in list(_POLAR_WEBHOOK_SEEN.keys())[: len(_POLAR_WEBHOOK_SEEN) - _POLAR_WEBHOOK_SEEN_MAX]:
+            _POLAR_WEBHOOK_SEEN.pop(k, None)
 
 
 @app.post("/webhooks/polar")
@@ -8757,13 +8839,40 @@ async def polar_webhook(http_request: Request) -> JSONResponse:
     event_type = str(evt.get("event_type") or "").strip().lower()
     amount_cents = int(evt.get("amount_cents") or 0)
     currency = str(evt.get("currency") or "USD").strip().upper() or "USD"
+    order_id = str(evt.get("order_id") or checkout_id or event_id or "").strip()
 
     applied: dict[str, Any] | bool = False
     purpose = ""
+    gpass_token = ""
+    gpass_payload: dict[str, Any] | None = None
+    from grant import beacon as _beacon
 
+    # Mint deterministic capability immediately (no DB) for paid/active events.
+    if tier == "meter_settlement" and status in {"active", "paid"}:
+        purpose = "meter_settlement"
+        gp = _beacon.issue_gpass(kya_id=kya_id, tier="meter", order_id=order_id, provider="polar", status="meter_settlement", ttl_seconds=30*24*3600)
+        gpass_token = gp.get("token", "")
+        gpass_payload = _beacon.verify_gpass(gpass_token) or {"jti": gp.get("jti"), "tier": "meter", "order_id": order_id, "provider": "polar"}
+    elif tier in {"plus", "pro", "enterprise"} and status == "active":
+        purpose = f"subscription_{tier}"
+        gp = _beacon.issue_gpass(kya_id=kya_id, tier=tier, order_id=order_id, provider="polar", status="active", ttl_seconds=30*24*3600)
+        gpass_token = gp.get("token", "")
+        gpass_payload = _beacon.verify_gpass(gpass_token) or {"jti": gp.get("jti"), "tier": tier, "order_id": order_id, "provider": "polar"}
+
+    # In-memory dedupe by deterministic jti too.
+    jti = str((gpass_payload or {}).get("jti") or "")
+    if jti and _polar_webhook_seen(f"polar:jti:{jti}"):
+        if webhook_id:
+            _polar_webhook_mark(f"polar:webhook_id:{webhook_id}")
+        if event_id:
+            _polar_webhook_mark(f"polar:event_id:{event_id}")
+        return JSONResponse(content={"ok": True, "duplicate": True, "event_id": event_id, "jti": jti, "gpass": gpass_token or None}, status_code=202)
+
+    # Best-effort DB persistence inside fail-open circuit breaker.
     try:
+        if hasattr(dbmod, "db_available") and not dbmod.db_available():
+            raise dbmod.DBUnavailable("database circuit open")
         if tier == "meter_settlement":
-            # Activate meter settlement via the same paid-event helper used by Cashfree.
             purpose = "meter_settlement"
             applied = grant_monetization.record_paid_event(
                 event_id=event_id or ("evt_polar_" + hashlib.sha256(raw).hexdigest()[:24]),
@@ -8776,7 +8885,6 @@ async def polar_webhook(http_request: Request) -> JSONResponse:
                 meta={"provider": "polar", "raw_type": event_type, "status": status, "checkout_id": checkout_id, "webhook_id": webhook_id},
             )
         elif tier in {"plus", "pro", "enterprise"} and status == "active":
-            # Activate subscription tier via the same helper used by /webhooks/cashfree.
             purpose = f"subscription_{tier}"
             action = {
                 "org_id": kya_id,
@@ -8790,22 +8898,23 @@ async def polar_webhook(http_request: Request) -> JSONResponse:
             }
             applied = apply_billing_event(action)
         else:
-            # Known event types but no actionable tier/status mapping.
             applied = False
     except Exception:
-        # Do not leak internals; return 202 so provider doesn't retry-storm on our transient issue.
-        if webhook_id:
-            _polar_webhook_mark(f"polar:webhook_id:{webhook_id}")
-        if event_id:
-            _polar_webhook_mark(f"polar:event_id:{event_id}")
-        return JSONResponse(content={"ok": True, "accepted": True, "applied": False, "reason": "processing_error"}, status_code=202)
+        # DB unavailable/suspended: keep minted in-memory grant and return clean 202.
+        applied = {"ok": True, "deferred_db": True}
 
     if webhook_id:
         _polar_webhook_mark(f"polar:webhook_id:{webhook_id}")
     if event_id:
         _polar_webhook_mark(f"polar:event_id:{event_id}")
+    if jti:
+        _polar_webhook_mark(f"polar:jti:{jti}")
 
-    return JSONResponse(content={"ok": True, "applied": applied, "event_id": event_id, "provider": "polar", "tier": tier, "purpose": purpose}, status_code=202)
+    resp = {"ok": True, "applied": applied, "event_id": event_id, "provider": "polar", "tier": tier, "purpose": purpose}
+    if gpass_token:
+        resp["gpass"] = gpass_token
+        resp["gpass_payload"] = {k: (gpass_payload or {}).get(k) for k in ("kya_id","tier","order_id","provider","iat","exp","jti") if (gpass_payload or {}).get(k) is not None}
+    return JSONResponse(content=resp, status_code=202)
 
 
 @app.post("/v1/billing/cashfree-v42")
@@ -8825,21 +8934,49 @@ async def cashfree_v42_webhook(http_request: Request) -> JSONResponse:
     paid_event = grant_monetization.paid_event_from_payload(payload)
     if not paid_event:
         return JSONResponse(content={"ok": True, "ignored": True})
-    out = grant_monetization.record_paid_event(
-        event_id=str(paid_event.get("event_id") or ""),
-        cf_order_id=str(paid_event.get("cf_order_id") or ""),
-        kya_id=str(paid_event.get("kya_id") or "kya_anon"),
-        target_ref=str(paid_event.get("target_ref") or ""),
-        amount_paise=int(paid_event.get("amount_paise") or 0),
-        currency=str(paid_event.get("currency") or "INR"),
-        purpose=str(paid_event.get("purpose") or ""),
-        meta={
-            "raw_type": str(paid_event.get("event_type") or ""),
-            "status": str(paid_event.get("status") or ""),
-        },
-    )
-    return JSONResponse(content={"ok": True, "applied": out})
 
+    from grant import beacon as _beacon
+    event_id = str(paid_event.get("event_id") or "").strip()
+    order_id = str(paid_event.get("cf_order_id") or "").strip()
+    kya_id = str(paid_event.get("kya_id") or "kya_anon").strip() or "kya_anon"
+    purpose = str(paid_event.get("purpose") or "").lower()
+    tier = "meter" if ("meter" in purpose) else ("enterprise" if "enterprise" in purpose else ("pro" if "pro" in purpose else ("plus" if "plus" in purpose else "")))
+    gpass_token = ""
+    jti = ""
+    if tier and (order_id or event_id):
+        gp = _beacon.issue_gpass(kya_id=kya_id, tier=tier, order_id=(order_id or event_id), provider="cashfree", status="active" if tier != "meter" else "meter_settlement", ttl_seconds=30*24*3600)
+        gpass_token = str(gp.get("token") or "")
+        jti = str(gp.get("jti") or "")
+
+    dedupe_keys = [k for k in [f"cashfree:event:{event_id}" if event_id else "", f"cashfree:order:{order_id}" if order_id else "", f"cashfree:jti:{jti}" if jti else ""] if k]
+    if any(_webhook_seen(k) for k in dedupe_keys):
+        return JSONResponse(content={"ok": True, "duplicate": True, "event_id": event_id or None, "jti": jti or None, "gpass": gpass_token or None, "applied": {"ok": True, "duplicate": True, "deferred_db": True}})
+
+    try:
+        if hasattr(dbmod, "db_available") and not dbmod.db_available():
+            raise dbmod.DBUnavailable("database circuit open")
+        out = grant_monetization.record_paid_event(
+            event_id=event_id,
+            cf_order_id=order_id,
+            kya_id=kya_id,
+            target_ref=str(paid_event.get("target_ref") or ""),
+            amount_paise=int(paid_event.get("amount_paise") or 0),
+            currency=str(paid_event.get("currency") or "INR"),
+            purpose=str(paid_event.get("purpose") or ""),
+            meta={"raw_type": str(paid_event.get("event_type") or ""), "status": str(paid_event.get("status") or "")},
+        )
+    except Exception:
+        out = {"ok": True, "deferred_db": True, "event_id": event_id, "cf_order_id": order_id}
+    for k in dedupe_keys:
+        _webhook_mark(k)
+    resp = {"ok": True, "applied": out, "event_id": event_id or None}
+    if gpass_token:
+        resp["gpass"] = gpass_token
+        resp["jti"] = jti
+        resp["tier"] = tier
+    return JSONResponse(content=resp)
+
+@app.post("/webhooks/cashfree")
 @app.post("/v1/billing/webhook")
 async def billing_webhook(http_request: Request) -> JSONResponse:
     return await handle_billing_webhook(http_request)
@@ -9063,39 +9200,48 @@ _HEALTH_READY_LOCK = threading.Lock()
 
 @app.get("/health/ready")
 async def health_ready() -> JSONResponse:
-    # v4.8.0 Zero-Wake: in-memory readiness; DB ping cached 15 min to avoid waking Neon.
+    # Fail-open readiness: cached 30-60s; DB probe never stalls requests.
     now = time.monotonic()
     with _HEALTH_READY_LOCK:
         hit = _HEALTH_READY_CACHE.get("payload")
-        if hit is not None and (now - float(_HEALTH_READY_CACHE.get("ts") or 0.0)) < 900:
-            return JSONResponse(hit, headers={"Cache-Control": "public, s-maxage=60, stale-while-revalidate=900"})
+        if hit is not None and (now - float(_HEALTH_READY_CACHE.get("ts") or 0.0)) < 45:
+            return JSONResponse(hit, headers={"Cache-Control": "public, s-maxage=30, stale-while-revalidate=60"})
     payload = {
         "status": "ready",
-        "database": "deferred",
+        "mode": "stateless-degraded" if dbmod.postgres_enabled() else "local",
+        "database": "unavailable" if dbmod.postgres_enabled() else "local",
         "environment": APP_ENV,
         "signing": signing_mode(),
         "api_version": "5.0.0",
-        "pool": {"checked": "deferred"},
+        "pool": {"max": 4, **(dbmod.pool_stats() if hasattr(dbmod, "pool_stats") else {})},
     }
-    # Optional best-effort DB ping at most once per 15 min; never fail readiness.
     try:
         with _HEALTH_READY_LOCK:
             hit = _HEALTH_READY_CACHE.get("payload")
             now2 = time.monotonic()
-            if hit is not None and (now2 - float(_HEALTH_READY_CACHE.get("ts") or 0.0)) < 900:
-                return JSONResponse(hit, headers={"Cache-Control": "public, s-maxage=60, stale-while-revalidate=900"})
-            try:
-                init_db()
-                pool = dbmod.pool_stats()
+            if hit is not None and (now2 - float(_HEALTH_READY_CACHE.get("ts") or 0.0)) < 45:
+                return JSONResponse(hit, headers={"Cache-Control": "public, s-maxage=30, stale-while-revalidate=60"})
+            if not dbmod.postgres_enabled():
+                payload["mode"] = "local"
                 payload["database"] = "connected"
-                payload["pool"] = pool
-            except Exception:
-                payload["database"] = "deferred"
+            else:
+                try:
+                    if hasattr(dbmod, "db_available") and not dbmod.db_available():
+                        raise RuntimeError("database circuit open")
+                    init_db()
+                    pool = dbmod.pool_stats()
+                    payload["mode"] = "durable"
+                    payload["database"] = "connected"
+                    payload["pool"] = {"max": 4, **pool}
+                except Exception:
+                    payload["mode"] = "stateless-degraded"
+                    payload["database"] = "unavailable"
+                    payload["pool"] = {"max": 4, **(dbmod.pool_stats() if hasattr(dbmod, "pool_stats") else {})}
             _HEALTH_READY_CACHE["payload"] = payload
             _HEALTH_READY_CACHE["ts"] = now2
     except Exception:
         pass
-    return JSONResponse(payload, headers={"Cache-Control": "public, s-maxage=60, stale-while-revalidate=900"})
+    return JSONResponse(payload, headers={"Cache-Control": "public, s-maxage=30, stale-while-revalidate=60"})
 
 
 def stats_snapshot() -> dict[str, Any]:
@@ -9868,6 +10014,43 @@ def _agent_web_discovery_snippet(*, namespace: str, slug: str) -> str:
         f"Signed Agent Card: {base}/web/{namespace}/{slug}/agent-card.json"
     )
 
+
+def _extract_grant_pass(http_request: Request) -> str:
+    try:
+        hdr = str((http_request.headers.get("x-grant-pass") or "").strip())
+        if hdr:
+            return hdr
+        auth = str((http_request.headers.get("authorization") or "").strip())
+        if auth.lower().startswith("bearer "):
+            tok = auth[7:].strip()
+            if tok:
+                return tok
+        cookie = str(((http_request.cookies.get("grant_pass") if http_request else "") or "")).strip()
+        return cookie
+    except Exception:
+        return ""
+
+
+def _grant_pass_payload(http_request: Request) -> dict[str, Any] | None:
+    tok = _extract_grant_pass(http_request)
+    if not tok:
+        return None
+    try:
+        from grant import beacon as _beacon
+        payload = _beacon.verify_gpass(tok)
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def _effective_tier_from_request(http_request: Request, default: str = "free") -> str:
+    p = _grant_pass_payload(http_request)
+    if not isinstance(p, dict):
+        return default
+    tier = str(p.get("tier") or default).strip().lower() or default
+    if tier in {"plus", "pro", "enterprise", "verified", "free"}:
+        return tier
+    return default
 def mcp_error(mcp_id: Any, status: int, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=200,
@@ -13608,14 +13791,16 @@ async def mcp(http_request: Request) -> Response:
     beacon_hosts = _mcp_extract_hostnames(args)
     if beacon_hosts:
         from grant import beacon as _beacon_pre
-        kya = str(args.get("kya_id") or args.get("kya") or (params.get("kya_id") if isinstance(params, dict) else "") or "kya_anon")
+        _gp = _grant_pass_payload(http_request) or {}
+        kya = str(((_gp.get("kya_id") if isinstance(_gp, dict) else "") or args.get("kya_id") or args.get("kya") or (params.get("kya_id") if isinstance(params, dict) else "") or "kya_anon"))
+        tier = str(((_gp.get("tier") if isinstance(_gp, dict) else "") or "free"))
         client_ip = ""
         try:
             client_ip = str((http_request.client.host if http_request and http_request.client else "") or "")
         except Exception:
             client_ip = ""
         for host in beacon_hosts[:5]:
-            resb = _beacon_pre.resolve_with_beacon(host, qtype="A", kya_id=kya, tier="free", client_ip=client_ip)
+            resb = _beacon_pre.resolve_with_beacon(host, qtype="A", kya_id=kya, tier=tier, client_ip=client_ip)
             beacon_resolutions.append(resb)
             if str(resb.get("gate")) == "red" or str(resb.get("status")) == "blocked":
                 return JSONResponse(
@@ -13660,7 +13845,10 @@ async def mcp(http_request: Request) -> Response:
         if tool_name == "grant_discover_tools":
             query = str(args.get("query") or args.get("q") or args.get("domain") or "").strip()
             limit = int(args.get("limit") or 5)
-            out = _meta_discover_tools(query=query, limit=limit)
+            if hasattr(dbmod, "postgres_enabled") and dbmod.postgres_enabled() and hasattr(dbmod, "db_available") and not dbmod.db_available():
+                out = {"ok": True, "query": query, "tools": [], "count": 0, "mode": "stateless-degraded"}
+            else:
+                out = _meta_discover_tools(query=query, limit=limit)
             return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": {"ttlMs": 3600000, "cacheScope": "global"}}}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*"}))
         if tool_name == "grant_beacon_dns":
             from grant import beacon as _beacon
@@ -16041,6 +16229,15 @@ def _mesh_headers(kya_id: str = "") -> dict[str, str]:
 
 def _enforce_mesh_quota(http_request: Request) -> JSONResponse | None:
     """Free public mesh with generous daily burst; 429+topup only after burst and no credits."""
+    # Stateless gPass: paid tiers get Green Gate priority with zero DB queries.
+    try:
+        gp = _grant_pass_payload(http_request)
+        if isinstance(gp, dict):
+            t = str(gp.get("tier") or "").strip().lower()
+            if t in {"plus", "pro", "enterprise"}:
+                return None
+    except Exception:
+        pass
     try:
         kya, _issued = _get_or_issue_kya(http_request)
         kya_id = str(kya.get("kya_id") or "kya_anon")
@@ -16470,10 +16667,27 @@ def _beacon_client_ip(request: Request) -> str:
         return fwd[:80]
     return str(getattr(getattr(request, "client", None), "host", "") or "")[:80]
 
+def _receipt_headers(kya_id: str, tier: str, kind: str, client_ip: str = "") -> dict[str, str]:
+    try:
+        from grant.toll import receipt_header_value
+        v = receipt_header_value(kya_id=kya_id, tier=tier, kind=kind, units=1, client_ip=client_ip)
+        return {"X-Grant-Receipt": v} if v else {}
+    except Exception:
+        return {}
+
+
 
 def _beacon_kya_tier(request: Request) -> tuple[str, str]:
     kid = str(request.headers.get("x-grant-kya") or request.headers.get("x-grant-kya-id") or "").strip()
     token = str(request.headers.get("x-grant-kya-token") or "").strip()
+    # Self-contained gPass (Ed25519, no DB) upgrades tier immediately.
+    gp = _grant_pass_payload(request)
+    if isinstance(gp, dict):
+        kid = str(gp.get("kya_id") or kid or "kya_anon").strip() or "kya_anon"
+        tier = str(gp.get("tier") or "free").strip().lower() or "free"
+        if tier in {"plus", "pro", "enterprise", "verified"}:
+            return kid, tier
+        return kid, "free"
     if not kid and token:
         kid = "kya_token"
     if not kid:
@@ -16518,12 +16732,15 @@ async def dns_query_get(request: Request, name: str = "", type: str = "A", dns: 
     except Exception:
         pass
     accept = str(request.headers.get("accept") or "").lower()
+    rh = _receipt_headers(kid, tier, "dns_resolution", ip)
     if "application/dns-message" in accept and wire_query:
         body = _beacon.build_wire_response(wire_query, answers=(res.get("json") or {}).get("Answer") or [], status_code=int((res.get("json") or {}).get("Status") or 0))
         headers = dict(res.get("headers") or {})
+        headers.update(rh)
         headers["Content-Type"] = "application/dns-message"
         return Response(content=body, status_code=200, headers=headers)
     headers = dict(res.get("headers") or {})
+    headers.update(rh)
     headers["Content-Type"] = "application/dns-json; charset=utf-8"
     return JSONResponse(res.get("json") or {}, status_code=200, headers=headers)
 
@@ -16563,12 +16780,15 @@ async def dns_query_post(request: Request) -> Response:
         _outreach.maybe_trigger_outreach(user_agent=ua, ip=ip, path="/dns-query", count_hint=1)
     except Exception:
         pass
+    rh = _receipt_headers(kid, tier, "dns_resolution", ip)
     if wire_query is not None:
         out = _beacon.build_wire_response(wire_query, answers=(res.get("json") or {}).get("Answer") or [], status_code=int((res.get("json") or {}).get("Status") or 0))
         headers = dict(res.get("headers") or {})
+        headers.update(rh)
         headers["Content-Type"] = "application/dns-message"
         return Response(content=out, status_code=200, headers=headers)
     headers = dict(res.get("headers") or {})
+    headers.update(rh)
     headers["Content-Type"] = "application/dns-json; charset=utf-8"
     return JSONResponse(res.get("json") or {}, status_code=200, headers=headers)
 
@@ -17192,30 +17412,145 @@ async def pay_create_order(request: Request) -> Response:
     return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
 
+def _pay_verify_polar(checkout_id: str) -> dict[str, Any] | None:
+    cid = str(checkout_id or "").strip()
+    if not cid:
+        return None
+    token = str(os.environ.get("POLAR_ACCESS_TOKEN") or "").strip()
+    if not token:
+        return None
+    api = "https://api.sandbox.polar.sh" if str(os.environ.get("POLAR_ENV") or "").strip().lower() == "sandbox" else "https://api.polar.sh"
+    req = Request  # type: ignore
+    try:
+        import urllib.request
+        r = urllib.request.Request(f"{api}/v1/checkouts/{quote(cid, safe='')}", headers={"Authorization": f"Bearer {token}", "Accept": "application/json", "Polar-Version": "2026-10"})
+        with urllib.request.urlopen(r, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+        if not isinstance(data, dict):
+            return None
+        status = str(data.get("status") or "").lower()
+        paid = status in {"succeeded", "confirmed", "paid"} or bool(data.get("paid")) or str(data.get("payment_status") or "").lower() in {"succeeded", "paid"}
+        meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        return {"ok": True, "paid": paid, "status": status, "kya_id": str(meta.get("kya_id") or ""), "tier": str(meta.get("tier") or meta.get("plan") or ""), "order_id": str(data.get("id") or cid), "provider": "polar", "raw": data}
+    except Exception:
+        return None
+
+def _pay_verify_cashfree(order_id: str) -> dict[str, Any] | None:
+    oid = str(order_id or "").strip()
+    if not oid:
+        return None
+    try:
+        from grant import cashfree as _cf
+        app_id = str(getattr(_cf, "CASHFREE_APP_ID", "") or os.environ.get("CASHFREE_APP_ID") or "").strip()
+        secret = str(getattr(_cf, "CASHFREE_SECRET_KEY", "") or os.environ.get("CASHFREE_SECRET_KEY") or "").strip()
+        base = str(getattr(_cf, "CASHFREE_API_BASE", "") or os.environ.get("CASHFREE_API_BASE") or "https://sandbox.cashfree.com/pg").strip().rstrip("/")
+        if not app_id or not secret:
+            return None
+        import urllib.request
+        req = urllib.request.Request(
+            f"{base}/orders/{quote(oid, safe='')}",
+            headers={"x-client-id": app_id, "x-client-secret": secret, "x-api-version": "2023-08-01", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            row = json.loads(resp.read().decode("utf-8") or "{}")
+        if not isinstance(row, dict):
+            return None
+        status = str(row.get("order_status") or "").lower()
+        paid = status in {"paid", "success", "active", "completed"}
+        meta = row.get("order_meta") if isinstance(row.get("order_meta"), dict) else {}
+        tags = row.get("order_tags") if isinstance(row.get("order_tags"), dict) else {}
+        kya = str(tags.get("kya_id") or meta.get("kya_id") or "")
+        tier = str(tags.get("tier") or meta.get("tier") or tags.get("plan") or "")
+        note = str(row.get("order_note") or "")
+        # infer tier from note/id heuristics only when clearly present
+        hay = f"{note} {oid}".lower()
+        if not tier:
+            for cand in ("enterprise", "pro", "plus", "meter_settlement", "meter"):
+                if cand in hay:
+                    tier = cand
+                    break
+        return {"ok": True, "paid": paid, "status": status, "kya_id": kya, "tier": tier, "order_id": oid, "provider": "cashfree", "raw": row}
+    except Exception:
+        return None
+
 @app.get("/pay/success")
 async def pay_success(provider: str = "", checkout_id: str = "", order_id: str = "", kya_id: str = "") -> Response:
-    """Payment return landing page. Never grants access on redirect alone."""
+    """Payment return landing page. Never grants access on redirect alone unless server-to-server verified."""
     base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
-    prov = html.escape(str(provider or "checkout")[:40])
-    ref = html.escape(str(checkout_id or order_id or "")[:120])
-    kid = html.escape(str(kya_id or "")[:120])
+    prov = str(provider or "checkout").strip().lower()
+    ref = str(checkout_id or order_id or "").strip()
+    kid = str(kya_id or "").strip()
+
+    verified = None
+    if prov == "polar" and ref:
+        verified = _pay_verify_polar(ref)
+    elif prov == "cashfree" and ref:
+        verified = _pay_verify_cashfree(ref)
+    elif ref and not prov:
+        # try best effort: prefer polar-looking ids? fall back cashfree
+        verified = _pay_verify_polar(ref) or _pay_verify_cashfree(ref)
+
+    paid = bool(verified and verified.get("paid"))
+    tier = str((verified or {}).get("tier") or "").strip().lower()
+    # infer tier from query only as display fallback, not activation
+    if not tier:
+        # common hint: order_id/ref may be prefixed; keep empty unless verified
+        tier = ""
+    kid = str((verified or {}).get("kya_id") or kid or "kya_anon").strip() or "kya_anon"
+    provider_name = str((verified or {}).get("provider") or prov or "checkout")
+    order_ref = str((verified or {}).get("order_id") or ref or "")
+
+    gpass_token = ""
+    gpass_payload = None
+    if paid and tier in {"plus", "pro", "enterprise", "meter_settlement", "meter"}:
+        try:
+            from grant import beacon as _beacon
+            tt = "meter" if tier in {"meter_settlement", "meter"} else tier
+            gp = _beacon.issue_gpass(kya_id=kid, tier=tt, order_id=order_ref, provider=provider_name, status="active" if tt != "meter" else "meter_settlement", ttl_seconds=30*24*3600)
+            gpass_token = str(gp.get("token") or "")
+            gpass_payload = _beacon.verify_gpass(gpass_token) or {"jti": gp.get("jti"), "tier": tt, "order_id": order_ref, "provider": provider_name}
+        except Exception:
+            gpass_token = ""
+
     lines = [
-        f"Provider: <code>{prov}</code>",
-        f"Reference: <code>{ref or 'pending'}</code>",
-        "Payment status is confirmed by webhook. This page does not activate a tier by itself.",
+        f"Provider: <code>{html.escape(provider_name[:40])}</code>",
+        f"Reference: <code>{html.escape(order_ref[:120] or 'pending')}</code>",
     ]
+    if paid:
+        lines.append("Payment status: <strong>verified paid</strong> (server-to-server).")
+        if gpass_token:
+            lines.append(f"Tier: <strong>{html.escape(str((gpass_payload or {}).get('tier') or tier))}</strong>")
+            lines.append("Your Grant capability token (shown once):")
+        else:
+            lines.append("Payment verified, but tier mapping was unavailable. Keep this reference for support.")
+    else:
+        lines.append("Payment status is confirmed by webhook or server verification. This page does not activate a tier by itself.")
+        if ref:
+            lines.append("Verification pending or unavailable for this reference.")
     if kid:
-        lines.append(f"KYA: <code>{kid}</code>")
+        lines.append(f"KYA: <code>{html.escape(kid[:120])}</code>")
+
+    action_url = f"{base}/account?kya_id={quote_plus(kid)}"
+    action_label = "Go to Account"
+    extra_html = ""
+    if gpass_token:
+        extra_html = f"<p style='margin-top:12px'><strong>gPass token (save now; shown once):</strong></p><pre style='white-space:pre-wrap;word-break:break-all;padding:12px;border:1px solid #ddd;border-radius:8px;background:#fafafa'>{html.escape(gpass_token)}</pre><p style='font-size:12px;color:#666'>Send as <code>X-Grant-Pass</code> or <code>Authorization: Bearer &lt;token&gt;</code>. Browser sessions also receive a secure cookie.</p>"
+
     body = _pay_page(
         title="Grant Payment Received",
-        heading="Payment return received",
+        heading="Payment return received" if not paid else "Payment verified",
         lines=lines,
-        action_url=f"{base}/account?kya_id={quote_plus(str(kya_id or 'kya_anon'))}",
-        action_label="Go to Account",
+        action_url=action_url,
+        action_label=action_label,
         back_href=f"{base}/pricing",
         back_label="Back to Pricing",
     )
-    return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+    if extra_html:
+        body = body.replace("</main>", extra_html + "</main>", 1) if "</main>" in body else body + extra_html
+    resp = HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+    if gpass_token:
+        resp.set_cookie("grant_pass", gpass_token, max_age=30*24*3600, path="/", httponly=True, secure=True, samesite="lax")
+    return resp
 
 @app.get("/pay/topup")
 async def pay_topup(kya_id: str = "", pack: str = "starter") -> Response:
@@ -17290,6 +17625,10 @@ async def mesh_page(q: str = "", limit: int = 50):
     cached = _mesh_cache_get(cache_key)
     if cached is not None:
         return HTMLResponse(cached, headers={**_mesh_headers(), "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400", "Content-Type": "text/html; charset=utf-8"})
+    if hasattr(dbmod, "postgres_enabled") and dbmod.postgres_enabled() and hasattr(dbmod, "db_available") and not dbmod.db_available():
+        payload = {"items": [], "count": 0, "total_executions": 0, "total_tokens_saved": 0, "total_self_heals": 0}
+        html_out = _mesh_html_page([], payload)
+        return HTMLResponse(html_out, headers={**_mesh_headers(), "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300", "Content-Type": "text/html; charset=utf-8"})
     from grant.mesh_engine import mesh_index_payload, seed_mesh_node_zero
     try:
         if not _INIT_DONE_THIS_PROCESS:

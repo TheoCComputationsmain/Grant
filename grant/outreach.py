@@ -47,6 +47,12 @@ def _org_key(domain: str, ip: str, ua: str) -> str:
 
 
 def ensure_tables() -> None:
+    try:
+        from grant import db as _db
+        if hasattr(_db, "db_available") and not _db.db_available():
+            return
+    except Exception:
+        pass
     with transaction() as conn:
         conn.execute(
             """
@@ -103,6 +109,12 @@ def _send_ses(*, domain: str, org_key: str, count: int, base_url: str) -> dict[s
 
 
 def maybe_trigger_outreach(*, user_agent: str, ip: str, path: str, count_hint: int = 1, threshold: int = 100) -> dict[str, Any]:
+    try:
+        from grant import db as _db
+        if hasattr(_db, "db_available") and not _db.db_available():
+            return {"ok": False, "sent": False, "skipped": "db_unavailable"}
+    except Exception:
+        pass
     """Deduped 30-day outreach trigger. Safe no-op when not configured."""
     try:
         ensure_tables()

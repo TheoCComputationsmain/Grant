@@ -92,6 +92,12 @@ def login_rate_limited(ip: str) -> bool:
 
 
 def ensure_founder_tables() -> None:
+    try:
+        from grant import db as _db
+        if hasattr(_db, "db_available") and not _db.db_available():
+            return
+    except Exception:
+        pass
     with connection() as conn:
         conn.execute(
             """
@@ -185,6 +191,12 @@ def classify_visit(path: str, user_agent: str, query: str = "") -> dict[str, Any
 def record_visit_event(*, path: str, user_agent: str = "", ip: str = "", query: str = "") -> None:
     """Classify and record stats. Best-effort, never raises."""
     try:
+        try:
+            from grant import db as _db
+            if hasattr(_db, "db_available") and not _db.db_available():
+                return
+        except Exception:
+            pass
         ensure_founder_tables()
         info = classify_visit(path, user_agent, query)
         if not (info["agent_visit"] or info["agent_search"] or info["human_page_view"]):

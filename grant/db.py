@@ -38,6 +38,63 @@ _POOL_MAX = max(0, min(32, int(os.environ.get("GRANT_DB_POOL_SIZE", "4") or "4")
 _RETRY_ATTEMPTS = max(1, min(6, int(os.environ.get("GRANT_DB_RETRIES", "3") or "3")))
 _RETRY_BASE_DELAY = max(0.01, min(0.5, float(os.environ.get("GRANT_DB_RETRY_DELAY", "0.05") or "0.05")))
 _CONNECT_TIMEOUT = max(1, min(30, int(os.environ.get("GRANT_DB_CONNECT_TIMEOUT", "5") or "5")))
+
+_DB_TIMEOUT_SECONDS = max(0.2, min(10.0, float(os.environ.get("GRANT_DB_TIMEOUT_SECONDS", "1.5") or "1.5")))
+_DB_CIRCUIT_COOLDOWN = max(5, min(300, int(os.environ.get("GRANT_DB_CIRCUIT_COOLDOWN_SECONDS", "60") or "60")))
+_DB_CIRCUIT_LOCK = Lock()
+_DB_CIRCUIT_OPEN_UNTIL = 0.0
+_DB_LAST_ERROR = ""
+_DB_LAST_OK_TS = 0.0
+
+
+class DBUnavailable(RuntimeError):
+    """Raised when Postgres is suspended/unreachable and circuit breaker is open."""
+
+
+def db_available() -> bool:
+    if not postgres_enabled():
+        return True
+    with _DB_CIRCUIT_LOCK:
+        return time.monotonic() >= _DB_CIRCUIT_OPEN_UNTIL
+
+
+def mark_db_failure(exc: Exception | None = None) -> None:
+    global _DB_CIRCUIT_OPEN_UNTIL, _DB_LAST_ERROR
+    if not postgres_enabled():
+        return
+    msg = type(exc).__name__ if exc is not None else "db_error"
+    with _DB_CIRCUIT_LOCK:
+        _DB_LAST_ERROR = msg[:120]
+        _DB_CIRCUIT_OPEN_UNTIL = max(_DB_CIRCUIT_OPEN_UNTIL, time.monotonic() + _DB_CIRCUIT_COOLDOWN)
+
+
+def mark_db_success() -> None:
+    global _DB_CIRCUIT_OPEN_UNTIL, _DB_LAST_ERROR, _DB_LAST_OK_TS
+    if not postgres_enabled():
+        return
+    with _DB_CIRCUIT_LOCK:
+        _DB_CIRCUIT_OPEN_UNTIL = 0.0
+        _DB_LAST_ERROR = ""
+        _DB_LAST_OK_TS = time.monotonic()
+
+
+def db_status() -> dict[str, Any]:
+    if not postgres_enabled():
+        return {"mode": "sqlite", "available": True}
+    with _DB_CIRCUIT_LOCK:
+        open_until = _DB_CIRCUIT_OPEN_UNTIL
+        last_error = _DB_LAST_ERROR
+        last_ok = _DB_LAST_OK_TS
+    now = time.monotonic()
+    return {
+        "mode": "postgres",
+        "available": now >= open_until,
+        "circuit_open": now < open_until,
+        "cooldown_seconds": _DB_CIRCUIT_COOLDOWN,
+        "last_error_type": last_error or None,
+        "last_ok_age_s": int(now - last_ok) if last_ok else None,
+    }
+
 _APP_ENV = os.environ.get("GRANT_APP_ENV", "development").strip().lower()
 # Vercel sets VERCEL=1 automatically; never depend on a manually configured
 # GRANT_APP_ENV to keep the ephemeral SQLite fallback out of production.
@@ -154,11 +211,15 @@ def _pool_put(raw: Any) -> bool:
 def _connect_postgres(psycopg: Any, dict_row: Any) -> Any:
     """Connect with bounded exponential backoff for transient Neon wake-ups."""
     last: Exception | None = None
+    timeout = max(1, min(_CONNECT_TIMEOUT, int(float(_DB_TIMEOUT_SECONDS) + 0.999)))
     for attempt in range(_RETRY_ATTEMPTS):
         try:
-            return psycopg.connect(_DSN, row_factory=dict_row, connect_timeout=_CONNECT_TIMEOUT)
+            raw = psycopg.connect(_DSN, row_factory=dict_row, connect_timeout=timeout)
+            mark_db_success()
+            return raw
         except Exception as exc:
             last = exc
+            mark_db_failure(exc)
             if not _is_transient(exc) or attempt == _RETRY_ATTEMPTS - 1:
                 raise
             time.sleep(_RETRY_BASE_DELAY * (2 ** attempt))
@@ -206,6 +267,8 @@ class Connection:
 
 def connection():
     if postgres_enabled():
+        if not db_available():
+            raise DBUnavailable("database circuit open")
         try:
             import psycopg
             from psycopg.rows import dict_row
@@ -215,6 +278,7 @@ def connection():
         if raw is None:
             raw = _connect_postgres(psycopg, dict_row)
             return Connection(raw)
+        mark_db_success()
         return Connection(raw, pooled=True)
     SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(SQLITE_PATH), timeout=10)

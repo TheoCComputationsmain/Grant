@@ -602,3 +602,311 @@ def test_homepage_shows_dual_rail_pricing_and_disclosure(api):
     assert "USD" in html
     assert "INR" in html
     assert "never holds funds or card data" in html.lower()
+
+
+
+def _load_provision_module():
+    import importlib.util
+    from pathlib import Path as _Path
+    path = _Path(__file__).resolve().parents[1] / "scripts" / "provision_polar.py"
+    spec = importlib.util.spec_from_file_location("grant_provision_polar", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+        self.status = 200
+
+    def read(self):
+        return json.dumps(self._payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def test_provision_polar_is_idempotent_when_all_resources_exist():
+    mod = _load_provision_module()
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        url = str(getattr(req, "full_url", getattr(req, "url", "")))
+        method = str(getattr(req, "get_method", lambda: "GET")())
+        calls.append((method, url))
+        if "/products/" in url and method == "GET":
+            return _FakeResponse([
+                {"id": f"p_{i}", "name": spec["name"], "recurring_interval": spec["recurring_interval"], "prices": spec["prices"]}
+                for i, spec in enumerate(mod.PRODUCTS)
+            ])
+        if "/webhooks/endpoints" in url and method == "GET":
+            return _FakeResponse([{"id": "wh_existing", "url": mod.WEBHOOK_URL, "format": "raw", "events": mod.WEBHOOK_EVENTS}])
+        raise AssertionError(f"unexpected {method} {url}")
+
+    result = mod.provision(urlopen=fake_urlopen, env={"POLAR_ACCESS_TOKEN": "tok_test"})
+    assert result["webhook_secret_captured"] is False
+    assert "POLAR_WEBHOOK_SECRET" not in result["env"]
+    assert result["products"] == {
+        "POLAR_PRODUCT_ID_PLUS": "p_0",
+        "POLAR_PRODUCT_ID_PRO": "p_1",
+        "POLAR_PRODUCT_ID_ENTERPRISE": "p_2",
+        "POLAR_PRODUCT_ID_METER": "p_3",
+    }
+    assert all(method == "GET" for method, _ in calls)
+
+
+def test_provision_polar_creates_missing_and_never_prints_secrets(capsys):
+    mod = _load_provision_module()
+    secret = "whsec_secret_should_never_print_12345"
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        url = str(getattr(req, "full_url", getattr(req, "url", "")))
+        method = str(getattr(req, "get_method", lambda: "GET")())
+        body = getattr(req, "data", None)
+        calls.append((method, url, body))
+        if "/products/" in url and method == "GET":
+            return _FakeResponse([])
+        if "/products/" in url and method == "POST":
+            payload = json.loads(body.decode("utf-8"))
+            return _FakeResponse({"id": f"new_{payload['name'].replace(' ', '_').lower()}"})
+        if "/webhooks/endpoints" in url and method == "GET":
+            return _FakeResponse([])
+        if "/webhooks/endpoints" in url and method == "POST":
+            return _FakeResponse({"id": "wh_new", "secret": secret})
+        raise AssertionError(f"unexpected {method} {url}")
+
+    result = mod.provision(urlopen=fake_urlopen, env={"POLAR_ACCESS_TOKEN": "tok_test"})
+    assert result["webhook_secret_captured"] is True
+    assert result["env"]["POLAR_WEBHOOK_SECRET"] == secret
+    assert len([c for c in calls if c[0] == "POST" and "/products/" in c[1]]) == 4
+    assert len([c for c in calls if c[0] == "POST" and "/webhooks/endpoints" in c[1]]) == 1
+
+    # CLI output must contain zero secret/token material.
+    mod.provision = lambda **kwargs: result
+    code = mod.main([])
+    assert code == 0
+    out = capsys.readouterr()
+    combined = out.out + out.err
+    assert secret not in combined
+    assert "tok_test" not in combined
+    assert "whsec_" not in combined
+
+
+def test_provision_polar_fails_loudly_on_catalog_mismatch():
+    mod = _load_provision_module()
+    bad = {"id": "p_bad", "name": "Grant Plus", "recurring_interval": "month", "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 4999}]}
+
+    def fake_urlopen(req, timeout=None):
+        url = str(getattr(req, "full_url", getattr(req, "url", "")))
+        method = str(getattr(req, "get_method", lambda: "GET")())
+        if "/products/" in url and method == "GET":
+            return _FakeResponse([bad])
+        raise AssertionError(f"unexpected {method} {url}")
+
+    try:
+        mod.provision(urlopen=fake_urlopen, env={"POLAR_ACCESS_TOKEN": "tok_test"})
+        assert False, "expected ProvisionError"
+    except mod.ProvisionError as exc:
+        assert "different fixed price" in str(exc)
+
+
+# --- v5.0.0 stateless fail-open / gPass tests ---
+
+def test_db_down_named_endpoints_return_200_with_zero_db_calls(monkeypatch):
+    from main import app
+    import grant.db as dbmod
+    import main as mainmod
+
+    calls = {"n": 0}
+    def boom(*a, **k):
+        calls["n"] += 1
+        raise RuntimeError("db suspended")
+    monkeypatch.setattr(dbmod, "postgres_enabled", lambda: True)
+    monkeypatch.setattr(dbmod, "db_available", lambda: False)
+    monkeypatch.setattr(dbmod, "connection", boom)
+    monkeypatch.setattr(dbmod, "transaction", boom)
+    monkeypatch.setattr(mainmod, "init_db", lambda: None)
+    monkeypatch.setenv("GRANT_RESILIENCE_DB_FALLBACK", "0")
+
+    c = TestClient(app)
+    r = c.get("/health/ready")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "ready"
+    assert body["mode"] == "stateless-degraded"
+    assert body["database"] == "unavailable"
+    assert body["pool"]["max"] == 4
+    r = c.get("/")
+    assert r.status_code == 200
+    r = c.get("/mesh")
+    assert r.status_code == 200
+    r = c.post("/dns-query", json={"name": "example.com", "type": "A"})
+    assert r.status_code == 200
+    assert isinstance(r.json().get("Answer"), list)
+    r = c.post("/api/mcp", json={"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})
+    assert r.status_code == 200
+    assert "result" in r.json()
+    r = c.post("/api/mcp", json={"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"grant_discover_tools","arguments":{"query":"dns","limit":3}}})
+    assert r.status_code == 200
+    j = r.json()
+    assert "result" in j
+    assert calls["n"] == 0
+
+
+def test_pay_success_verifies_polar_and_mints_gpass_cookie(monkeypatch):
+    from main import app
+    import grant.db as dbmod
+
+    def boom(*a, **k):
+        raise RuntimeError("db suspended")
+    monkeypatch.setattr(dbmod, "postgres_enabled", lambda: True)
+    monkeypatch.setattr(dbmod, "db_available", lambda: False)
+    monkeypatch.setattr(dbmod, "connection", boom)
+    monkeypatch.setattr(dbmod, "transaction", boom)
+
+    class _Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b'{"id":"co_123","status":"succeeded","paid":true,"metadata":{"kya_id":"kya_test","tier":"pro"}}'
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=1.5: _Resp())
+    monkeypatch.setenv("POLAR_ACCESS_TOKEN", "test")
+
+    c = TestClient(app)
+    r = c.get("/pay/success", params={"provider":"polar","checkout_id":"co_123","kya_id":"kya_test"})
+    assert r.status_code == 200
+    assert "verified paid" in r.text.lower()
+    assert any(k.lower()=="set-cookie" and "grant_pass=" in v for k,v in r.headers.items())
+    import re as _re
+    m = _re.search(r"<pre[^>]*>([^<]+)</pre>", r.text)
+    assert m, r.text[:500]
+    token = m.group(1).strip()
+    from grant.beacon import verify_gpass
+    payload = verify_gpass(token)
+    assert payload is not None
+    assert payload["tier"] == "pro"
+    assert payload["order_id"] == "co_123"
+    assert payload["provider"] == "polar"
+    assert payload["jti"]
+
+
+def test_pay_success_verifies_cashfree_and_mints_gpass(monkeypatch):
+    from main import app
+    import grant.db as dbmod
+
+    def boom(*a, **k):
+        raise RuntimeError("db suspended")
+    monkeypatch.setattr(dbmod, "postgres_enabled", lambda: True)
+    monkeypatch.setattr(dbmod, "db_available", lambda: False)
+    monkeypatch.setattr(dbmod, "connection", boom)
+    monkeypatch.setattr(dbmod, "transaction", boom)
+
+    class _Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b'{"order_id":"order_plus_1","order_status":"PAID","order_tags":{"kya_id":"kya_c","tier":"plus"}}'
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=1.5: _Resp())
+    monkeypatch.setenv("CASHFREE_APP_ID", "id")
+    monkeypatch.setenv("CASHFREE_SECRET_KEY", "sec")
+    monkeypatch.setenv("CASHFREE_API_BASE", "https://sandbox.cashfree.com/pg")
+
+    c = TestClient(app)
+    r = c.get("/pay/success", params={"provider":"cashfree","order_id":"order_plus_1","kya_id":"kya_c"})
+    assert r.status_code == 200
+    import re as _re
+    m = _re.search(r"<pre[^>]*>([^<]+)</pre>", r.text)
+    assert m
+    from grant.beacon import verify_gpass
+    payload = verify_gpass(m.group(1).strip())
+    assert payload is not None
+    assert payload["tier"] == "plus"
+    assert payload["provider"] == "cashfree"
+
+
+def test_webhooks_mint_gpass_while_db_down(monkeypatch):
+    from main import app
+    import grant.db as dbmod
+    import grant.billing as billing
+    import grant.monetization as gm
+    import base64, hmac, hashlib
+
+    def boom(*a, **k):
+        raise RuntimeError("db suspended")
+    monkeypatch.setattr(dbmod, "postgres_enabled", lambda: True)
+    monkeypatch.setattr(dbmod, "db_available", lambda: False)
+    monkeypatch.setattr(dbmod, "connection", boom)
+    monkeypatch.setattr(dbmod, "transaction", boom)
+
+    c = TestClient(app)
+
+    # Polar webhook (signature verified via mocked verifier)
+    monkeypatch.setenv("POLAR_WEBHOOK_SECRET", "whsec_test")
+    import grant.polar as polar
+    monkeypatch.setattr(polar, "verify_webhook", lambda **k: (True, "ok"))
+    payload = {
+        "type": "order.paid",
+        "data": {"id":"ord_1","checkout_id":"co_1","status":"paid","amount":5000,"currency":"USD","metadata":{"kya_id":"kya_p","tier":"plus"}}
+    }
+    raw = json.dumps(payload, separators=(",",":"), ensure_ascii=False).encode("utf-8")
+    r = c.post("/webhooks/polar", content=raw, headers={"webhook-id": "msg_1", "webhook-timestamp": "1700000000", "webhook-signature": "v1,sig", "content-type":"application/json"})
+    assert r.status_code == 202
+    j = r.json()
+    assert j["ok"] is True
+    assert j["gpass"]
+    from grant.beacon import verify_gpass
+    p = verify_gpass(j["gpass"])
+    assert p and p["tier"] == "plus" and p["provider"] == "polar"
+    assert p["jti"]
+
+    # Cashfree webhook (billing handler) with valid signature
+    monkeypatch.setenv("CASHFREE_WEBHOOK_SECRET", "cfsecret")
+    import main as mainmod
+    monkeypatch.setattr(mainmod, "CASHFREE_WEBHOOK_SECRET", "cfsecret")
+    monkeypatch.setattr(billing, "verify_webhook", lambda *a, **k: True)
+    monkeypatch.setattr(gm, "paid_event_from_payload", lambda payload: {"event_id":"evt_cf_1","cf_order_id":"order_cf_1","kya_id":"kya_cf","target_ref":"","amount_paise":5000,"currency":"INR","purpose":"plus_subscription","event_type":"ORDER_PAID","status":"PAID","tier":"plus"})
+    raw2 = json.dumps({"type":"ORDER_PAID","data":{"order":{"order_id":"order_cf_1"}}}).encode("utf-8")
+    r2 = c.post("/webhooks/cashfree", content=raw2, headers={"x-webhook-signature":"sig","x-webhook-timestamp":"123","content-type":"application/json"})
+    assert r2.status_code == 200
+    j2 = r2.json()
+    assert j2["ok"] is True
+    assert j2.get("gpass")
+    p2 = verify_gpass(j2["gpass"])
+    assert p2 and p2["tier"] == "plus" and p2["provider"] == "cashfree"
+    assert p2["jti"]
+
+
+def test_gpass_header_cookie_elevates_and_revocation_blocks(monkeypatch):
+    from main import app
+    import grant.db as dbmod
+    from grant.beacon import issue_gpass
+
+    def boom(*a, **k):
+        raise RuntimeError("db suspended")
+    monkeypatch.setattr(dbmod, "postgres_enabled", lambda: True)
+    monkeypatch.setattr(dbmod, "db_available", lambda: False)
+    monkeypatch.setattr(dbmod, "connection", boom)
+    monkeypatch.setattr(dbmod, "transaction", boom)
+
+    gp = issue_gpass(kya_id="kya_paid", tier="pro", order_id="ord_pro_1", provider="polar", status="active", ttl_seconds=3600)
+    token = gp["token"]
+    c = TestClient(app)
+
+    r = c.post("/api/mcp", json={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"grant_beacon_dns","arguments":{"name":"api.openai.com","type":"A"}}}, headers={"x-grant-pass": token})
+    assert r.status_code == 200
+    assert r.headers.get("X-Grant-Gate") == "green"
+
+    c2 = TestClient(app)
+    c2.cookies.set("grant_pass", token)
+    r2 = c2.post("/api/mcp", json={"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"grant_beacon_dns","arguments":{"name":"api.openai.com","type":"A"}}})
+    assert r2.status_code == 200
+    assert r2.headers.get("X-Grant-Gate") == "green"
+
+    monkeypatch.setenv("GRANT_REVOKED_IDS", gp["jti"])
+    c3 = TestClient(app)
+    r3 = c3.post("/api/mcp", json={"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"grant_beacon_dns","arguments":{"name":"api.openai.com","type":"A"}}}, headers={"x-grant-pass": token})
+    assert r3.status_code == 200
+    assert r3.headers.get("X-Grant-Gate") != "green"
