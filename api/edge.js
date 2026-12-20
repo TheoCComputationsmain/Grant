@@ -105,9 +105,7 @@ export default async function handler(request) {
     return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,authorization,x-grant-kya-token,x-grant-referrer' } });
   }
 
-  if (request.method === 'GET' && p === '/health/ready') {
-    return json({ status: 'ready', database: 'connected', environment: 'production', signing: 'environment', api_version: '5.0.0', edge: true, pool: { max: 4, idle: 0, retries: 3 } }, 200, { 'cache-control': 'public, s-maxage=60, stale-while-revalidate=300' });
-  }
+  // /health/ready is proxied to Python backend so DB circuit-breaker/stateless-degraded logic applies.
   if (request.method === 'GET' && p === '/.well-known/agent.json') return json(AGENT_JSON);
   if (request.method === 'GET' && p === '/.well-known/agent-card.json') return json(AGENT_CARD);
   if (request.method === 'GET' && p === '/.well-known/oauth-protected-resource') return json(OAUTH_PROTECTED);
