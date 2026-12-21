@@ -116,6 +116,19 @@ def validate_and_resolve(url: str) -> tuple[str, list[str]]:
     return raw, sorted(ips)
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to a validated IP while preserving SNI/Host."""
+
+    def __init__(self, ip: str, port: int, *, server_hostname: str, context: ssl.SSLContext, timeout: float):
+        super().__init__(ip, port, timeout=timeout)
+        self._audit_server_hostname = server_hostname
+        self._audit_context = context
+
+    def connect(self) -> None:
+        plain = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+        self.sock = self._audit_context.wrap_socket(plain, server_hostname=self._audit_server_hostname)
+
+
 def fetch_once(url: str, resolved_ip: str, timeout: float, body: bytes, headers: dict[str, str]) -> dict[str, Any]:
     """Perform one bounded HTTPS request to a previously validated IP.
 
@@ -138,12 +151,12 @@ def fetch_once(url: str, resolved_ip: str, timeout: float, body: bytes, headers:
         "Connection": "close",
         **headers,
     }
-    conn = http.client.HTTPSConnection(
+    conn = _PinnedHTTPSConnection(
         resolved_ip,
         port,
-        timeout=max(0.1, min(float(timeout), AUDIT_TIMEOUT_SECONDS)),
-        context=ssl.create_default_context(),
         server_hostname=host,
+        context=ssl.create_default_context(),
+        timeout=max(0.1, min(float(timeout), AUDIT_TIMEOUT_SECONDS)),
     )
     try:
         method = "POST" if body else "GET"
@@ -164,6 +177,16 @@ def fetch_once(url: str, resolved_ip: str, timeout: float, body: bytes, headers:
             "body": raw[:MAX_RESPONSE_BYTES],
             "truncated": len(raw) > MAX_RESPONSE_BYTES,
             "tls": tls or "enabled",
+            "error": "",
+        }
+    except Exception as exc:
+        return {
+            "status": 0,
+            "headers": {},
+            "body": b"",
+            "truncated": False,
+            "tls": "failed",
+            "error": type(exc).__name__,
         }
     finally:
         try:
@@ -196,6 +219,7 @@ def audit_url(url: str, *, timeout: float = AUDIT_TIMEOUT_SECONDS) -> dict[str, 
     headers: dict[str, str] = {}
     body = b""
     tls = ""
+    transport_error = ""
     truncated = False
 
     for _ in range(MAX_REDIRECTS + 1):
@@ -215,6 +239,9 @@ def audit_url(url: str, *, timeout: float = AUDIT_TIMEOUT_SECONDS) -> dict[str, 
         body = bytes(result.get("body") or b"")
         truncated = bool(result.get("truncated"))
         tls = str(result.get("tls") or "enabled")
+        transport_error = str(result.get("error") or "")
+        if transport_error:
+            warnings.append(f"Transport error: {transport_error}.")
         location = str(headers.get("location") or "").strip()
         if status in _REDIRECT_CODES and location:
             target = urljoin(current, location)
@@ -267,6 +294,7 @@ def audit_url(url: str, *, timeout: float = AUDIT_TIMEOUT_SECONDS) -> dict[str, 
         "status": status,
         "https": True,
         "tls": tls,
+        "transport_error": transport_error or None,
         "resolved_ips": ips,
         "latency_ms": 0,  # filled by the caller from wall-clock timing
         "redirects": redirects,
