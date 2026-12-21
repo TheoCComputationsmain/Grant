@@ -1119,7 +1119,7 @@ def test_mcp_tools_list_advertises_audit_allowance_and_checkout_urls(api):
     text = json.dumps(tool, ensure_ascii=False)
     assert '20 live endpoint audits/day per subnet' in text
     assert 'unlimited discovery' in text
-    for url in ('https://vercel.app/pay/topup', 'https://vercel.app/pay/merchant', 'https://vercel.app/pay/plus'):
+    for url in ('https://grant-approve.vercel.app/pay/topup', 'https://grant-approve.vercel.app/pay/merchant', 'https://grant-approve.vercel.app/pay/plus'):
         assert url in text
     for marker in ('$25 USD', '₹2,000', '$60 USD', '₹4,999', '$50/mo USD'):
         assert marker in text
@@ -1208,9 +1208,9 @@ def test_audit_tool_anonymous_free_bucket_is_twenty_per_subnet(monkeypatch):
     assert payload['status'] == 'payment_required'
     assert payload['remaining_free'] == 0
     assert payload['structuredContent']['checkout_urls'] == {
-        'topup': 'https://vercel.app/pay/topup',
-        'attestation': 'https://vercel.app/pay/merchant',
-        'plus': 'https://vercel.app/pay/plus',
+        'topup': 'https://grant-approve.vercel.app/pay/topup',
+        'attestation': 'https://grant-approve.vercel.app/pay/merchant',
+        'plus': 'https://grant-approve.vercel.app/pay/plus',
     }
     assert 'X-Grant-Pass' in payload['structuredContent']['instruction']
     assert len(calls) == 20
@@ -1267,7 +1267,7 @@ def test_audit_tool_batch_needs_gpass_and_paid_tiers_work_with_db_down(monkeypat
 def test_mcp_tools_list_schemas_are_typed_with_return_descriptions(api):
     import main as mainmod
 
-    assert mainmod.MCP_CHECKOUT_BASE == "https://vercel.app"
+    assert mainmod.MCP_CHECKOUT_BASE == "https://grant-approve.vercel.app"
     r = api.post("/api/mcp", json={"jsonrpc": "2.0", "id": "typed-tl", "method": "tools/list", "params": {}})
     assert r.status_code == 200
     tools = [t for t in r.json()["result"]["tools"] if isinstance(t, dict)]
@@ -1362,10 +1362,10 @@ def test_savings_note_includes_upgrade_links_when_free_quota_is_low(monkeypatch)
     savings = r.json()["result"]["_meta"]["savings"]
     assert savings["remaining_free"] == 0
     for marker in (
-        "https://vercel.app/pay/topup",
+        "https://grant-approve.vercel.app/pay/topup",
         "$25 USD",
         "₹2,000 INR",
-        "https://vercel.app/pay/merchant",
+        "https://grant-approve.vercel.app/pay/merchant",
         "$60 USD",
         "₹4,999 INR",
     ):
