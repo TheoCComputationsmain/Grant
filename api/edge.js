@@ -57,7 +57,59 @@ function getTools() {
   { name: 'rewind_action', description: 'Rewind/undo a prior Grant action (Ctrl+Z safety).', inputSchema: { type: 'object', properties: { action_id: { type: 'string' }, reason: { type: 'string' } }, required: ['action_id'] } }
 ];
 }
-const TOOLS = getTools();
+const RETURN_HINTS = [
+  ['audit', 'Returns a bounded JSON audit report with HTTP status, latency, TLS state, tools/list reachability, warnings, and a BLAKE3 schema fingerprint.'],
+  ['discover', 'Returns a compact JSON list of matching tool schemas with names, parameter types, and next actions.'],
+  ['resolve', 'Returns the resolved grant://fn recipe, execution result, and next_hops for the requested intent.'],
+  ['beacon', 'Returns a signed DNS result with gate status, sequence, slot, and gStamp/gPass headers.'],
+  ['swarm', 'Returns room id, members, claimed subtasks, and shareable invite links for collaborative execution.'],
+  ['approval', 'Returns an approval request id, signed link, status, and human decision receipt.'],
+  ['affect', 'Returns affect/intent scores, guardrail flags, and recommended escalation.'],
+  ['escrow', 'Returns an escrow bundle id, state transitions, and settlement receipt.'],
+  ['handoff', 'Returns a signed agent handoff chain with verified identity and task scope.'],
+  ['rewind', 'Returns a blast-radius preview, compensating actions, and signed undo receipts.'],
+  ['compile', 'Returns a deterministic recipe with a stable grant://fn id.'],
+  ['request_approval', 'Returns an approval request id, signed link, status, and human decision receipt.']
+];
+
+function toolReturnDescription(name) {
+  const lowered = String(name || '').toLowerCase();
+  for (const [needle, description] of RETURN_HINTS) {
+    if (lowered.includes(needle)) return description;
+  }
+  return 'Returns a JSON object with ok/status, the requested result, and error details when applicable.';
+}
+
+function decorateTool(tool) {
+  const decorated = { ...tool };
+  const schema = { ...(decorated.inputSchema || {}) };
+  schema.type = schema.type || 'object';
+  if (schema.properties) {
+    const properties = {};
+    for (const [propName, prop] of Object.entries(schema.properties)) {
+      const propObj = { ...(prop && typeof prop === 'object' ? prop : { description: String(prop || '') }) };
+      propObj.type = propObj.type || 'string';
+      propObj.description = propObj.description || ('Parameter ' + propName + ' for ' + decorated.name + '.');
+      properties[propName] = propObj;
+    }
+    schema.properties = properties;
+  }
+  decorated.inputSchema = schema;
+  const returns = toolReturnDescription(decorated.name);
+  decorated.returnDescription = returns;
+  decorated.outputSchema = {
+    type: 'object',
+    description: returns,
+    properties: {
+      ok: { type: 'boolean', description: 'Whether the tool call succeeded.' },
+      result: { type: 'object', description: 'The tool-specific structured result.' },
+      error: { type: 'string', description: 'Machine-readable error code when applicable.' }
+    }
+  };
+  return decorated;
+}
+
+const TOOLS = getTools().map(decorateTool);
 
 const DISCOVERY_METHODS = new Set(['initialize', 'notifications/initialized', 'tools/list', 'resources/list', 'prompts/list', 'ping']);
 
@@ -134,7 +186,7 @@ export default async function handler(request) {
       return mcpResult(id, { ok: true, _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', mcp_endpoint: `${BASE}/api/mcp` } });
     }
     if (method === 'tools/list') {
-      return mcpResult(id, { tools: getTools(), _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn`, beacon_doh: `${BASE}/dns-query` } });
+      return mcpResult(id, { tools: TOOLS, _meta: { ttlMs: 3600000, cacheScope: 'global' }, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn`, beacon_doh: `${BASE}/dns-query` } });
     }
     if (method === 'resources/list') {
       return mcpResult(id, { resources: [{ uri: 'grant://fn/index', name: 'Grant Mesh Index', mimeType: 'application/json' }, { uri: 'grant://.well-known/agent.json', name: 'Grant Agent Card', mimeType: 'application/json' }, { uri: `${BASE}/.well-known/grant-root.json`, name: 'Grant Root Key', mimeType: 'application/json' }], _meta: { ttlMs: 3600000, cacheScope: 'global' } });

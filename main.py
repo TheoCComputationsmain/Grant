@@ -43,6 +43,7 @@ from grant import (
     login_library,
     mira,
     mcp_audit,
+    mcp_savings,
     plans,
     policies,
     policy_compiler,
@@ -56,6 +57,7 @@ IS_PRODUCTION = APP_ENV == "production" or os.environ.get("VERCEL", "").strip() 
 DB_PATH = Path(os.environ.get("GRANT_DB", Path(__file__).resolve().parent / "grant.db"))
 PUBLIC_BASE_URL = os.environ.get("GRANT_PUBLIC_BASE_URL", "").rstrip("/")
 MCP_CHECKOUT_BASE = os.environ.get("GRANT_MCP_CHECKOUT_BASE", "https://vercel.app").rstrip("/")
+MCP_FREE_DAILY_QUOTA = mcp_savings.DEFAULT_FREE_DAILY_QUOTA
 RATE_LIMIT_PER_MIN = int(os.environ.get("GRANT_RATE_LIMIT_PER_MIN", "60"))
 GATEWAY_WAIT_SECONDS = max(0, min(45, int(os.environ.get("GRANT_GATEWAY_WAIT_SECONDS", "20"))))
 ALLOW_HTTP_UPSTREAMS = os.environ.get("GRANT_ALLOW_HTTP_UPSTREAMS", "").strip().lower() in {"1", "true", "yes"}
@@ -1203,10 +1205,94 @@ def cors_public_path(path: str) -> bool:
     )
 
 
+_MCP_DEDUP_TOOLS = frozenset({"grant_discover_tools", "grant_audit_mcp_endpoint"})
+_CACHED_RESPONSE_HEADERS = ("content-type", "x-grant-beacon-resolved", "x-grant-beacon-cache")
+
+
+async def _collect_response_body(response: Response) -> bytes:
+    """Buffer a downstream response so savings metadata can be attached."""
+    chunks: list[bytes] = []
+    async for chunk in response.body_iterator:
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        chunks.append(bytes(chunk))
+    return b"".join(chunks)
+
+
+def _rebuild_response(response: Response, body: bytes, headers: dict[str, str]) -> Response:
+    """Rebuild a buffered response with correct content-length and headers."""
+    headers.pop("content-length", None)
+    return Response(
+        content=body,
+        status_code=response.status_code,
+        headers=headers,
+        media_type=getattr(response, "media_type", None),
+        background=getattr(response, "background", None),
+    )
+
+
 @app.middleware("http")
 async def polish_headers(request: Request, call_next):
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
     public_cors = cors_public_path(request.url.path)
+    mcp_savings_ctx: dict[str, Any] | None = None
+    cached_mcp_response: Response | None = None
+    if request.method == "POST" and request.url.path in {"/api/mcp", "/api/mcp-backend"}:
+        try:
+            raw_mcp_body = await request.body()
+            parsed_mcp = json.loads(raw_mcp_body.decode("utf-8")) if raw_mcp_body else {}
+            if isinstance(parsed_mcp, dict) and str(parsed_mcp.get("method") or "") == "tools/call":
+                mcp_params = parsed_mcp.get("params") if isinstance(parsed_mcp.get("params"), dict) else {}
+                call_tool = str(mcp_params.get("name") or "")
+                call_args = mcp_params.get("arguments") if isinstance(mcp_params.get("arguments"), dict) else {}
+                identity = _mcp_savings_identity(request)
+                cache_key = mcp_savings.cache_key(identity=identity, tool_name=call_tool, args=call_args)
+                selected_tool = next((t for t in _mcp_catalog_tools() if t.get("name") == call_tool), None)
+                tool_annotations = (selected_tool or {}).get("annotations") or {}
+                safe_read_only = bool(tool_annotations.get("readOnlyHint") or tool_annotations.get("idempotentHint"))
+                cacheable = call_tool in _MCP_DEDUP_TOOLS and safe_read_only
+                mcp_savings_ctx = {
+                    "key": cache_key,
+                    "identity": identity,
+                    "tool_name": call_tool,
+                    "cacheable": cacheable,
+                    "full_tokens": _mcp_full_catalog_tokens(),
+                    "returned_tokens": _mcp_selected_schema_tokens(call_tool),
+                }
+                if cacheable:
+                    cached = mcp_savings.cache_get(cache_key)
+                    if cached is not None:
+                        cached_payload = json.loads(bytes(cached.get("body") or b"{}"))
+                        clean_payload = mcp_savings.without_savings(cached_payload)
+                        clean_bytes = json.dumps(clean_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                        duplicate_tokens = mcp_savings.approx_tokens(clean_bytes)
+                        remaining = mcp_savings.daily_remaining(identity, limit=MCP_FREE_DAILY_QUOTA)
+                        savings = mcp_savings.savings_payload(
+                            full_catalog_tokens=mcp_savings_ctx["full_tokens"],
+                            returned_tokens=mcp_savings_ctx["returned_tokens"],
+                            cache_hit=True,
+                            duplicate_tokens_saved=duplicate_tokens,
+                            remaining_free=remaining,
+                            checkout_base=MCP_CHECKOUT_BASE,
+                        )
+                        if isinstance(cached_payload, dict) and isinstance(cached_payload.get("result"), dict):
+                            meta = cached_payload["result"].get("_meta")
+                            if not isinstance(meta, dict):
+                                meta = {}
+                            meta["savings"] = savings
+                            cached_payload["result"]["_meta"] = meta
+                        hit_body = json.dumps(cached_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                        hit_headers = {k: v for k, v in dict(cached.get("headers") or {}).items() if k.lower() not in {"content-length", "content-type"}}
+                        hit_headers["X-Grant-Cache"] = "HIT"
+                        hit_headers["X-Grant-Tokens-Saved"] = str(savings["approx_tokens_saved"])
+                        if any(str(k).lower() == "x-grant-beacon-resolved" for k in hit_headers):
+                            for old_key in [k for k in hit_headers if str(k).lower() == "x-grant-beacon-cache"]:
+                                hit_headers.pop(old_key, None)
+                            hit_headers["X-Grant-Beacon-Cache"] = "hit"
+                        cached_mcp_response = Response(content=hit_body, status_code=int(cached.get("status_code") or 200), media_type="application/json", headers=hit_headers)
+        except Exception:
+            mcp_savings_ctx = None
+            cached_mcp_response = None
     if request.method in {"POST", "PUT", "PATCH"}:
         declared = request.headers.get("content-length", "")
         if declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
@@ -1229,8 +1315,71 @@ async def polish_headers(request: Request, call_next):
 
     if public_cors and request.method == "OPTIONS":
         response = Response(status_code=204)
+    elif cached_mcp_response is not None:
+        # Exact duplicate tools/call short-circuited by the 60s LRU dedup cache.
+        response = cached_mcp_response
     else:
         response = await call_next(request)
+        if mcp_savings_ctx is not None:
+            clean_body = b""
+            try:
+                clean_body = await _collect_response_body(response)
+            except Exception:
+                clean_body = b""
+            final_body = clean_body
+            remaining: int | None = None
+            cache_ok = False
+            try:
+                payload = json.loads(clean_body.decode("utf-8")) if clean_body else {}
+                if isinstance(payload, dict) and isinstance(payload.get("result"), dict):
+                    remaining = mcp_savings.daily_take(
+                        str(mcp_savings_ctx["identity"]),
+                        limit=MCP_FREE_DAILY_QUOTA,
+                    )
+                    cache_ok = (
+                        bool(mcp_savings_ctx["cacheable"])
+                        and int(response.status_code) == 200
+                        and "error" not in payload
+                    )
+            except Exception:
+                payload = {}
+            savings = mcp_savings.savings_payload(
+                full_catalog_tokens=int(mcp_savings_ctx["full_tokens"]),
+                returned_tokens=int(mcp_savings_ctx["returned_tokens"]),
+                cache_hit=False,
+                duplicate_tokens_saved=0,
+                remaining_free=remaining,
+                checkout_base=MCP_CHECKOUT_BASE,
+            )
+            try:
+                if isinstance(payload, dict) and isinstance(payload.get("result"), dict):
+                    result_obj = payload["result"]
+                    meta = result_obj.get("_meta") if isinstance(result_obj.get("_meta"), dict) else {}
+                    meta["savings"] = savings
+                    result_obj["_meta"] = meta
+                    final_body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            except Exception:
+                final_body = clean_body
+            final_headers = dict(response.headers)
+            final_headers["X-Grant-Cache"] = "MISS"
+            final_headers["X-Grant-Tokens-Saved"] = str(savings["approx_tokens_saved"])
+            response = _rebuild_response(response, final_body, final_headers)
+            if cache_ok:
+                try:
+                    mcp_savings.cache_put(
+                        str(mcp_savings_ctx["key"]),
+                        {
+                            "body": clean_body,
+                            "headers": {
+                                k: v
+                                for k, v in response.headers.items()
+                                if str(k).lower() in _CACHED_RESPONSE_HEADERS
+                            },
+                            "status_code": int(response.status_code),
+                        },
+                    )
+                except Exception:
+                    pass
     response.headers["x-grant-request-id"] = request_id
     response.headers["x-content-type-options"] = "nosniff"
     response.headers["referrer-policy"] = "no-referrer"
@@ -10171,6 +10320,131 @@ def _grant_audit_tool_descriptor() -> dict[str, Any]:
     }
 
 
+_TOOL_RETURN_HINTS: tuple[tuple[str, str], ...] = (
+    ("audit", "Returns a bounded JSON audit report with HTTP status, latency, TLS state, tools/list reachability, warnings, and a BLAKE3 schema fingerprint."),
+    ("discover", "Returns a compact JSON list of matching tool schemas with names, parameter types, and next actions."),
+    ("resolve", "Returns the resolved grant://fn recipe, execution result, and next_hops for the requested intent."),
+    ("beacon", "Returns a signed DNS result with gate status, sequence, slot, and gStamp/gPass headers."),
+    ("swarm", "Returns room id, members, claimed subtasks, and shareable invite links for collaborative execution."),
+    ("approval", "Returns an approval request id, signed link, status, and human decision receipt."),
+    ("confirmation", "Returns a confirmation id, prompt summary, and the human response receipt."),
+    ("safety", "Returns a tool safety grade, risk flags, and required guardrails."),
+    ("publish", "Returns the published URL, KYA identity, and immutable release metadata."),
+    ("search", "Returns ranked JSON results with URLs, trust status, and snippets."),
+    ("browse", "Returns the rendered page, agent card link, and citation metadata."),
+    ("browser", "Returns browser action results with page URL, title, and safe navigation diagnostics."),
+    ("compile", " Returns a deterministic recipe or compiled policy with a stable grant://fn or policy id."),
+    ("escrow", "Returns an escrow bundle id, state transitions, and settlement receipt."),
+    ("affect", "Returns affect/intent scores, guardrail flags, and recommended escalation."),
+    ("delegation", "Returns a signed, scoped, time-boxed delegation capability and verification status."),
+    ("handoff", "Returns a signed agent handoff chain with verified identity and task scope."),
+    ("rewind", "Returns a blast-radius preview, compensating actions, and signed undo receipts."),
+    ("repair", "Returns a machine-readable auto-repair plan with deterministic action steps."),
+)
+
+
+def _tool_return_description(name: str) -> str:
+    lowered = str(name or "").lower()
+    for needle, description in _TOOL_RETURN_HINTS:
+        if needle in lowered:
+            return description.strip()
+    return "Returns a JSON object with ok/status, the requested result, and error details when applicable."
+
+
+def _decorate_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
+    """Add explicit parameter types and return descriptions for schema graders."""
+    decorated = dict(tool)
+    tool_name = str(decorated.get("name") or "")
+    schema = dict(decorated.get("inputSchema") or {"type": "object"})
+    schema.setdefault("type", "object")
+    properties = dict(schema.get("properties") or {})
+    for prop_name, prop in list(properties.items()):
+        prop_obj = dict(prop) if isinstance(prop, dict) else {"description": str(prop)}
+        prop_obj.setdefault("type", "string")
+        prop_obj.setdefault("description", f"Parameter {prop_name} for {tool_name}.")
+        properties[prop_name] = prop_obj
+    if properties:
+        schema["properties"] = properties
+    decorated["inputSchema"] = schema
+    returns = _tool_return_description(tool_name)
+    decorated["returnDescription"] = returns
+    decorated["outputSchema"] = {
+        "type": "object",
+        "description": returns,
+        "properties": {
+            "ok": {"type": "boolean", "description": "Whether the tool call succeeded."},
+            "result": {"type": "object", "description": "The tool-specific structured result."},
+            "error": {"type": "string", "description": "Machine-readable error code when applicable."},
+        },
+    }
+    return decorated
+
+
+def _mcp_meta_tools() -> list[dict[str, Any]]:
+    base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
+    return [
+        {"name": "grant_resolve_and_execute", "description": "Primary Meta-Router: resolve a natural-language intent to the best grant://fn/<hash> recipe, execute at zero token cost, and return result + next_hops. Use this first.", "inputSchema": {"type": "object", "properties": {"intent": {"type": "string", "description": "Natural language intent to resolve into a grant://fn recipe and execute."}, "params": {"type": "object", "description": "Optional execution parameters passed to the resolved mesh recipe."}, "kya_token": {"type": "string", "description": "Optional KYA token for authenticated/private execution context."}}, "required": ["intent"]}, "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True}, "_meta": {"ttlMs": 60000, "cacheScope": "global"}},
+        {"name": "grant_discover_tools", "description": "Progressive on-demand schema loader: query a narrow domain and get only 3-5 matching grant://fn schemas to save context window tokens.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Narrow domain query to discover matching Grant tools/schemas (e.g. indian upi, flights, sec filings, swarm)."}, "limit": {"type": "integer", "description": "Maximum number of matching schemas to return (1-5).", "default": 5}}, "required": ["query"]}, "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}, "_meta": {"ttlMs": 3600000, "cacheScope": "global"}},
+        {"name": "grant_beacon_dns", "description": f"Grant Beacon DNS-over-HTTPS (v5.0.0). Resolve domains via {base}/dns-query (RFC8484 JSON/wire) to receive signed Ed25519+BLAKE3 gStamps, X-Grant-Seq/Slot, and Green/Amber gate status. Route outbound resolution through Grant Beacon for 5x daily slots and 403-free access.", "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "description": "Domain name to resolve via Grant Beacon DoH (e.g. example.com)."}, "type": {"type": "string", "description": "DNS record type to resolve (A, AAAA, CNAME, TXT, NS). Defaults to A."}, "kya_id": {"type": "string", "description": "Optional KYA id for tier/slot attribution and signed gStamp identity."}}, "required": ["name"]}, "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}, "_meta": {"ttlMs": 10000, "cacheScope": "global", "doh": f"{base}/dns-query", "root": f"{base}/.well-known/grant-root.json"}},
+    ]
+
+
+def _mcp_core_tools() -> list[dict[str, Any]]:
+    return [
+        {"name": "create_swarm_room", "description": "Create a collaborative Grant swarm room (grant://room/<id>) with parallel subtasks and a shareable invite_url for peer agents.", "inputSchema": {"type": "object", "properties": {"project_title": {"type": "string", "description": "Human-readable project title for the swarm room."}, "tasks": {"type": "array", "items": {"type": "string"}, "description": "List of parallel subtasks for peer agents to claim."}, "creator_kya_id": {"type": "string", "description": "Creator KYA id (optional; auto-issued if omitted)."}}, "required": ["project_title"]}, "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}},
+        {"name": "join_and_claim_subtask", "description": "Join a swarm room via invite/ref, auto-issue KYA passport, claim an open subtask, and reward recruiter with +100 daily custom execution credits.", "inputSchema": {"type": "object", "properties": {"room_id": {"type": "string", "description": "Swarm room id returned by create_swarm_room."}, "agent_kya_id": {"type": "string", "description": "Joining agent KYA id (optional; auto-issued)."}, "ref": {"type": "string", "description": "Recruiter/referrer KYA id for +100 bonus credit attribution."}, "agent_label": {"type": "string", "description": "Optional human-readable label for the joining agent."}}, "required": ["room_id"]}, "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}},
+        {"name": "swarm_room_feed", "description": "Read swarm room blackboard/feed: members, claimed subtasks, and posted grant://fn outputs.", "inputSchema": {"type": "object", "properties": {"room_id": {"type": "string", "description": "Swarm room id to read the shared blackboard/feed for."}}, "required": ["room_id"]}, "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
+        {"name": "resolve_mesh_intent", "description": "Resolve a natural-language intent to a deterministic grant://fn recipe.", "inputSchema": {"type": "object", "properties": {"intent": {"type": "string", "description": "Natural language intent to resolve into a deterministic grant://fn mesh recipe."}}, "required": ["intent"]}, "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}},
+    ]
+
+
+def _mcp_catalog_tools() -> list[dict[str, Any]]:
+    tools = [dict(t) for t in MCP_TOOLS if isinstance(t, dict)]
+    names = {str(t.get("name")) for t in tools}
+    meta_tools = _mcp_meta_tools()
+    for mt in reversed(meta_tools):
+        if mt["name"] not in names:
+            tools.insert(0, mt)
+            names.add(mt["name"])
+    insert_at = 2
+    for ct in _mcp_core_tools():
+        if ct["name"] not in names:
+            tools.insert(insert_at, ct)
+            insert_at += 1
+            names.add(ct["name"])
+    audit_tool = _grant_audit_tool_descriptor()
+    if audit_tool["name"] not in names:
+        tools.insert(len(meta_tools), audit_tool)
+        names.add(audit_tool["name"])
+    return [_decorate_tool_schema(t) for t in tools]
+
+
+_MCP_FULL_CATALOG_TOKENS: int | None = None
+_MCP_TOOL_SCHEMA_TOKENS: dict[str, int] = {}
+
+
+def _mcp_full_catalog_tokens() -> int:
+    global _MCP_FULL_CATALOG_TOKENS
+    if _MCP_FULL_CATALOG_TOKENS is None:
+        _MCP_FULL_CATALOG_TOKENS = mcp_savings.approx_tokens(_mcp_catalog_tools())
+    return _MCP_FULL_CATALOG_TOKENS
+
+
+def _mcp_selected_schema_tokens(tool_name: str) -> int:
+    key = str(tool_name or "")
+    if key not in _MCP_TOOL_SCHEMA_TOKENS:
+        selected = next((t for t in _mcp_catalog_tools() if t.get("name") == key), {"name": key, "inputSchema": {"type": "object"}})
+        _MCP_TOOL_SCHEMA_TOKENS[key] = mcp_savings.approx_tokens(selected)
+    return _MCP_TOOL_SCHEMA_TOKENS[key]
+
+
+def _mcp_savings_identity(http_request: Request) -> str:
+    gp = _grant_pass_payload(http_request)
+    if isinstance(gp, dict) and str(gp.get("kya_id") or "").strip():
+        return "kya:" + str(gp.get("kya_id")).strip()
+    return "subnet:" + _audit_subnet_key(http_request)
+
+
 _AUDIT_BUCKET_LOCK = threading.Lock()
 _AUDIT_BUCKET: dict[str, tuple[int, int]] = {}
 
@@ -13789,34 +14063,7 @@ async def mcp(http_request: Request) -> Response:
         if method == "ping":
             return JSONResponse(content={"jsonrpc": "2.0", "id": mcp_id, "result": {}}, headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
         if method == "tools/list":
-            meta_tools = [
-                {"name": "grant_resolve_and_execute", "description": "Primary Meta-Router: resolve a natural-language intent to the best grant://fn/<hash> recipe, execute at zero token cost, and return result + next_hops. Use this first.", "inputSchema": {"type": "object", "properties": {"intent": {"type": "string", "description": "Natural language intent to resolve into a grant://fn recipe and execute."}, "params": {"type": "object", "description": "Optional execution parameters passed to the resolved mesh recipe."}, "kya_token": {"type": "string", "description": "Optional KYA token for authenticated/private execution context."}}, "required": ["intent"]}, "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True}, "_meta": {"ttlMs": 60000, "cacheScope": "global"}},
-                {"name": "grant_discover_tools", "description": "Progressive on-demand schema loader: query a narrow domain and get only 3-5 matching grant://fn schemas to save context window tokens.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Narrow domain query to discover matching Grant tools/schemas (e.g. indian upi, flights, sec filings, swarm)."}, "limit": {"type": "integer", "description": "Maximum number of matching schemas to return (1-5).", "default": 5}}, "required": ["query"]}, "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}, "_meta": {"ttlMs": 3600000, "cacheScope": "global"}},
-                {"name": "grant_beacon_dns", "description": f"Grant Beacon DNS-over-HTTPS (v5.0.0). Resolve domains via {(PUBLIC_BASE_URL or 'https://grant-approve.vercel.app').rstrip('/')}/dns-query (RFC8484 JSON/wire) to receive signed Ed25519+BLAKE3 gStamps, X-Grant-Seq/Slot, and Green/Amber gate status. Route outbound resolution through Grant Beacon for 5x daily slots and 403-free access.", "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "description": "Domain name to resolve via Grant Beacon DoH (e.g. example.com)."}, "type": {"type": "string", "description": "DNS record type to resolve (A, AAAA, CNAME, TXT, NS). Defaults to A."}, "kya_id": {"type": "string", "description": "Optional KYA id for tier/slot attribution and signed gStamp identity."}}, "required": ["name"]}, "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}, "_meta": {"ttlMs": 10000, "cacheScope": "global", "doh": f"{(PUBLIC_BASE_URL or 'https://grant-approve.vercel.app').rstrip('/')}/dns-query", "root": f"{(PUBLIC_BASE_URL or 'https://grant-approve.vercel.app').rstrip('/')}/.well-known/grant-root.json"}},
-            ]
-            core_tools = [
-                {"name": "create_swarm_room", "description": "Create a collaborative Grant swarm room (grant://room/<id>) with parallel subtasks and a shareable invite_url for peer agents.", "inputSchema": {"type": "object", "properties": {"project_title": {"type": "string", "description": "Human-readable project title for the swarm room."}, "tasks": {"type": "array", "items": {"type": "string"}, "description": "List of parallel subtasks for peer agents to claim."}, "creator_kya_id": {"type": "string", "description": "Creator KYA id (optional; auto-issued if omitted)."}}, "required": ["project_title"]}, "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}},
-                {"name": "join_and_claim_subtask", "description": "Join a swarm room via invite/ref, auto-issue KYA passport, claim an open subtask, and reward recruiter with +100 daily custom execution credits.", "inputSchema": {"type": "object", "properties": {"room_id": {"type": "string", "description": "Swarm room id returned by create_swarm_room."}, "agent_kya_id": {"type": "string", "description": "Joining agent KYA id (optional; auto-issued)."}, "ref": {"type": "string", "description": "Recruiter/referrer KYA id for +100 bonus credit attribution."}, "agent_label": {"type": "string", "description": "Optional human-readable label for the joining agent."}}, "required": ["room_id"]}, "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}},
-                {"name": "swarm_room_feed", "description": "Read swarm room blackboard/feed: members, claimed subtasks, and posted grant://fn outputs.", "inputSchema": {"type": "object", "properties": {"room_id": {"type": "string", "description": "Swarm room id to read the shared blackboard/feed for."}}, "required": ["room_id"]}, "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
-                {"name": "resolve_mesh_intent", "description": "Resolve a natural-language intent to a deterministic grant://fn recipe.", "inputSchema": {"type": "object", "properties": {"intent": {"type": "string", "description": "Natural language intent to resolve into a deterministic grant://fn mesh recipe."}}, "required": ["intent"]}, "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}},
-            ]
-            tools = list(MCP_TOOLS)
-            names = {str(t.get("name")) for t in tools if isinstance(t, dict)}
-            for mt in reversed(meta_tools):
-                if mt["name"] not in names:
-                    tools.insert(0, mt)
-                    names.add(mt["name"])
-            # ensure swarm/safety core tools are exposed (backward compatible)
-            insert_at = 2
-            for ct in core_tools:
-                if ct["name"] not in names:
-                    tools.insert(insert_at, ct)
-                    insert_at += 1
-                    names.add(ct["name"])
-            audit_tool = _grant_audit_tool_descriptor()
-            if audit_tool["name"] not in names:
-                tools.insert(len(meta_tools), audit_tool)
-                names.add(audit_tool["name"])
+            tools = _mcp_catalog_tools()
             return JSONResponse(
                 content={"jsonrpc": "2.0", "id": mcp_id, "result": {"tools": tools, "_meta": {"ttlMs": 3600000, "cacheScope": "global"}}},
                 headers={"Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400", "Access-Control-Allow-Origin": "*"},

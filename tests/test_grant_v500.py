@@ -1197,13 +1197,13 @@ def test_audit_tool_anonymous_free_bucket_is_twenty_per_subnet(monkeypatch):
     mainmod._AUDIT_BUCKET.pop('198.51.100.78', None)
     c = TestClient(mainmod.app, client=(subnet, 41000))
 
-    for _ in range(20):
-        r = _audit_call(c, 'https://93.184.216.34/mcp')
+    for i in range(20):
+        r = _audit_call(c, f'https://93.184.216.34/mcp?n={i}')
         assert r.status_code == 200
         assert r.json()['result']['status'] == 'ok'
     assert len(calls) == 20
 
-    over = _audit_call(c, 'https://93.184.216.34/mcp')
+    over = _audit_call(c, 'https://93.184.216.34/mcp?n=over')
     payload = over.json()['result']
     assert payload['status'] == 'payment_required'
     assert payload['remaining_free'] == 0
@@ -1216,9 +1216,9 @@ def test_audit_tool_anonymous_free_bucket_is_twenty_per_subnet(monkeypatch):
     assert len(calls) == 20
 
     same_subnet = TestClient(mainmod.app, client=(subnet, 41001))
-    assert _audit_call(same_subnet, 'https://93.184.216.34/mcp').json()['result']['status'] == 'payment_required'
+    assert _audit_call(same_subnet, 'https://93.184.216.34/mcp?n=same').json()['result']['status'] == 'payment_required'
     other_subnet = TestClient(mainmod.app, client=('198.51.100.78', 41002))
-    assert _audit_call(other_subnet, 'https://93.184.216.34/mcp').json()['result']['status'] == 'ok'
+    assert _audit_call(other_subnet, 'https://93.184.216.34/mcp?n=other').json()['result']['status'] == 'ok'
 
 
 def test_audit_tool_batch_needs_gpass_and_paid_tiers_work_with_db_down(monkeypatch):
@@ -1264,3 +1264,121 @@ def test_audit_tool_batch_needs_gpass_and_paid_tiers_work_with_db_down(monkeypat
         assert result['structuredContent']['remaining_free'] is None
 
     assert len(calls) == 6
+def test_mcp_tools_list_schemas_are_typed_with_return_descriptions(api):
+    r = api.post("/api/mcp", json={"jsonrpc": "2.0", "id": "typed-tl", "method": "tools/list", "params": {}})
+    assert r.status_code == 200
+    tools = [t for t in r.json()["result"]["tools"] if isinstance(t, dict)]
+    assert len(tools) >= 10
+    for tool in tools:
+        name = tool.get("name")
+        schema = tool.get("inputSchema") or {}
+        assert schema.get("type") == "object", name
+        for prop_name, prop in (schema.get("properties") or {}).items():
+            assert prop.get("type"), (name, prop_name)
+        assert isinstance(tool.get("returnDescription"), str) and tool["returnDescription"].strip(), name
+        output_schema = tool.get("outputSchema") or {}
+        assert output_schema.get("type") == "object", name
+        assert isinstance(output_schema.get("description"), str) and output_schema["description"].strip(), name
+
+
+def test_mcp_cache_key_is_blake3_of_canonical_basis():
+    from grant import beacon, mcp_savings
+
+    key = mcp_savings.cache_key(identity="kya:k1", tool_name="grant_discover_tools", args={"b": 2, "a": 1})
+    basis = 'kya:k1:grant_discover_tools:{"a":1,"b":2}'.encode("utf-8")
+    assert key == beacon.blake3_hex(basis)
+    assert mcp_savings.CACHE_TTL_SECONDS == 60
+    assert mcp_savings.CACHE_MAX_ENTRIES > 0
+
+
+def test_tools_call_savings_receipt_and_dedup_cache_miss_then_hit(monkeypatch):
+    import main as mainmod
+    import grant.db as dbmod
+    from fastapi.testclient import TestClient
+
+    def boom(*a, **k):
+        raise AssertionError("savings/cache tools/call must not touch the database")
+
+    monkeypatch.setattr(dbmod, "postgres_enabled", lambda: True)
+    monkeypatch.setattr(dbmod, "db_available", lambda: False)
+    monkeypatch.setattr(dbmod, "connection", boom)
+    monkeypatch.setattr(dbmod, "transaction", boom)
+    mainmod.mcp_savings._CACHE.clear()
+    mainmod.mcp_savings._QUOTA.clear()
+    client = TestClient(mainmod.app, client=("198.51.100.91", 43100))
+    payload = {
+        "jsonrpc": "2.0",
+        "id": "savings-1",
+        "method": "tools/call",
+        "params": {"name": "grant_discover_tools", "arguments": {"query": "approval", "limit": 2}},
+    }
+
+    first = client.post("/api/mcp", json=payload)
+    assert first.status_code == 200
+    assert first.headers.get("x-grant-cache") == "MISS"
+    assert int(first.headers.get("x-grant-tokens-saved", "-1")) >= 0
+    first_savings = first.json()["result"]["_meta"]["savings"]
+    assert first_savings["cache_hit"] is False
+    assert first_savings["estimator"] == "utf8_bytes_div_4"
+    assert isinstance(first_savings["approx_tokens_saved"], int) and first_savings["approx_tokens_saved"] >= 0
+    assert first_savings["full_catalog_tokens"] >= first_savings["returned_tokens"] >= 0
+    assert first_savings["approx_tokens_saved"] == (
+        first_savings["schema_trim_tokens_saved"] + first_savings["duplicate_tokens_saved"]
+    )
+
+    second = client.post("/api/mcp", json=payload)
+    assert second.status_code == 200
+    assert second.headers.get("x-grant-cache") == "HIT"
+    assert int(second.headers.get("x-grant-tokens-saved", "-1")) >= 0
+    second_savings = second.json()["result"]["_meta"]["savings"]
+    assert second_savings["cache_hit"] is True
+    assert second_savings["estimator"] == "utf8_bytes_div_4"
+    assert second_savings["duplicate_tokens_saved"] > 0
+    assert second_savings["approx_tokens_saved"] >= first_savings["approx_tokens_saved"]
+    assert second.json()["result"]["structuredContent"] == first.json()["result"]["structuredContent"]
+
+
+def test_savings_note_includes_upgrade_links_when_free_quota_is_low(monkeypatch):
+    import main as mainmod
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(mainmod, "MCP_FREE_DAILY_QUOTA", 1)
+    mainmod.mcp_savings._CACHE.clear()
+    mainmod.mcp_savings._QUOTA.clear()
+    client = TestClient(mainmod.app, client=("198.51.100.92", 43101))
+    r = client.post(
+        "/api/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": "savings-low-quota",
+            "method": "tools/call",
+            "params": {"name": "grant_discover_tools", "arguments": {"query": "escrow", "limit": 1}},
+        },
+    )
+    assert r.status_code == 200
+    savings = r.json()["result"]["_meta"]["savings"]
+    assert savings["remaining_free"] == 0
+    for marker in (
+        "https://vercel.app/pay/topup",
+        "$25 USD",
+        "₹2,000 INR",
+        "https://vercel.app/pay/merchant",
+        "$60 USD",
+        "₹4,999 INR",
+    ):
+        assert marker in savings["note"]
+    assert savings["note"].startswith("Avoided about ")
+    assert savings["note"].endswith(".")
+
+
+def test_polar_and_cashfree_checkout_routes_remain_intact(api):
+    topup = api.get("/pay/topup?kya_id=k_savings")
+    assert topup.status_code == 200
+    assert "KYA Burst Credits" in topup.text
+
+    attestation = api.get("/pay/merchant?kya_id=k_savings")
+    assert attestation.status_code == 200
+    assert "Grant KYA Endpoint Attestation Pack" in attestation.text
+
+    plus = api.get("/pay/plus?kya_id=k_savings")
+    assert plus.status_code == 200
