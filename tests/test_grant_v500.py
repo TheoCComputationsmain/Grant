@@ -1374,6 +1374,55 @@ def test_savings_note_includes_upgrade_links_when_free_quota_is_low(monkeypatch)
     assert savings["note"].endswith(".")
 
 
+def test_checkout_pages_allow_polar_and_cashfree_in_csp(api):
+    for path in ("/pay/pro", "/pay/merchant", "/pay/topup"):
+        r = api.get(path)
+        assert r.status_code == 200, (path, r.status_code)
+        csp = r.headers.get("content-security-policy") or ""
+        form_action = ""
+        for part in csp.split(";"):
+            if part.strip().lower().startswith("form-action "):
+                form_action = part.strip().lower()
+                break
+        assert "https://polar.sh" in form_action, (path, form_action)
+        assert "https://*.polar.sh" in form_action, (path, form_action)
+        assert "https://*.cashfree.com" in form_action, (path, form_action)
+        assert "'self'" in form_action, (path, form_action)
+        assert "action='/pay/create-order'" in r.text, path
+
+
+def test_create_order_usd_polar_succeeds_with_db_circuit_open(api, monkeypatch):
+    import grant.db as dbmod
+    from grant import polar
+
+    def boom(*a, **k):
+        raise dbmod.DBUnavailable("database circuit open")
+
+    monkeypatch.setattr(dbmod, "connection", boom)
+    monkeypatch.setattr(main.dbmod, "connection", boom, raising=False)
+    seen = {}
+
+    def fake_polar(*, plan, kya_id, email, success_url, metadata):
+        seen.update({"plan": plan, "kya_id": kya_id, "email": email, "metadata": metadata})
+        return {"checkout_url": "https://checkout.polar.sh/c/db-open", "url": "https://checkout.polar.sh/c/db-open", "checkout_id": "co_db_open"}
+
+    monkeypatch.setattr(polar, "create_checkout", fake_polar)
+    monkeypatch.setattr(polar, "polar_ready_for_plan", lambda plan: True)
+    r = api.post(
+        "/pay/create-order",
+        data={"plan": "pro", "kya_id": "kya_db_open", "email": "buyer@example.com", "rail": "polar_usd"},
+        headers={"x-vercel-ip-country": "US"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 303, (r.status_code, r.text[:300])
+    assert r.headers.get("location", "").startswith("https://checkout.polar.sh/")
+    assert seen["plan"] == "pro"
+    assert seen["kya_id"] == "kya_db_open"
+    assert seen["email"] == "buyer@example.com"
+    for key in ("kya_id", "email", "plan"):
+        assert seen["metadata"].get(key), key
+
+
 def test_polar_and_cashfree_checkout_routes_remain_intact(api):
     topup = api.get("/pay/topup?kya_id=k_savings")
     assert topup.status_code == 200

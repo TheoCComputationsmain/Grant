@@ -1477,9 +1477,9 @@ async def polish_headers(request: Request, call_next):
         "default-src 'self'; style-src 'self' 'unsafe-inline'; "
         "script-src 'self' 'unsafe-inline' https://sdk.cashfree.com https://*.cashfree.com; "
         "img-src 'self' data: https://*.cashfree.com; "
-        "connect-src 'self' https://*.cashfree.com https://sdk.cashfree.com; "
-        "frame-src 'self' https://*.cashfree.com https://sdk.cashfree.com; "
-        "form-action 'self' https://*.cashfree.com; frame-ancestors 'none'; base-uri 'none'"
+        "connect-src 'self' https://grant-approve.vercel.app https://polar.sh https://*.polar.sh https://api.polar.sh https://checkout.polar.sh https://*.cashfree.com https://sdk.cashfree.com; "
+        "frame-src 'self' https://grant-approve.vercel.app https://polar.sh https://*.polar.sh https://checkout.polar.sh https://*.cashfree.com https://sdk.cashfree.com; "
+        "form-action 'self' https://grant-approve.vercel.app https://polar.sh https://*.polar.sh https://*.cashfree.com; frame-ancestors 'none'; base-uri 'none'"
     )
     try:
         from grant.founder_console import record_visit_event
@@ -15652,6 +15652,18 @@ async def account_rule_cap(http_request: Request, rule_id: str) -> RedirectRespo
     return RedirectResponse("/account?cap=saved", status_code=303)
 
 
+@app.get("/favicon.ico")
+async def favicon_ico() -> Response:
+    """Serve a deterministic inline SVG icon so /pay/* tabs never show a broken globe."""
+    svg = (
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+        "<rect width='64' height='64' rx='16' fill='#6d2038'/>"
+        "<text x='32' y='44' font-size='36' text-anchor='middle' fill='#fff8f2' font-family='Georgia'>G</text>"
+        "</svg>"
+    )
+    return Response(svg, status_code=200, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
+
 @app.get("/manifest.webmanifest")
 async def manifest() -> JSONResponse:
     return JSONResponse(
@@ -17703,7 +17715,7 @@ input[type=email],input[type=tel],select{{width:100%;max-width:420px;margin-top:
   {ref_block}
   <p class='pay-line'>{desc}</p>
   <p class='pay-line'>India: <strong>&#8377;{inr} INR</strong> (Cashfree). International: <strong>${usd} USD</strong> (Polar). One-time, no custody of funds.</p>
-  <form method='post' action='{base}/pay/create-order'>
+  <form method='post' action='/pay/create-order'>
     <input type='hidden' name='plan' value='{html.escape(plan)}'/>
     <input type='hidden' name='kya_id' value='{kid}'/>{hidden_ref}
     <label for='email'>Email (for receipt &amp; activation)</label>
@@ -17764,7 +17776,7 @@ input[type=email],select{{width:100%;max-width:420px;margin-top:6px;padding:12px
   <p class='pay-line'>Plan: <strong>{plan_name} (${usd}/mo)</strong></p>
   <p class='pay-line'>KYA: <code>{kid}</code></p>
   <p class='pay-line'>{desc}</p>
-  <form method='post' action='{base}/pay/create-order'>
+  <form method='post' action='/pay/create-order'>
     <input type='hidden' name='plan' value='{html.escape(plan)}'/>
     <input type='hidden' name='kya_id' value='{kid}'/>
     <label for='email'>Email (for receipt &amp; activation)</label>
@@ -17888,7 +17900,7 @@ code{{background:#FBF8F2;border:1px solid var(--line);padding:2px 6px;border-rad
 <h1>Meter Settlement — $10.00 USD</h1>
 <p class='pay-line'>KYA: <code>{kid}</code></p>
 <p class='pay-line'>Settles accrued overage buffer and unlocks the next <strong>5,000</strong> passages. Grant never holds prepaid balance.</p>
-<form method='post' action='{base}/pay/create-order'>
+<form method='post' action='/pay/create-order'>
   <input type='hidden' name='plan' value='meter_settlement'/>
   <input type='hidden' name='kya_id' value='{kid}'/>
   <label for='email'>Email (optional)</label>
@@ -17985,7 +17997,7 @@ async def pay_create_order(request: Request) -> Response:
                 action_label="Retry checkout",
             )
         try:
-            meta = {k: v for k, v in {"kya_id": kid, "tier": plan_key, "intent": plan_key, "ref": ref[:200]}.items() if v is not None and str(v).strip() != ""}
+            meta = {k: v for k, v in {"kya_id": kid, "email": email, "plan": plan_key, "tier": plan_key, "intent": plan_key, "ref": ref[:200]}.items() if v is not None and str(v).strip() != ""}
             if plan_key in one_time:
                 meta["usd_amount"] = str(one_time[plan_key]["usd"])
                 meta["sku"] = plan_key
