@@ -1454,7 +1454,47 @@ def test_db_circuit_open_read_paths_degrade_cleanly(api, monkeypatch):
         "/pay/merchant?kya_id=kya_db_down",
         "/pay/topup?kya_id=kya_db_down",
         "/web/grant/pinecone-vector",
+        "/web/grant/video-generation",
+        "/web/grant/pagerduty-incident-response",
         "/web/lists/cloud-gpu-pricing",
     ):
         r = api.get(path)
         assert r.status_code == 200, (path, r.status_code, r.text[:300])
+
+
+def test_web_page_secondary_db_read_failure_degrades_cleanly(api, monkeypatch):
+    # Reproduces the two remaining production tracebacks: get_web_page() succeeds
+    # but a secondary DB read inside render_web_page_html (subpages/releases)
+    # throws DBUnavailable when the circuit opens mid-request.
+    import grant.db as dbmod
+    import grant.web_router as web_router
+    from grant.db import DBUnavailable
+
+    row = {
+        "id": "wp_live",
+        "namespace": "grant",
+        "slug": "video-generation",
+        "title": "Video Generation",
+        "tagline": "Agent-ready video workflow.",
+        "status": "ACTIVE",
+        "security_status": "VERIFIED_SAFE",
+        "category": "agent",
+        "endpoint_url": "",
+        "repo_url": "",
+        "readme_markdown": "",
+        "is_private": 0,
+        "grant_rank_score": 10,
+    }
+    monkeypatch.setattr(web_router, "get_web_page", lambda ns, sl: dict(row))
+    monkeypatch.setattr(dbmod, "db_available", lambda: True)
+    monkeypatch.setattr(main.dbmod, "db_available", lambda: True, raising=False)
+
+    def secondary_boom(*a, **k):
+        raise DBUnavailable("database circuit open")
+
+    monkeypatch.setattr(web_router, "list_subpages", secondary_boom)
+    monkeypatch.setattr(web_router, "list_releases", secondary_boom)
+
+    r = api.get("/web/grant/video-generation")
+    assert r.status_code == 200, (r.status_code, r.text[:300])
+    assert "temporarily unavailable" in r.text.lower()

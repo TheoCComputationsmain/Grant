@@ -15856,6 +15856,40 @@ async def grant_web_index(q: str = "", category: str = "all") -> HTMLResponse:
         return HTMLResponse("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Grant Web</title></head><body style='font-family:system-ui;padding:24px'><h1>Grant Web</h1><p>Temporarily unavailable while Grant is in stateless-degraded mode. Please retry shortly.</p></body></html>", status_code=200, headers={"Cache-Control": "no-store"})
 
 
+def _web_degraded_page_html(namespace: str, slug: str) -> str:
+    """Deterministic, DB-free degraded page for open-circuit stateless mode."""
+    ns = html.escape(str(namespace or "")[:80])
+    sl = html.escape(str(slug or "")[:120])
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{ns}/{sl} — Grant Web</title></head>"
+        "<body style='font-family:system-ui,sans-serif;padding:24px'>"
+        "<h1>Grant Web</h1>"
+        f"<p><code>{ns}/{sl}</code> is temporarily unavailable while Grant is in stateless-degraded mode. Please retry shortly.</p>"
+        "</body></html>"
+    )
+
+
+def _web_degraded_card(namespace: str, slug: str) -> dict[str, Any]:
+    """Deterministic, DB-free degraded agent card for open-circuit stateless mode."""
+    return {
+        "schema": "grant.agent-card.v1",
+        "name": f"{namespace}/{slug}",
+        "description": "Temporarily unavailable while Grant is in stateless-degraded mode.",
+        "url": "",
+        "category": "agent",
+        "namespace": str(namespace or "")[:80],
+        "slug": str(slug or "")[:120],
+        "security_status": "UNKNOWN",
+        "grant_rank_score": 0,
+        "page_url": f"/web/{namespace}/{slug}",
+        "latest_version": "",
+        "subpages": [],
+        "degraded": True,
+    }
+
+
 @app.get("/web/{namespace}/{slug}")
 async def grant_web_page(http_request: Request, namespace: str, slug: str, format: str = "") -> Response:
     # Route conflict guard: /web/lists/{slug} is a curated list, not a page namespace.
@@ -15878,37 +15912,40 @@ async def grant_web_page(http_request: Request, namespace: str, slug: str, forma
         from grant.web_router import render_web_list_html
         return HTMLResponse(render_web_list_html(list_item=item, results=results, sponsored=sponsored, base_url=(PUBLIC_BASE_URL or "https://grant-approve.vercel.app")), headers=cache)
     from grant.web_router import get_web_page, render_web_page_html
-    db_down = bool(hasattr(dbmod, "postgres_enabled") and dbmod.postgres_enabled() and hasattr(dbmod, "db_available") and not dbmod.db_available())
-    try:
-        row = get_web_page(namespace[:80], slug[:120])
-    except dbmod.DBUnavailable:
-        row = None
-        db_down = True
     fmt = (format or http_request.query_params.get("format") or "").strip().lower()
-    if not row:
-        if db_down:
-            fallback = {
-                "namespace": namespace[:80],
-                "slug": slug[:120],
-                "title": f"{namespace}/{slug}",
-                "tagline": "Temporarily unavailable while Grant is in stateless-degraded mode.",
-                "status": "DEGRADED",
-                "security_status": "UNKNOWN",
-                "category": "agent",
-                "endpoint_url": "",
-                "repo_url": "",
-                "is_private": 0,
-                "grant_rank_score": 0,
-            }
-            if _wants_json(http_request, fmt):
-                return JSONResponse({"ok": True, "page": fallback, "degraded": True}, headers={"Cache-Control": "no-store"})
-            return HTMLResponse(render_web_page_html(fallback, base_url=PUBLIC_BASE_URL), headers={"Cache-Control": "no-store"})
-        raise HTTPException(status_code=404, detail="Page not found.")
-    if str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED" or int(row.get("is_private") or 0) == 1:
-        raise HTTPException(status_code=404, detail="Page not found.")
-    if _wants_json(http_request, fmt):
-        return JSONResponse({"ok": True, "page": row})
-    return HTMLResponse(render_web_page_html(row, base_url=PUBLIC_BASE_URL))
+    try:
+        db_down = bool(hasattr(dbmod, "postgres_enabled") and dbmod.postgres_enabled() and hasattr(dbmod, "db_available") and not dbmod.db_available())
+        row = get_web_page(namespace[:80], slug[:120])
+        if not row:
+            if db_down:
+                fallback = {
+                    "namespace": namespace[:80],
+                    "slug": slug[:120],
+                    "title": f"{namespace}/{slug}",
+                    "tagline": "Temporarily unavailable while Grant is in stateless-degraded mode.",
+                    "status": "DEGRADED",
+                    "security_status": "UNKNOWN",
+                    "category": "agent",
+                    "endpoint_url": "",
+                    "repo_url": "",
+                    "is_private": 0,
+                    "grant_rank_score": 0,
+                }
+                if _wants_json(http_request, fmt):
+                    return JSONResponse({"ok": True, "page": fallback, "degraded": True}, headers={"Cache-Control": "no-store"})
+                return HTMLResponse(_web_degraded_page_html(namespace, slug), headers={"Cache-Control": "no-store"})
+            raise HTTPException(status_code=404, detail="Page not found.")
+        if str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED" or int(row.get("is_private") or 0) == 1:
+            raise HTTPException(status_code=404, detail="Page not found.")
+        if _wants_json(http_request, fmt):
+            return JSONResponse({"ok": True, "page": row})
+        # render_web_page_html performs secondary DB reads (subpages/releases);
+        # any open-circuit error here degrades to a DB-free deterministic page.
+        return HTMLResponse(render_web_page_html(row, base_url=PUBLIC_BASE_URL))
+    except dbmod.DBUnavailable:
+        if _wants_json(http_request, fmt):
+            return JSONResponse({"ok": True, "page": {"namespace": namespace[:80], "slug": slug[:120], "status": "DEGRADED", "security_status": "UNKNOWN"}, "degraded": True}, headers={"Cache-Control": "no-store"})
+        return HTMLResponse(_web_degraded_page_html(namespace, slug), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/web/{namespace}/{slug}/agent-card.json")
@@ -15923,49 +15960,48 @@ async def grant_web_agent_card(namespace: str, slug: str) -> JSONResponse:
                 headers=cache,
             )
     from grant.web_router import get_web_page, page_to_agent_card, latest_release, list_subpages
-    db_down = bool(hasattr(dbmod, "postgres_enabled") and dbmod.postgres_enabled() and hasattr(dbmod, "db_available") and not dbmod.db_available())
     try:
+        db_down = bool(hasattr(dbmod, "postgres_enabled") and dbmod.postgres_enabled() and hasattr(dbmod, "db_available") and not dbmod.db_available())
         row = get_web_page(namespace[:80], slug[:120])
+        if not row:
+            if db_down:
+                return JSONResponse(_web_degraded_card(namespace, slug), headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
+            raise HTTPException(status_code=404, detail="Page not found.")
+        if str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED":
+            raise HTTPException(status_code=404, detail="Page not found.")
+        # latest_release / list_subpages are secondary DB reads on this path.
+        rel = latest_release(str(row.get("id") or ""))
+        subs = [x.get("path") for x in list_subpages(str(row.get("id") or "")) if x.get("security_status") == "VERIFIED_SAFE"]
+        return JSONResponse(page_to_agent_card(row, latest_version=str((rel or {}).get("version_tag") or ""), subpages=subs), headers=cache)
     except dbmod.DBUnavailable:
-        row = None
-        db_down = True
-    if not row:
-        if db_down:
-            fallback = {"namespace": namespace[:80], "slug": slug[:120], "title": f"{namespace}/{slug}", "tagline": "Temporarily unavailable while Grant is in stateless-degraded mode.", "status": "DEGRADED", "security_status": "UNKNOWN", "category": "agent", "endpoint_url": "", "repo_url": "", "is_private": 0, "grant_rank_score": 0}
-            return JSONResponse(page_to_agent_card(fallback, latest_version="", subpages=[]), headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
-        raise HTTPException(status_code=404, detail="Page not found.")
-    if str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED":
-        raise HTTPException(status_code=404, detail="Page not found.")
-    rel = latest_release(str(row.get("id") or ""))
-    subs = [x.get("path") for x in list_subpages(str(row.get("id") or "")) if x.get("security_status") == "VERIFIED_SAFE"]
-    return JSONResponse(page_to_agent_card(row, latest_version=str((rel or {}).get("version_tag") or ""), subpages=subs), headers=cache)
+        return JSONResponse(_web_degraded_card(namespace, slug), headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
 
 
 @app.get("/web/{namespace}/{slug}/p/{path:path}", response_class=HTMLResponse)
 async def grant_web_subpage(namespace: str, slug: str, path: str) -> HTMLResponse:
     from grant.web_router import get_web_page, get_subpage, render_web_subpage_html, _norm_path
-    db_down = bool(hasattr(dbmod, "postgres_enabled") and dbmod.postgres_enabled() and hasattr(dbmod, "db_available") and not dbmod.db_available())
+    degraded_html = HTMLResponse(_web_degraded_page_html(namespace, path), status_code=200, headers={"Cache-Control": "no-store"})
     try:
+        db_down = bool(hasattr(dbmod, "postgres_enabled") and dbmod.postgres_enabled() and hasattr(dbmod, "db_available") and not dbmod.db_available())
         row = get_web_page(namespace[:80], slug[:120])
+        if not row:
+            if db_down:
+                return degraded_html
+            raise HTTPException(status_code=404, detail="Page not found.")
+        if str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED" or int(row.get("is_private") or 0) == 1:
+            raise HTTPException(status_code=404, detail="Page not found.")
+        try:
+            norm = _norm_path(path)
+        except HTTPException:
+            raise HTTPException(status_code=404, detail="Subpage not found.")
+        sub = get_subpage(str(row.get("id") or ""), norm)
+        if not sub or str(sub.get("security_status")) == "QUARANTINED":
+            if db_down:
+                return degraded_html
+            raise HTTPException(status_code=404, detail="Subpage not found.")
+        return HTMLResponse(render_web_subpage_html(row, sub, base_url=PUBLIC_BASE_URL))
     except dbmod.DBUnavailable:
-        row = None
-        db_down = True
-    if not row:
-        if db_down:
-            return HTMLResponse(f"<!doctype html><html><head><meta charset='utf-8'><title>Grant — temporarily unavailable</title></head><body><p>Temporarily unavailable while Grant is in stateless-degraded mode.</p></body></html>", status_code=200, headers={"Cache-Control": "no-store"})
-        raise HTTPException(status_code=404, detail="Page not found.")
-    if str(row.get("status")) != "ACTIVE" or str(row.get("security_status")) == "QUARANTINED" or int(row.get("is_private") or 0) == 1:
-        raise HTTPException(status_code=404, detail="Page not found.")
-    try:
-        norm = _norm_path(path)
-    except HTTPException:
-        raise HTTPException(status_code=404, detail="Subpage not found.")
-    sub = get_subpage(str(row.get("id") or ""), norm)
-    if not sub or str(sub.get("security_status")) == "QUARANTINED":
-        if db_down:
-            return HTMLResponse(f"<!doctype html><html><head><meta charset='utf-8'><title>Grant — temporarily unavailable</title></head><body><p>Temporarily unavailable while Grant is in stateless-degraded mode.</p></body></html>", status_code=200, headers={"Cache-Control": "no-store"})
-        raise HTTPException(status_code=404, detail="Subpage not found.")
-    return HTMLResponse(render_web_subpage_html(row, sub, base_url=PUBLIC_BASE_URL))
+        return degraded_html
 
 
 @app.post("/v1/web/{namespace}/{slug}/pages")
