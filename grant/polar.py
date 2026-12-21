@@ -78,7 +78,7 @@ def create_checkout(
     body: dict[str, Any] = {
         "products": [product_id],
         "success_url": success_url,
-        "metadata": metadata or {},
+        "metadata": {k: v for k, v in (metadata or {}).items() if v is not None and str(v).strip() != ""},
     }
     clean_email = str(email or "").strip()
     if clean_email:
