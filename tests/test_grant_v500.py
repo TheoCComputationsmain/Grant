@@ -1077,3 +1077,31 @@ def test_pay_merchant_copy_and_checkout_routes_attestation_pack(api, monkeypatch
     # non-empty metadata values only
     meta = seen['polar'][-1].get('metadata') or {}
     assert all((v is not None and str(v).strip() != '') for v in meta.values())
+
+def test_get_listed_free_anchor_and_directory_and_submit_db_down(monkeypatch, api):
+    # home has anchor target
+    home = api.get('/')
+    assert home.status_code == 200
+    assert 'id=\"list-your-tool\"' in home.text
+    assert 'Get Listed Free' in home.text
+    # mesh has anchor/form
+    mesh = api.get('/mesh')
+    assert mesh.status_code == 200
+    assert 'id=\"list-your-tool\"' in mesh.text
+
+    # /directory returns 200 and includes seeded Mnemora
+    d = api.get('/directory')
+    assert d.status_code == 200
+    assert 'Mnemora' in d.text
+    assert 'https://mnemora.network' in d.text
+
+    # submit works while DB unavailable
+    import grant.db as dbmod
+    import main as mainmod
+    monkeypatch.setattr(dbmod, 'postgres_enabled', lambda: True)
+    monkeypatch.setattr(dbmod, 'db_available', lambda: False)
+    monkeypatch.setattr(mainmod, 'init_db', lambda: None)
+    r = api.post('/mesh/submit', data={'name':'Test MCP','endpoint':'https://example.com/mcp','registry':'','contact':'founders@example.com'})
+    assert r.status_code == 200
+    assert 'Submission received' in r.text
+    assert 'https://example.com/mcp' in r.text

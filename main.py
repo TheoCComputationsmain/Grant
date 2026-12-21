@@ -5677,6 +5677,30 @@ curl -s {base}/api/mcp -H 'content-type: application/json' \\
   <div class="note" style="margin-top:14px">Payments are processed by <strong>Polar</strong> (USD international) and <strong>Cashfree</strong> (INR India). Grant never holds funds or card data. Metered overage is <strong>$0.002</strong> per request with a <strong>$10</strong> settlement buffer (<a href="/pay/meter-settle">/pay/meter-settle</a>).</div>
 </section>
 
+<section class="section glass" id="list-your-tool">
+  <span class="eyebrow"><span class="dot"></span> Free merit / KYA listing</span>
+  <h2>Get Listed Free.</h2>
+  <p class="sub">Submit your MCP server or agent endpoint for free merit/KYA-reviewed directory inclusion. No payment required. Directory inclusion on Grant remains free and merit/KYA-verified.</p>
+  <form method="post" action="/mesh/submit" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;align-items:end;margin-top:14px">
+    <label style="display:block;font-size:13px;color:#6A5A52;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">Name
+      <input name="name" required maxlength="120" placeholder="Mnemora" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
+    </label>
+    <label style="display:block;font-size:13px;color:#6A5A52;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">MCP endpoint (URL)
+      <input name="endpoint" type="url" required maxlength="300" placeholder="https://mnemora.network" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
+    </label>
+    <label style="display:block;font-size:13px;color:#6A5A52;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">Registry (optional URL)
+      <input name="registry" type="url" maxlength="300" placeholder="https://network.mnemora/whitelist" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
+    </label>
+    <label style="display:block;font-size:13px;color:#6A5A52;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">Contact email
+      <input name="contact" type="email" required maxlength="200" placeholder="founders@mnemora.network" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
+    </label>
+    <div>
+      <button type="submit" class="btn" style="cursor:pointer">Submit Free Listing</button>
+    </div>
+  </form>
+  <div class="note" style="margin-top:12px">Free submission. Reviewed for merit/KYA. No checkout, no card, no custody.</div>
+</section>
+
 <section class="section glass" id="connect">
   <span class="eyebrow"><span class="dot"></span> MCP / API</span>
   <h2>Connect in seconds. Zero install.</h2>
@@ -16348,6 +16372,34 @@ def _grant_route_envelope(*, kya_id: str = "", fn_hash: str = "") -> dict[str, A
     return out
 
 
+def _get_listed_free_form_html(*, action: str = "/mesh/submit", compact: bool = False) -> str:
+    base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
+    return f"""
+  <section class="panel" id="list-your-tool" style="margin-top:18px">
+    <div class="eyebrow" style="margin-bottom:10px"><span class="dot"></span> Free merit / KYA listing</div>
+    <h2 style="margin:0 0 8px;color:#6E1832;font-size:1.6rem">Get Listed Free</h2>
+    <p class="muted" style="margin:0 0 14px;max-width:860px">Submit your MCP server or agent endpoint for free merit/KYA-reviewed directory inclusion. No payment required. Directory inclusion on Grant remains free and merit/KYA-verified.</p>
+    <form method="post" action="{html.escape(action)}" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;align-items:end">
+      <label style="display:block;font-size:13px;color:#6A5A52">Name
+        <input name="name" required maxlength="120" placeholder="Mnemora" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
+      </label>
+      <label style="display:block;font-size:13px;color:#6A5A52">MCP endpoint (URL)
+        <input name="endpoint" type="url" required maxlength="300" placeholder="https://mnemora.network" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
+      </label>
+      <label style="display:block;font-size:13px;color:#6A5A52">Registry (optional URL)
+        <input name="registry" type="url" maxlength="300" placeholder="https://network.mnemora/whitelist" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
+      </label>
+      <label style="display:block;font-size:13px;color:#6A5A52">Contact email
+        <input name="contact" type="email" required maxlength="200" placeholder="founders@mnemora.network" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
+      </label>
+      <div>
+        <button type="submit" class="btn" style="display:inline-block;background:#7B1E3A;color:#FFF8F2;padding:11px 16px;border-radius:8px;font-weight:700;border:2px solid #7B1E3A;cursor:pointer">Submit Free Listing</button>
+      </div>
+    </form>
+    <p class="footer-note" style="margin-top:10px">Free submission. Reviewed for merit/KYA. No checkout, no card, no custody.</p>
+  </section>"""
+
+
 def _mesh_html_page(items: list[dict[str, Any]], totals: dict[str, int]) -> str:
     base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
     rows = []
@@ -16436,7 +16488,8 @@ code{{background:#FBF8F2;border:1px solid #E6DCCC;padding:2px 6px;border-radius:
     <p class="lede">Deterministic <code>grant://fn/&lt;hash&gt;</code> recipes. Compile once, execute everywhere at zero token cost. Verified merchants rank #1 for matching intents.</p>
     <div class="actions">
       <a class="btn" href="#recipes">Browse Recipes</a>
-      <a class="btn ghost" href="/#mesh-access">Get Listed #1</a>
+      <a class="btn ghost" href="#list-your-tool">Get Listed Free</a>
+      <a class="btn ghost" href="/directory">View Directory</a>
     </div>
   </section>
 
@@ -16454,6 +16507,8 @@ code{{background:#FBF8F2;border:1px solid #E6DCCC;padding:2px 6px;border-radius:
       <tbody>{rows_html}</tbody>
     </table>
   </div>
+
+  {_get_listed_free_form_html(action=f"{base}/mesh/submit")}
 
   <p class="footer-note">API: <code>GET {base}/v1/fn</code> &middot; <code>GET {base}/v1/fn/&lt;hash&gt;</code> &middot; <code>POST {base}/v1/fn/compile</code> &middot; MCP: <code>{base}/api/mcp</code></p>
 </div></body></html>"""
@@ -17820,6 +17875,213 @@ async def verify_mesh_merchant(fn_hash: str, http_request: Request) -> JSONRespo
     out["_grant_route"] = _grant_route_envelope()
     out["note"] = "After payment confirmation webhook, this recipe is upgraded to VERIFIED_MERCHANT and ranked #1 for matching intents."
     return JSONResponse(content=out, headers={**_mesh_headers(), "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
+
+_DIRECTORY_SUBMISSIONS: list[dict[str, Any]] = []
+_DIRECTORY_LOCK = threading.Lock()
+_DIRECTORY_SEEDED = False
+
+
+def _seed_directory_defaults() -> None:
+    global _DIRECTORY_SEEDED
+    with _DIRECTORY_LOCK:
+        if _DIRECTORY_SEEDED:
+            return
+        _DIRECTORY_SUBMISSIONS.append({
+            "name": "Mnemora",
+            "endpoint": "https://mnemora.network",
+            "registry": "network.mnemora/whitelist",
+            "contact": "founders@mnemora.network",
+            "status": "pending_verification",
+            "source": "seed",
+            "submitted_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        })
+        _DIRECTORY_SEEDED = True
+
+
+def _directory_items() -> list[dict[str, Any]]:
+    _seed_directory_defaults()
+    with _DIRECTORY_LOCK:
+        return [dict(x) for x in _DIRECTORY_SUBMISSIONS]
+
+
+def _is_valid_http_url(value: str) -> bool:
+    try:
+        u = urlparse(str(value or "").strip())
+        return u.scheme in {"http", "https"} and bool(u.netloc)
+    except Exception:
+        return False
+
+
+def _is_valid_email(value: str) -> bool:
+    v = str(value or "").strip()
+    return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", v)) and len(v) <= 200
+
+
+def _store_directory_submission(item: dict[str, Any]) -> None:
+    _seed_directory_defaults()
+    with _DIRECTORY_LOCK:
+        # dedupe by endpoint+contact (best effort)
+        key = (str(item.get("endpoint") or "").lower().rstrip("/"), str(item.get("contact") or "").lower())
+        for existing in _DIRECTORY_SUBMISSIONS:
+            if (str(existing.get("endpoint") or "").lower().rstrip("/"), str(existing.get("contact") or "").lower()) == key:
+                existing.update({k: v for k, v in item.items() if v})
+                return
+        _DIRECTORY_SUBMISSIONS.insert(0, item)
+        del _DIRECTORY_SUBMISSIONS[200:]
+
+
+@app.post("/mesh/submit")
+async def mesh_submit(request: Request) -> Response:
+    _seed_directory_defaults()
+    content_type = str(request.headers.get("content-type") or "").lower()
+    name = endpoint = registry = contact = ""
+    try:
+        if "application/json" in content_type:
+            payload = await request.json()
+            if isinstance(payload, dict):
+                name = str(payload.get("name") or "")
+                endpoint = str(payload.get("endpoint") or "")
+                registry = str(payload.get("registry") or "")
+                contact = str(payload.get("contact") or "")
+        else:
+            form = await request.form()
+            name = str(form.get("name") or "")
+            endpoint = str(form.get("endpoint") or "")
+            registry = str(form.get("registry") or "")
+            contact = str(form.get("contact") or "")
+    except Exception:
+        pass
+
+    name = name.strip()[:120]
+    endpoint = endpoint.strip()[:300]
+    registry = registry.strip()[:300]
+    contact = contact.strip()[:200]
+    errors: list[str] = []
+    if not name:
+        errors.append("Name is required.")
+    if not _is_valid_http_url(endpoint):
+        errors.append("Valid MCP endpoint URL is required (http/https).")
+    if registry and not _is_valid_http_url(registry):
+        errors.append("Registry must be a valid URL when provided.")
+    if not _is_valid_email(contact):
+        errors.append("Valid contact email is required.")
+
+    if errors:
+        body = _pay_page(
+            title="Get Listed Free — Submission Error",
+            heading="Submission needs a fix",
+            lines=[html.escape(e) for e in errors] + ["No data was recorded."],
+            action_url=f"{(PUBLIC_BASE_URL or 'https://grant-approve.vercel.app').rstrip('/')}/directory#list-your-tool",
+            action_label="Back to form",
+            back_href="/directory",
+            back_label="Back to Directory",
+        )
+        return HTMLResponse(body, status_code=400, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+
+    item = {
+        "name": name,
+        "endpoint": endpoint,
+        "registry": registry,
+        "contact": contact,
+        "status": "pending_verification",
+        "source": "form",
+        "submitted_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+    _store_directory_submission(item)
+
+    # Best-effort DB persistence; never fail if Postgres is paused/unavailable.
+    try:
+        if hasattr(dbmod, "postgres_enabled") and dbmod.postgres_enabled() and hasattr(dbmod, "db_available") and not dbmod.db_available():
+            raise RuntimeError("db unavailable")
+        with closing(db()) as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS directory_submissions (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    registry TEXT,
+                    contact TEXT,
+                    status TEXT,
+                    source TEXT,
+                    submitted_at TEXT NOT NULL
+                )"""
+            )
+            sid = "dir_" + hashlib.sha256(f"{name}|{endpoint}|{contact}".encode("utf-8")).hexdigest()[:24]
+            conn.execute(
+                "INSERT OR REPLACE INTO directory_submissions (id,name,endpoint,registry,contact,status,source,submitted_at) VALUES (?,?,?,?,?,?,?,?)",
+                (sid, name, endpoint, registry, contact, "pending_verification", "form", item["submitted_at"]),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+    accept = str(request.headers.get("accept") or "").lower()
+    if "application/json" in accept or "application/json" in content_type:
+        return JSONResponse({"ok": True, "status": "pending_verification", "submission": {"name": name, "endpoint": endpoint, "registry": registry, "contact": contact}}, status_code=200)
+
+    body = _pay_page(
+        title="Get Listed Free — Submitted",
+        heading="Submission received",
+        lines=[
+            f"Name: <strong>{html.escape(name)}</strong>",
+            f"MCP endpoint: <code>{html.escape(endpoint)}</code>",
+            f"Registry: <code>{html.escape(registry) if registry else '(none)'}</code>",
+            f"Contact: <code>{html.escape(contact)}</code>",
+            "Status: <strong>pending verification</strong>. Free merit/KYA review — no payment required.",
+        ],
+        action_url=f"{(PUBLIC_BASE_URL or 'https://grant-approve.vercel.app').rstrip('/')}/directory",
+        action_label="View Directory",
+        back_href="/",
+        back_label="Back to Home",
+    )
+    return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+
+
+@app.get("/directory")
+async def directory_page() -> HTMLResponse:
+    items = _directory_items()
+    rows = []
+    for it in items:
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(it.get('name') or ''))}</td>"
+            f"<td><a href='{html.escape(str(it.get('endpoint') or ''), quote=True)}'>{html.escape(str(it.get('endpoint') or ''))}</a></td>"
+            f"<td>{html.escape(str(it.get('registry') or '')) or '<span class=\"muted\">—</span>'}</td>"
+            f"<td>{html.escape(str(it.get('contact') or ''))}</td>"
+            f"<td><span class='pill'>{html.escape(str(it.get('status') or 'pending_verification'))}</span></td>"
+            "</tr>"
+        )
+    rows_html = "\n".join(rows) or "<tr><td colspan='5' class='muted'>No submissions yet.</td></tr>"
+    base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
+    page_html = f"""<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>Grant Directory — Get Listed Free</title>
+<style>
+:root{{--paper:#F7F3EB;--paper2:#EFE8DA;--ink:#2B1E1A;--muted:#6A5A52;--burgundy:#7B1E3A;--burgundy2:#6E1832;--line:#D8CCBB;--ok:#2d5f48;}}
+*{{box-sizing:border-box}} body{{margin:0;background:var(--paper);color:var(--ink);font-family:ui-serif,Georgia,'Times New Roman',serif;line-height:1.45}}
+.wrap{{max-width:1100px;margin:0 auto;padding:24px 18px 60px}}
+.top{{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:14px 18px;border:1px solid var(--line);background:rgba(255,255,255,.45);border-radius:14px;margin-bottom:22px}}
+.brand{{display:flex;align-items:center;gap:10px;text-decoration:none;color:var(--burgundy);font-weight:800;font-size:1.3rem}}
+.mark{{width:34px;height:34px;border-radius:10px;background:var(--burgundy);color:#fff8f2;display:grid;place-items:center;font-size:1.1rem}}
+.nav a{{color:var(--muted);text-decoration:none;font-weight:700;font-size:.92rem;margin-left:14px}}
+.panel{{background:rgba(255,255,255,.5);border:1px solid var(--line);border-radius:14px;padding:18px;overflow:auto;margin-top:18px}}
+.table{{width:100%;border-collapse:collapse;min-width:760px}} th,td{{text-align:left;padding:12px 10px;border-bottom:1px solid var(--line);vertical-align:middle;font-size:.92rem}}
+th{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}}
+.pill{{display:inline-block;padding:3px 8px;border-radius:99px;background:rgba(45,95,72,.10);color:var(--ok);font-size:.72rem;font-weight:800;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}}
+.muted{{color:var(--muted)}} a{{color:var(--burgundy)}} .eyebrow{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--burgundy);font-weight:700}}
+.dot{{width:8px;height:8px;border-radius:50%;background:#2d5f48;display:inline-block;margin-right:8px}}
+.footer-note{{margin-top:10px;color:var(--muted);font-size:.88rem;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}}
+</style></head><body><div class="wrap">
+  <div class="top"><a class="brand" href="/"><span class="mark">G</span> Grant</a><nav class="nav"><a href="/mesh">Live Mesh</a><a href="/#list-your-tool">Get Listed Free</a></nav></div>
+  <div class="eyebrow"><span class="dot"></span> Free merit / KYA directory</div>
+  <h1 style="margin:10px 0 8px;color:#6E1832;font-size:2.2rem">Grant Directory</h1>
+  <p class="muted" style="max-width:860px">Free merit/KYA-reviewed MCP and agent endpoint submissions. Directory inclusion on Grant remains free and merit/KYA-verified. No payment required.</p>
+  <div class="panel">
+    <table class="table"><thead><tr><th>Name</th><th>MCP endpoint</th><th>Registry</th><th>Contact</th><th>Status</th></tr></thead><tbody>{rows_html}</tbody></table>
+  </div>
+  {_get_listed_free_form_html(action=f"{base}/mesh/submit")}
+</div></body></html>"""
+    return HTMLResponse(page_html, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+
 
 @app.get("/mesh")
 async def mesh_page(q: str = "", limit: int = 50):
