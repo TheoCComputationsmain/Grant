@@ -1265,6 +1265,9 @@ def test_audit_tool_batch_needs_gpass_and_paid_tiers_work_with_db_down(monkeypat
 
     assert len(calls) == 6
 def test_mcp_tools_list_schemas_are_typed_with_return_descriptions(api):
+    import main as mainmod
+
+    assert mainmod.MCP_CHECKOUT_BASE == "https://vercel.app"
     r = api.post("/api/mcp", json={"jsonrpc": "2.0", "id": "typed-tl", "method": "tools/list", "params": {}})
     assert r.status_code == 200
     tools = [t for t in r.json()["result"]["tools"] if isinstance(t, dict)]

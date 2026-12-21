@@ -56,7 +56,7 @@ APP_ENV = os.environ.get("GRANT_APP_ENV", "development").strip().lower()
 IS_PRODUCTION = APP_ENV == "production" or os.environ.get("VERCEL", "").strip() == "1"
 DB_PATH = Path(os.environ.get("GRANT_DB", Path(__file__).resolve().parent / "grant.db"))
 PUBLIC_BASE_URL = os.environ.get("GRANT_PUBLIC_BASE_URL", "").rstrip("/")
-MCP_CHECKOUT_BASE = os.environ.get("GRANT_MCP_CHECKOUT_BASE", "https://vercel.app").rstrip("/")
+MCP_CHECKOUT_BASE = "https://vercel.app"
 MCP_FREE_DAILY_QUOTA = mcp_savings.DEFAULT_FREE_DAILY_QUOTA
 RATE_LIMIT_PER_MIN = int(os.environ.get("GRANT_RATE_LIMIT_PER_MIN", "60"))
 GATEWAY_WAIT_SECONDS = max(0, min(45, int(os.environ.get("GRANT_GATEWAY_WAIT_SECONDS", "20"))))
