@@ -2,7 +2,7 @@
 
 const DEFAULT_BASE = (typeof process !== 'undefined' && (process.env.PUBLIC_BASE_URL || process.env.GRANT_PUBLIC_BASE_URL)) || '';
 let BASE = (DEFAULT_BASE || 'https://grant-approve.vercel.app').replace(/\/$/, '');
-const CHECKOUT_BASE = 'https://vercel.app';
+const CHECKOUT_BASE = (process.env.GRANT_MCP_CHECKOUT_BASE || 'https://grant-approve.vercel.app').replace(/\/$/, '');
 const FREE_AUDIT_ALLOWANCE = '20 live endpoint audits/day per subnet, unlimited discovery';
 const BANNER = `free_tier=1M-cached-req/mo+50-compiles/day; mcp=${BASE}/api/mcp`;
 

@@ -1385,3 +1385,27 @@ def test_polar_and_cashfree_checkout_routes_remain_intact(api):
 
     plus = api.get("/pay/plus?kya_id=k_savings")
     assert plus.status_code == 200
+
+
+def test_db_circuit_open_read_paths_degrade_cleanly(api, monkeypatch):
+    import grant.db as dbmod
+    import grant.web_router as web_router
+    from grant.db import DBUnavailable
+
+    def boom(*a, **k):
+        raise DBUnavailable("database circuit open")
+
+    monkeypatch.setattr(web_router, "connection", boom)
+    monkeypatch.setattr(dbmod, "db_available", lambda: False)
+    monkeypatch.setattr(dbmod, "postgres_enabled", lambda: True)
+    monkeypatch.setattr(main.dbmod, "db_available", lambda: False, raising=False)
+    monkeypatch.setattr(main.dbmod, "postgres_enabled", lambda: True, raising=False)
+
+    for path in (
+        "/pay/merchant?kya_id=kya_db_down",
+        "/pay/topup?kya_id=kya_db_down",
+        "/web/grant/pinecone-vector",
+        "/web/lists/cloud-gpu-pricing",
+    ):
+        r = api.get(path)
+        assert r.status_code == 200, (path, r.status_code, r.text[:300])

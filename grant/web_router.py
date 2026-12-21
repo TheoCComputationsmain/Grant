@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from grant.ads import record_impression_and_charge, select_sponsored
-from grant.db import connection
+from grant.db import DBUnavailable, connection
 from grant.metering import check_quota, normalize_plan, record_usage, require_rewind_escrow
 from grant.sanitizer import sanitize_web_page_input, scan_content
 
@@ -259,8 +259,11 @@ def activate_web_page_for_gate(session_id: str, *, owner_user_id: str = "", owne
 def get_web_page(namespace: str, slug: str) -> dict[str, Any] | None:
     namespace = str(namespace or "").strip().lower()[:80]
     slug = str(slug or "").strip().lower()[:120]
-    with connection() as conn:
-        row = conn.execute("SELECT * FROM grant_web_pages WHERE namespace=? AND slug=? LIMIT 1", (namespace, slug)).fetchone()
+    try:
+        with connection() as conn:
+            row = conn.execute("SELECT * FROM grant_web_pages WHERE namespace=? AND slug=? LIMIT 1", (namespace, slug)).fetchone()
+    except DBUnavailable:
+        return None
     return dict(row) if row else None
 
 
@@ -301,8 +304,11 @@ def list_web_pages(*, q: str = "", category: str = "", limit: int = 30, sort_by:
         order = "grant_rank_score DESC, updated_at DESC, id DESC"
     sql = f"SELECT id,namespace,slug,title,tagline,category,endpoint_url,repo_url,security_status,grant_rank_score,updated_at,agent_call_count FROM grant_web_pages WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?"
     params.append(limit)
-    with connection() as conn:
-        rows = conn.execute(sql, tuple(params)).fetchall()
+    try:
+        with connection() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+    except DBUnavailable:
+        return []
     return [dict(r) for r in rows]
 
 
@@ -343,31 +349,47 @@ def search_web_pages(*, q: str, category: str = "", limit: int = 10, org_id: str
     quota_org = org_id or "anon"
     # public/anonymous reads should not fail public search/list surfaces
     if quota_org not in {"anon", "public"}:
-        quota = check_quota(quota_org, plan, "network_search")
+        try:
+            quota = check_quota(quota_org, plan, "network_search")
+        except DBUnavailable:
+            quota = {"allowed": True, "plan": plan, "metric": "network_search", "used": 0, "limit": 0, "remaining": 0, "period_end": "", "degraded": True}
         if not quota.get("allowed"):
             return {"ok": False, "error": "QUOTA_EXCEEDED", "message": "Monthly network search quota exceeded.", "usage": quota, "upgrade_url": "/pricing#builder-pro"}
-        record_usage(quota_org, "", "network_search", 1, idempotency_key=f"search:{quota_org}:{_sha256((qclean.lower()+'|'+category+'|'+sort_by+'|'+cursor))}:{time.strftime('%Y%m%d%H%M', time.gmtime())}")
+        try:
+            record_usage(quota_org, "", "network_search", 1, idempotency_key=f"search:{quota_org}:{_sha256((qclean.lower()+'|'+category+'|'+sort_by+'|'+cursor))}:{time.strftime('%Y%m%d%H%M', time.gmtime())}")
+        except DBUnavailable:
+            pass
     else:
         quota = {"allowed": True, "plan": plan, "metric": "network_search", "used": 0, "limit": 0, "remaining": 0, "period_end": ""}
     results = list_web_pages(q=qclean, category=category, limit=limit, sort_by=sort_by, verified_only=verified_only, cursor=cursor)
-    with connection() as conn:
-        latest = _latest_release_map(conn, [str(r.get("id") or "") for r in results])
-        # citation counts (small N <=25)
-        cite_map = {}
-        for r in results:
-            row = conn.execute("SELECT COUNT(*) AS n FROM grant_web_links WHERE target_namespace=? AND target_slug=?", (r.get("namespace"), r.get("slug"))).fetchone()
-            cite_map[(r.get("namespace"), r.get("slug"))] = int((row["n"] if row else 0) or 0)
-        # subpage paths (small N)
-        sub_map: dict[str, list[str]] = {}
-        for r in results:
-            srows = conn.execute("SELECT path FROM grant_web_subpages WHERE web_page_id=? AND security_status='VERIFIED_SAFE' ORDER BY path ASC LIMIT 10", (r.get("id"),)).fetchall()
-            sub_map[str(r.get("id"))] = [str(sr["path"]) for sr in srows]
+    latest: dict[str, dict[str, Any]] = {}
+    cite_map: dict[tuple[Any, Any], int] = {}
+    sub_map: dict[str, list[str]] = {}
+    try:
+        with connection() as conn:
+            latest = _latest_release_map(conn, [str(r.get("id") or "") for r in results])
+            # citation counts (small N <=25)
+            for r in results:
+                row = conn.execute("SELECT COUNT(*) AS n FROM grant_web_links WHERE target_namespace=? AND target_slug=?", (r.get("namespace"), r.get("slug"))).fetchone()
+                cite_map[(r.get("namespace"), r.get("slug"))] = int((row["n"] if row else 0) or 0)
+            # subpage paths (small N)
+            for r in results:
+                srows = conn.execute("SELECT path FROM grant_web_subpages WHERE web_page_id=? AND security_status='VERIFIED_SAFE' ORDER BY path ASC LIMIT 10", (r.get("id"),)).fetchall()
+                sub_map[str(r.get("id"))] = [str(sr["path"]) for sr in srows]
+    except DBUnavailable:
+        latest, cite_map, sub_map = {}, {}, {}
 
     sponsored_out = []
-    sponsored = select_sponsored(qclean or category or "agent", category=category, limit=2)
+    try:
+        sponsored = select_sponsored(qclean or category or "agent", category=category, limit=2)
+    except DBUnavailable:
+        sponsored = []
     for camp in sponsored:
         idem = f"adimp:{camp.get('id')}:{_sha256((qclean or category).lower())}:{time.strftime('%Y%m%d%H', time.gmtime())}"
-        record_impression_and_charge(camp, query=qclean, idempotency_key=idem)
+        try:
+            record_impression_and_charge(camp, query=qclean, idempotency_key=idem)
+        except DBUnavailable:
+            pass
         sponsored_out.append({
             "sponsored": True,
             "label": "Sponsored â€¢ Verified Safe",
@@ -415,26 +437,38 @@ def page_to_agent_card(page: dict[str, Any], *, latest_version: str = "", subpag
 
 
 def list_subpages(page_id: str) -> list[dict[str, Any]]:
-    with connection() as conn:
-        rows = conn.execute("SELECT path,title,security_status,updated_at FROM grant_web_subpages WHERE web_page_id=? ORDER BY path ASC LIMIT 100", (page_id,)).fetchall()
+    try:
+        with connection() as conn:
+            rows = conn.execute("SELECT path,title,security_status,updated_at FROM grant_web_subpages WHERE web_page_id=? ORDER BY path ASC LIMIT 100", (page_id,)).fetchall()
+    except DBUnavailable:
+        return []
     return [dict(r) for r in rows]
 
 
 def get_subpage(page_id: str, path: str) -> dict[str, Any] | None:
-    with connection() as conn:
-        row = conn.execute("SELECT * FROM grant_web_subpages WHERE web_page_id=? AND path=? LIMIT 1", (page_id, path)).fetchone()
+    try:
+        with connection() as conn:
+            row = conn.execute("SELECT * FROM grant_web_subpages WHERE web_page_id=? AND path=? LIMIT 1", (page_id, path)).fetchone()
+    except DBUnavailable:
+        return None
     return dict(row) if row else None
 
 
 def list_releases(page_id: str, limit: int = 20) -> list[dict[str, Any]]:
-    with connection() as conn:
-        rows = conn.execute("SELECT id,version_tag,release_notes,release_sha256,published_by_user_id,created_at FROM grant_web_releases WHERE web_page_id=? ORDER BY created_at DESC LIMIT ?", (page_id, max(1, min(limit, 50)))).fetchall()
+    try:
+        with connection() as conn:
+            rows = conn.execute("SELECT id,version_tag,release_notes,release_sha256,published_by_user_id,created_at FROM grant_web_releases WHERE web_page_id=? ORDER BY created_at DESC LIMIT ?", (page_id, max(1, min(limit, 50)))).fetchall()
+    except DBUnavailable:
+        return []
     return [dict(r) for r in rows]
 
 
 def latest_release(page_id: str) -> dict[str, Any] | None:
-    with connection() as conn:
-        row = conn.execute("SELECT * FROM grant_web_releases WHERE web_page_id=? ORDER BY created_at DESC LIMIT 1", (page_id,)).fetchone()
+    try:
+        with connection() as conn:
+            row = conn.execute("SELECT * FROM grant_web_releases WHERE web_page_id=? ORDER BY created_at DESC LIMIT 1", (page_id,)).fetchone()
+    except DBUnavailable:
+        return None
     return dict(row) if row else None
 
 
@@ -525,10 +559,16 @@ def browse_web_page(*, namespace: str, slug: str, path: str = "") -> dict[str, A
     page = row
     subpages = list_subpages(str(page["id"]))
     rel = latest_release(str(page["id"]))
-    with connection() as conn:
-        inbound = _inbound_citations_count(conn, ns, sl)
-        out_links = conn.execute("SELECT target_namespace,target_slug,anchor_context FROM grant_web_links WHERE source_web_page_id=? ORDER BY created_at DESC LIMIT 20", (page["id"],)).fetchall()
-    out_links_list = [dict(r) for r in out_links]
+    inbound = 0
+    out_links_list: list[dict[str, Any]] = []
+    try:
+        with connection() as conn:
+            inbound = _inbound_citations_count(conn, ns, sl)
+            out_links = conn.execute("SELECT target_namespace,target_slug,anchor_context FROM grant_web_links WHERE source_web_page_id=? ORDER BY created_at DESC LIMIT 20", (page["id"],)).fetchall()
+        out_links_list = [dict(r) for r in out_links]
+    except DBUnavailable:
+        inbound = 0
+        out_links_list = []
     if path:
         sp = get_subpage(str(page["id"]), _norm_path(path))
         if not sp or str(sp.get("security_status")) == "QUARANTINED":
@@ -690,23 +730,26 @@ def render_web_subpage_html(page: dict[str, Any], sub: dict[str, Any], *, base_u
 def list_sitemap_web_paths(limit: int = 5000) -> list[str]:
     limit = max(1, min(int(limit or 5000), 5000))
     out: list[str] = []
-    with connection() as conn:
-        pages = conn.execute(
-            "SELECT id,namespace,slug FROM grant_web_pages WHERE status='ACTIVE' AND security_status='VERIFIED_SAFE' AND is_private=0 ORDER BY grant_rank_score DESC, updated_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        for p in pages:
-            d = dict(p)
-            out.append(f"/web/{d['namespace']}/{d['slug']}")
-            if len(out) >= limit:
-                break
-            subs = conn.execute("SELECT path FROM grant_web_subpages WHERE web_page_id=? AND security_status='VERIFIED_SAFE' ORDER BY path ASC LIMIT 20", (d["id"],)).fetchall()
-            for s in subs:
-                out.append(f"/web/{d['namespace']}/{d['slug']}/p/{dict(s)['path']}")
+    try:
+        with connection() as conn:
+            pages = conn.execute(
+                "SELECT id,namespace,slug FROM grant_web_pages WHERE status='ACTIVE' AND security_status='VERIFIED_SAFE' AND is_private=0 ORDER BY grant_rank_score DESC, updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            for p in pages:
+                d = dict(p)
+                out.append(f"/web/{d['namespace']}/{d['slug']}")
                 if len(out) >= limit:
                     break
-            if len(out) >= limit:
-                break
+                subs = conn.execute("SELECT path FROM grant_web_subpages WHERE web_page_id=? AND security_status='VERIFIED_SAFE' ORDER BY path ASC LIMIT 20", (d["id"],)).fetchall()
+                for s in subs:
+                    out.append(f"/web/{d['namespace']}/{d['slug']}/p/{dict(s)['path']}")
+                    if len(out) >= limit:
+                        break
+                if len(out) >= limit:
+                    break
+    except DBUnavailable:
+        return []
     return out[:limit]
 
 
@@ -1031,8 +1074,11 @@ def _audit_rows_for_search(q: str, *, limit: int = 10) -> list[dict[str, Any]]:
               FROM grant_tool_audits WHERE {' AND '.join(where)}
               ORDER BY has_hitl_protection DESC, security_score DESC, updated_at DESC LIMIT ?"""
     params.append(limit)
-    with connection() as conn:
-        rows = conn.execute(sql, tuple(params)).fetchall()
+    try:
+        with connection() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+    except DBUnavailable:
+        return []
     out = []
     for r in rows:
         d = dict(r)
@@ -1281,8 +1327,11 @@ def build_lists_resource(*, base_url: str, limit_per_list: int = 10) -> dict[str
 
 def build_audit_feed_resource(*, base_url: str, limit: int = 25) -> dict[str, Any]:
     base = (base_url or "https://grant-approve.vercel.app").rstrip("/")
-    with connection() as conn:
-        rows = conn.execute("SELECT namespace, tool_slug, display_name, status, has_hitl_protection, security_score, status_reason, updated_at FROM grant_tool_audits ORDER BY updated_at DESC LIMIT ?", (max(1, min(limit, 100)),)).fetchall()
+    try:
+        with connection() as conn:
+            rows = conn.execute("SELECT namespace, tool_slug, display_name, status, has_hitl_protection, security_score, status_reason, updated_at FROM grant_tool_audits ORDER BY updated_at DESC LIMIT ?", (max(1, min(limit, 100)),)).fetchall()
+    except DBUnavailable:
+        rows = []
     items = []
     for r in rows:
         d = dict(r)
