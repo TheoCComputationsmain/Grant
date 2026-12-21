@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Idempotently provision Grant's Polar product catalog and webhook endpoint.
 
 No stdout values: never print token/key/webhook secret values. Safe status lines only.
@@ -10,6 +10,7 @@ Usage (token stays in env; no secret values are printed):
   POLAR_ENV=sandbox python scripts/provision_polar.py
 """
 from __future__ import annotations
+import shutil
 
 import argparse
 import json
@@ -53,9 +54,10 @@ PRODUCTS: tuple[dict[str, Any], ...] = (
         "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 1000}],
     },
     {
-        "name": "Grant Featured Listing",
+        "name": "Grant KYA Endpoint Attestation Pack",
         "env": "POLAR_PRODUCT_ID_LISTING",
         "recurring_interval": None,
+        "description": "One-time software provisioning pack providing automated Ed25519 endpoint attestation, signed agent-card cryptographic validation, and a verifiable Green Gate gPass credential for developer APIs and remote MCP servers. Directory inclusion on Grant remains free and merit-based.",
         "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 6000}],
     },
     {
@@ -80,7 +82,7 @@ def _env(name: str) -> str:
 def _headers(*, token: str, json_body: bool = False) -> dict[str, str]:
     headers = {
         "Authorization": f"Bearer {token}",
-        "Polar-Version": POLAR_API_VERSION,
+        "Polar-Version": POLAR_API_VERSION, "User-Agent": "Grant-Provision/1.0",
         "Accept": "application/json",
     }
     if json_body:
@@ -256,13 +258,14 @@ def provision(
     }
 
 
-def _vercel_env_add(name: str, value: str, *, project: str = "grant-consent", environment: str = "production") -> bool:
-    """Pipe a value to Vercel env add via stdin. Never prints the value."""
+def _vercel_env_replace(name: str, value: str, *, project: str = "grant-consent", environment: str = "production") -> bool:
+    """Replace a Vercel env var via stdin (rm then add). Never prints the value."""
     if not value:
         return False
-    # --force updates existing value; --sensitive hides in dashboard where supported.
-    cmd = ["vercel", "env", "add", name, environment, "--force", "--yes"]
-    proc = subprocess.run(cmd, input=(value + "\n"), text=True, capture_output=True)
+    vercel = shutil.which("vercel") or "vercel"
+    # Remove existing (ignore failure when missing), then add via stdin.
+    subprocess.run([vercel, "env", "rm", name, environment, "--yes"], text=True, capture_output=True)
+    proc = subprocess.run([vercel, "env", "add", name, environment, "--yes"], input=(value + "\n"), text=True, capture_output=True)
     return proc.returncode == 0
 
 
@@ -274,12 +277,12 @@ def sync_vercel_env(env_values: Mapping[str, str], *, token_present: bool, proje
         if not value:
             continue
         # POLAR_WEBHOOK_SECRET is only included when newly created by provision().
-        results[name] = _vercel_env_add(name, value, project=project, environment="production")
+        results[name] = _vercel_env_replace(name, value, project=project, environment="production")
     if token_present:
         # token value comes from environment; pipe without exposing.
         tok = str(os.environ.get("POLAR_ACCESS_TOKEN") or "").strip()
         if tok:
-            results["POLAR_ACCESS_TOKEN"] = _vercel_env_add("POLAR_ACCESS_TOKEN", tok, project=project, environment="production")
+            results["POLAR_ACCESS_TOKEN"] = _vercel_env_replace("POLAR_ACCESS_TOKEN", tok, project=project, environment="production")
     return results
 
 

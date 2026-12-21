@@ -154,7 +154,7 @@ def test_cashfree_topup_and_merchant_wiring_uses_custom_link(api: TestClient, mo
 
     pm = api.get("/pay/merchant", params={"fn_hash": fn, "kya_id": "kya_merch1"}, follow_redirects=False)
     assert pm.status_code == 200
-    assert "Featured Get Listed" in pm.text
+    assert "Grant KYA Endpoint Attestation Pack" in pm.text
     assert "kya_merch1" in pm.text
 
 

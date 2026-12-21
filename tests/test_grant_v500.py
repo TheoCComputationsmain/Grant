@@ -261,7 +261,7 @@ def test_pay_merchant_and_topup_confirmation_pages_no_gateway_calls(api, monkeyp
     calls = {"cashfree": 0, "polar": 0}
     monkeypatch.setattr(cf, "create_payment_order", lambda **k: calls.__setitem__("cashfree", calls["cashfree"] + 1))
     monkeypatch.setattr(polar_pay, "create_checkout", lambda **k: calls.__setitem__("polar", calls["polar"] + 1))
-    for path, marker in (("/pay/merchant?kya_id=k1", "Featured Get Listed"), ("/pay/topup?kya_id=k1", "KYA Burst Credits")):
+    for path, marker in (("/pay/merchant?kya_id=k1", "Grant KYA Endpoint Attestation Pack"), ("/pay/topup?kya_id=k1", "KYA Burst Credits")):
         r = api.get(path, follow_redirects=False)
         assert r.status_code == 200
         assert marker in r.text
@@ -1017,14 +1017,63 @@ def test_home_page_shows_free_and_featured_listing_and_topup_and_plans(api):
     assert r.status_code == 200
     html = r.text
     assert 'Get Listed' in html
-    assert 'Featured Get Listed' in html
-    assert '₹4,999' in html or '&#8377;4,999' in html
-    assert '' in html
+    assert 'Grant KYA Endpoint Attestation Pack' in html
+    assert 'directory inclusion on grant remains' in html.lower()
+    assert 'free and merit/kya-verified' in html.lower()
+    assert ('₹4,999' in html or '&#8377;4,999' in html or '4,999' in html)
+    assert '$60' in html
     assert 'KYA Burst Credits' in html
-    assert '₹2,000' in html or '&#8377;2,000' in html
-    assert '' in html
+    assert ('₹2,000' in html or '&#8377;2,000' in html or '2,000' in html)
+    assert '$25' in html
     assert '/pay/merchant' in html
     assert '/pay/topup' in html
-    assert '' in html
-    assert '' in html
-    assert ',500' in html
+    assert '$50' in html
+    assert '$500' in html
+    assert '$5,500' in html
+
+def test_provision_polar_listing_maps_to_attestation_pack():
+    mod = _load_provision_module()
+    listing = [p for p in mod.PRODUCTS if p.get('env') == 'POLAR_PRODUCT_ID_LISTING']
+    assert len(listing) == 1
+    spec = listing[0]
+    assert spec['name'] == 'Grant KYA Endpoint Attestation Pack'
+    assert spec['recurring_interval'] is None
+    assert spec['prices'] == [{'amount_type': 'fixed', 'price_currency': 'usd', 'price_amount': 6000}]
+
+def test_pay_merchant_copy_and_checkout_routes_attestation_pack(api, monkeypatch):
+    # /pay/merchant page copy
+    r = api.get('/pay/merchant?kya_id=kya_copy')
+    assert r.status_code == 200
+    assert 'Grant KYA Endpoint Attestation Pack' in r.text
+    assert '' in r.text
+    assert 'one-time' in r.text.lower()
+    assert 'free and merit/kya-verified' in r.text.lower()
+    assert '4999' in r.text
+
+    # / home copy
+    home = api.get('/')
+    assert home.status_code == 200
+    assert 'Grant KYA Endpoint Attestation Pack' in home.text
+    assert '' in home.text
+    assert 'KYA Burst Credits' in home.text
+    assert '' in home.text
+
+    # create-order routing
+    from grant import cashfree as cf
+    from grant import polar as polar_pay
+    seen = {'cf': [], 'polar': []}
+    monkeypatch.setattr(cf, 'create_payment_order', lambda **k: seen['cf'].append(dict(k)) or {'order_id': k.get('order_id','ord_test'), 'payment_session_id': 'sess_test_123', 'link_url': 'https://payments-test.cashfree.com/pay/test'})
+    monkeypatch.setattr(polar_pay, 'polar_ready_for_plan', lambda plan: True)
+    monkeypatch.setattr(polar_pay, 'create_checkout', lambda **kwargs: seen['polar'].append(dict(kwargs)) or {'checkout_url':'https://polar.sh/checkout/test', 'checkout_id':'chk_test'})
+
+    r = api.post('/pay/create-order', data={'plan':'listing','kya_id':'kya_in','email':'a@example.com','rail':'cashfree_inr'})
+    assert r.status_code == 200
+    assert seen['cf'][-1]['amount'] == 4999.0
+    assert seen['cf'][-1]['currency'] == 'INR'
+
+    r = api.post('/pay/create-order', data={'plan':'listing','kya_id':'kya_us','email':'b@example.com','rail':'polar_usd'}, follow_redirects=False)
+    assert r.status_code == 303
+    assert seen['polar'][-1]['plan'] == 'listing'
+    # non-empty metadata values only
+    meta = seen['polar'][-1].get('metadata') or {}
+    assert all((v is not None and str(v).strip() != '') for v in meta.values())

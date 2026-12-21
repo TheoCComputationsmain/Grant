@@ -5609,17 +5609,17 @@ curl -s {base}/api/mcp -H 'content-type: application/json' \\
       <a class="btn ghost" href="/directory">View Directory</a>
     </div>
     <div class="tier">
-      <span class="eyebrow">FEATURED (ONE-TIME)</span>
-      <h3>Featured Get Listed</h3>
-      <div class="price">&#8377;4,999 <span style="font-size:14px;color:#6b7280;font-weight:800">INR</span></div>
-      <div class="alt">$60 USD one-time (international)</div>
+      <span class="eyebrow">ATTESTATION (ONE-TIME)</span>
+      <h3>Grant KYA Endpoint Attestation Pack</h3>
+      <div class="price">$60 <span style="font-size:14px;color:#6b7280;font-weight:800">USD</span></div>
+      <div class="alt">&#8377;4,999 INR one-time (India, Cashfree)</div>
       <ul>
-        <li>Featured placement for a KYA-verified listing</li>
-        <li>Standard merit Get Listed remains <strong>free ($0)</strong></li>
-        <li>Dual-rail checkout: Cashfree INR / Polar USD</li>
-        <li>Zero custody of funds or card data</li>
+        <li>Automated Ed25519 endpoint attestation</li>
+        <li>Signed agent-card cryptographic validation</li>
+        <li>Verifiable Green Gate <code>gPass</code> credential</li>
+        <li>Directory inclusion on Grant remains <strong>free and merit/KYA-verified</strong></li>
       </ul>
-      <a class="btn" href="/pay/merchant">Buy Featured Listing</a>
+      <a class="btn" href="/pay/merchant">Buy Attestation Pack</a>
     </div>
     <div class="tier">
       <span class="eyebrow">BURST (ONE-TIME)</span>
@@ -17077,12 +17077,12 @@ def _one_time_catalog() -> dict[str, dict[str, Any]]:
     # Fixed-price one-time SKUs (INR exact on Cashfree; USD fixed on Polar).
     return {
         "listing": {
-            "name": "Featured Get Listed",
+            "name": "Grant KYA Endpoint Attestation Pack",
             "usd": 60.0,
             "inr": 4999.0,
-            "desc": "Featured directory placement for a KYA-verified MCP/agent listing. Standard merit Get Listed remains free ($0).",
+            "desc": "One-time software provisioning pack: automated Ed25519 endpoint attestation, signed agent-card cryptographic validation, and a verifiable Green Gate gPass credential for developer APIs and remote MCP servers. Directory inclusion on Grant remains free and merit/KYA-verified.",
             "cta": "Proceed to Secure Payment",
-            "eyebrow": "FEATURED LISTING (ONE-TIME)",
+            "eyebrow": "KYA ENDPOINT ATTESTATION (ONE-TIME)",
         },
         "topup": {
             "name": "KYA Burst Credits",
@@ -17458,7 +17458,7 @@ async def pay_create_order(request: Request) -> Response:
                 action_label="Retry checkout",
             )
         try:
-            meta = {"kya_id": kid, "tier": plan_key, "intent": plan_key, "ref": ref[:200]}
+            meta = {k: v for k, v in {"kya_id": kid, "tier": plan_key, "intent": plan_key, "ref": ref[:200]}.items() if v is not None and str(v).strip() != ""}
             if plan_key in one_time:
                 meta["usd_amount"] = str(one_time[plan_key]["usd"])
                 meta["sku"] = plan_key
@@ -17759,7 +17759,7 @@ async def pay_topup(request: Request, kya_id: str = "", pack: str = "starter") -
 
 @app.get("/pay/merchant")
 async def pay_merchant(request: Request, fn_hash: str = "", kya_id: str = "", order_id: str = "") -> Response:
-    """Featured Get Listed checkout confirmation (GET is side-effect free; no gateway call)."""
+    """Grant KYA Endpoint Attestation Pack checkout confirmation (GET is side-effect free; no gateway call)."""
     ref = str(fn_hash or order_id or "").strip()
     return HTMLResponse(
         _pay_one_time_confirm_page(plan="listing", kya_id=str(kya_id or "kya_anon"), country=_pay_country(request), ref=ref),
