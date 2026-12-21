@@ -1093,7 +1093,7 @@ def test_get_listed_free_anchor_and_directory_and_submit_db_down(monkeypatch, ap
     d = api.get('/directory')
     assert d.status_code == 200
     assert 'Mnemora' in d.text
-    assert 'https://mnemora.network' in d.text
+    assert 'https://mnemora.network/mcp' in d.text
 
     # submit works while DB unavailable
     import grant.db as dbmod
@@ -1105,3 +1105,162 @@ def test_get_listed_free_anchor_and_directory_and_submit_db_down(monkeypatch, ap
     assert r.status_code == 200
     assert 'Submission received' in r.text
     assert 'https://example.com/mcp' in r.text
+def test_home_intro_uses_endpoint_attestation_not_featured_placement(api):
+    html = api.get('/').text.lower()
+    assert 'featured placement' not in html
+    assert 'endpoint attestation' in html
+
+
+def test_mcp_tools_list_advertises_audit_allowance_and_checkout_urls(api):
+    r = api.post('/api/mcp', json={"jsonrpc": "2.0", "id": "audit-tl", "method": "tools/list", "params": {}})
+    assert r.status_code == 200
+    tools = {t.get('name'): t for t in r.json()['result']['tools'] if isinstance(t, dict)}
+    tool = tools['grant_audit_mcp_endpoint']
+    text = json.dumps(tool, ensure_ascii=False)
+    assert '20 live endpoint audits/day per subnet' in text
+    assert 'unlimited discovery' in text
+    for url in ('https://vercel.app/pay/topup', 'https://vercel.app/pay/merchant', 'https://vercel.app/pay/plus'):
+        assert url in text
+    for marker in ('$25 USD', '₹2,000', '$60 USD', '₹4,999', '$50/mo USD'):
+        assert marker in text
+
+
+def _install_audit_fetch_stub(monkeypatch):
+    from grant import mcp_audit
+    calls = []
+
+    def fake_fetch(url, resolved_ip, timeout, body, headers):
+        assert float(timeout) <= 4.0
+        calls.append({'url': url, 'ip': resolved_ip})
+        payload = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "alpha"}, {"name": "beta"}]}}
+        return {
+            'status': 200,
+            'headers': {'content-type': 'application/json'},
+            'body': json.dumps(payload).encode('utf-8'),
+            'truncated': False,
+            'tls': 'TLSv1.3',
+        }
+
+    monkeypatch.setattr(mcp_audit, 'fetch_once', fake_fetch)
+    return calls
+
+
+def _audit_call(client, url, *, batch=None, token=None):
+    arguments = {'url': url}
+    if batch is not None:
+        arguments['batch_urls'] = batch
+    headers = {'x-grant-pass': token} if token else {}
+    return client.post(
+        '/api/mcp',
+        json={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "grant_audit_mcp_endpoint", "arguments": arguments}},
+        headers=headers,
+    )
+
+
+def test_audit_tool_blocks_private_loopback_and_dns_rebinding(api, monkeypatch):
+    from grant import mcp_audit
+    calls = []
+    monkeypatch.setattr(mcp_audit, 'fetch_once', lambda *a, **k: calls.append(a))
+
+    blocked = (
+        'http://example.com/mcp',
+        'https://127.0.0.1/mcp',
+        'https://10.0.0.5/mcp',
+        'https://169.254.169.254/latest/meta-data',
+        'https://[::1]/mcp',
+        'https://[fd00::1]/mcp',
+        'https://localhost/mcp',
+    )
+    for url in blocked:
+        r = _audit_call(api, url)
+        assert r.status_code == 200
+        body = r.json()
+        assert 'error' in body or body.get('result', {}).get('status') == 'blocked'
+    assert calls == []
+
+    def private_dns(host, port, **kwargs):
+        return [(2, 1, 6, '', ('192.168.1.10', port))]
+
+    monkeypatch.setattr(mcp_audit.socket, 'getaddrinfo', private_dns)
+    r = _audit_call(api, 'https://public.example/mcp')
+    assert 'error' in r.json() or r.json().get('result', {}).get('status') == 'blocked'
+    assert calls == []
+
+
+def test_audit_tool_anonymous_free_bucket_is_twenty_per_subnet(monkeypatch):
+    import main as mainmod
+    from fastapi.testclient import TestClient
+
+    calls = _install_audit_fetch_stub(monkeypatch)
+    subnet = '198.51.100.77'
+    mainmod._AUDIT_BUCKET.pop(subnet, None)
+    mainmod._AUDIT_BUCKET.pop('198.51.100.78', None)
+    c = TestClient(mainmod.app, client=(subnet, 41000))
+
+    for _ in range(20):
+        r = _audit_call(c, 'https://93.184.216.34/mcp')
+        assert r.status_code == 200
+        assert r.json()['result']['status'] == 'ok'
+    assert len(calls) == 20
+
+    over = _audit_call(c, 'https://93.184.216.34/mcp')
+    payload = over.json()['result']
+    assert payload['status'] == 'payment_required'
+    assert payload['remaining_free'] == 0
+    assert payload['structuredContent']['checkout_urls'] == {
+        'topup': 'https://vercel.app/pay/topup',
+        'attestation': 'https://vercel.app/pay/merchant',
+        'plus': 'https://vercel.app/pay/plus',
+    }
+    assert 'X-Grant-Pass' in payload['structuredContent']['instruction']
+    assert len(calls) == 20
+
+    same_subnet = TestClient(mainmod.app, client=(subnet, 41001))
+    assert _audit_call(same_subnet, 'https://93.184.216.34/mcp').json()['result']['status'] == 'payment_required'
+    other_subnet = TestClient(mainmod.app, client=('198.51.100.78', 41002))
+    assert _audit_call(other_subnet, 'https://93.184.216.34/mcp').json()['result']['status'] == 'ok'
+
+
+def test_audit_tool_batch_needs_gpass_and_paid_tiers_work_with_db_down(monkeypatch):
+    import main as mainmod
+    import grant.db as dbmod
+    from grant.beacon import issue_gpass
+    from fastapi.testclient import TestClient
+
+    def boom(*a, **k):
+        raise AssertionError('audit must not touch the database')
+
+    monkeypatch.setattr(dbmod, 'postgres_enabled', lambda: True)
+    monkeypatch.setattr(dbmod, 'db_available', lambda: False)
+    monkeypatch.setattr(dbmod, 'connection', boom)
+    monkeypatch.setattr(dbmod, 'transaction', boom)
+    calls = _install_audit_fetch_stub(monkeypatch)
+    c = TestClient(mainmod.app, client=('203.0.113.20', 42000))
+
+    anon = _audit_call(c, 'https://93.184.216.34/mcp', batch=['https://93.184.216.35/mcp'])
+    assert anon.json()['result']['status'] == 'payment_required'
+    assert calls == []
+
+    for idx, tier in enumerate(('topup', 'listing', 'plus'), start=1):
+        token = issue_gpass(
+            kya_id=f'kya_audit_{tier}',
+            tier=tier,
+            order_id=f'ord_audit_{tier}',
+            provider='polar',
+            status='active',
+            ttl_seconds=3600,
+        )['token']
+        r = _audit_call(
+            c,
+            'https://93.184.216.34/mcp',
+            batch=[f'https://93.184.216.{34 + idx}/mcp'],
+            token=token,
+        )
+        assert r.status_code == 200
+        result = r.json()['result']
+        assert result['status'] == 'ok'
+        assert result['structuredContent']['paid'] is True
+        assert result['structuredContent']['count'] == 2
+        assert result['structuredContent']['remaining_free'] is None
+
+    assert len(calls) == 6

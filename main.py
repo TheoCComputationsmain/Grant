@@ -42,6 +42,7 @@ from grant import (
     growth,
     login_library,
     mira,
+    mcp_audit,
     plans,
     policies,
     policy_compiler,
@@ -54,6 +55,7 @@ APP_ENV = os.environ.get("GRANT_APP_ENV", "development").strip().lower()
 IS_PRODUCTION = APP_ENV == "production" or os.environ.get("VERCEL", "").strip() == "1"
 DB_PATH = Path(os.environ.get("GRANT_DB", Path(__file__).resolve().parent / "grant.db"))
 PUBLIC_BASE_URL = os.environ.get("GRANT_PUBLIC_BASE_URL", "").rstrip("/")
+MCP_CHECKOUT_BASE = os.environ.get("GRANT_MCP_CHECKOUT_BASE", "https://vercel.app").rstrip("/")
 RATE_LIMIT_PER_MIN = int(os.environ.get("GRANT_RATE_LIMIT_PER_MIN", "60"))
 GATEWAY_WAIT_SECONDS = max(0, min(45, int(os.environ.get("GRANT_GATEWAY_WAIT_SECONDS", "20"))))
 ALLOW_HTTP_UPSTREAMS = os.environ.get("GRANT_ALLOW_HTTP_UPSTREAMS", "").strip().lower() in {"1", "true", "yes"}
@@ -5580,7 +5582,7 @@ curl -s {base}/api/mcp -H 'content-type: application/json' \\
 <section class="section glass" id="mesh-access">
   <span class="eyebrow"><span class="dot"></span> Mesh access &amp; listing</span>
   <h2>Get Listed &middot; USD-first plans &middot; Metered mesh access.</h2>
-  <p class="sub">Open discovery is free forever. Standard merit/KYA Get Listed stays free ($0). Pay only for featured placement, burst credits, managed throughput, or commercial settlement. Grant never holds funds or card data.</p>
+  <p class="sub">Open discovery is free forever. Standard merit/KYA Get Listed stays free ($0). Pay only for endpoint attestation, burst credits, managed throughput, or commercial settlement. Grant never holds funds or card data.</p>
   <div class="tier-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr));">
     <div class="tier">
       <span class="eyebrow">FREE FOREVER</span>
@@ -5686,7 +5688,7 @@ curl -s {base}/api/mcp -H 'content-type: application/json' \\
       <input name="name" required maxlength="120" placeholder="Mnemora" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
     </label>
     <label style="display:block;font-size:13px;color:#6A5A52;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">MCP endpoint (URL)
-      <input name="endpoint" type="url" required maxlength="300" placeholder="https://mnemora.network" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
+      <input name="endpoint" type="url" required maxlength="300" placeholder="https://mnemora.network/mcp" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
     </label>
     <label style="display:block;font-size:13px;color:#6A5A52;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">Registry (optional URL)
       <input name="registry" type="url" maxlength="300" placeholder="https://network.mnemora/whitelist" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
@@ -10122,6 +10124,109 @@ def _effective_tier_from_request(http_request: Request, default: str = "free") -
     if tier in {"plus", "pro", "enterprise", "verified", "free"}:
         return tier
     return default
+
+
+def _mcp_checkout_urls() -> dict[str, str]:
+    """Public checkout URLs advertised in MCP discovery and upgrade payloads."""
+    return {
+        "topup": f"{MCP_CHECKOUT_BASE}/pay/topup",
+        "attestation": f"{MCP_CHECKOUT_BASE}/pay/merchant",
+        "plus": f"{MCP_CHECKOUT_BASE}/pay/plus",
+    }
+
+
+_MCP_AUDIT_FREE_ALLOWANCE = (
+    f"{mcp_audit.FREE_AUDITS_PER_DAY} live endpoint audits/day per subnet, unlimited discovery"
+)
+
+
+def _grant_audit_tool_descriptor() -> dict[str, Any]:
+    urls = _mcp_checkout_urls()
+    description = (
+        "Live HTTPS MCP endpoint audit: HTTP status, latency, TLS/HTTPS state, JSON-RPC tools/list "
+        f"reachability and tool count, redirect/injection header warnings, and a BLAKE3 response-schema "
+        f"fingerprint. Free allowance: {_MCP_AUDIT_FREE_ALLOWANCE}. Paid upgrades: "
+        f"KYA Burst Credits ($25 USD / ₹2,000 INR one-time) at {urls['topup']}; "
+        f"Grant KYA Endpoint Attestation Pack ($60 USD / ₹4,999 INR one-time) at {urls['attestation']}; "
+        f"Plus ($50/mo USD) at {urls['plus']}."
+    )
+    return {
+        "name": "grant_audit_mcp_endpoint",
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "format": "uri", "description": "Required public https:// MCP endpoint URL."},
+                "batch_urls": {
+                    "type": "array",
+                    "items": {"type": "string", "format": "uri"},
+                    "description": "Optional up-to-25 additional public https:// URLs. Requires a paid gPass.",
+                },
+            },
+            "required": ["url"],
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "inputSchemaNotes": {"free_allowance": _MCP_AUDIT_FREE_ALLOWANCE, "checkout_urls": urls},
+        "_meta": {"ttlMs": 3600000, "cacheScope": "global"},
+    }
+
+
+_AUDIT_BUCKET_LOCK = threading.Lock()
+_AUDIT_BUCKET: dict[str, tuple[int, int]] = {}
+
+
+def _audit_subnet_key(http_request: Request) -> str:
+    """Key anonymous audits by IPv4 /32 or IPv6 /64; never by User-Agent."""
+    try:
+        raw = str((http_request.client.host if http_request and http_request.client else "") or "").strip()
+    except Exception:
+        raw = ""
+    try:
+        addr = ipaddress.ip_address(raw)
+        if addr.version == 6:
+            return str(ipaddress.IPv6Network(f"{addr}/64", strict=False))
+        return str(ipaddress.IPv4Network(f"{addr}/32", strict=False))
+    except Exception:
+        return "unknown"
+
+
+def _audit_bucket_take(subnet: str) -> tuple[bool, int]:
+    day = int(time.time() // 86400)
+    with _AUDIT_BUCKET_LOCK:
+        for key in [k for k, (d, _) in _AUDIT_BUCKET.items() if d < day]:
+            _AUDIT_BUCKET.pop(key, None)
+        used = _AUDIT_BUCKET.get(subnet, (day, 0))[1]
+        if used >= mcp_audit.FREE_AUDITS_PER_DAY:
+            _AUDIT_BUCKET[subnet] = (day, used)
+            return False, 0
+        used += 1
+        _AUDIT_BUCKET[subnet] = (day, used)
+        return True, mcp_audit.FREE_AUDITS_PER_DAY - used
+
+
+def _mcp_payment_required(mcp_id: Any) -> JSONResponse:
+    payload = {
+        "status": "payment_required",
+        "remaining_free": 0,
+        "free_allowance": _MCP_AUDIT_FREE_ALLOWANCE,
+        "checkout_urls": _mcp_checkout_urls(),
+        "instruction": "Pass your signed Grant gPass token in the X-Grant-Pass header to unlock paid audits.",
+    }
+    return JSONResponse(
+        content={
+            "jsonrpc": "2.0",
+            "id": mcp_id,
+            "result": {
+                "status": "payment_required",
+                "remaining_free": 0,
+                "structuredContent": payload,
+                "content": [{"type": "text", "text": payload["instruction"]}],
+            },
+        },
+        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+    )
+
+
 def mcp_error(mcp_id: Any, status: int, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=200,
@@ -13708,6 +13813,10 @@ async def mcp(http_request: Request) -> Response:
                     tools.insert(insert_at, ct)
                     insert_at += 1
                     names.add(ct["name"])
+            audit_tool = _grant_audit_tool_descriptor()
+            if audit_tool["name"] not in names:
+                tools.insert(len(meta_tools), audit_tool)
+                names.add(audit_tool["name"])
             return JSONResponse(
                 content={"jsonrpc": "2.0", "id": mcp_id, "result": {"tools": tools, "_meta": {"ttlMs": 3600000, "cacheScope": "global"}}},
                 headers={"Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400", "Access-Control-Allow-Origin": "*"},
@@ -13727,8 +13836,10 @@ async def mcp(http_request: Request) -> Response:
             return JSONResponse(content={"jsonrpc": "2.0", "id": mcp_id, "result": {"resources": resources, "_meta": {"ttlMs": 3600000, "cacheScope": "global"}}}, headers={"Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400", "Access-Control-Allow-Origin": "*"})
 
     # Non-discovery methods: auth/rate-limit/DB allowed as needed.
+    tool_name = str(params.get("name", ""))
+    args = _mcp_arguments(params)
     principal = validate_bearer_if_present(http_request)
-    if not public_call_allowed(http_request, bucket="mcp", authorized=bool(principal)):
+    if tool_name != "grant_audit_mcp_endpoint" and not public_call_allowed(http_request, bucket="mcp", authorized=bool(principal)):
         raise HTTPException(status_code=429, detail="Demo limit reached. Add a Grant API key.")
     if method == "resources/read":
         uri = str((params or {}).get("uri") or "").strip()
@@ -13854,12 +13965,11 @@ async def mcp(http_request: Request) -> Response:
 
     if method != "tools/call":
         return mcp_error(mcp_id, -32601, "Method not found.")
-    tool_name = str(params.get("name", ""))
-    args = _mcp_arguments(params)
 
     # Grant Beacon preflight for tools/call (in-process, no DB, no self-HTTP).
     beacon_resolutions: list[dict[str, Any]] = []
-    beacon_hosts = _mcp_extract_hostnames(args)
+    # The audit tool performs its own DNS-validated, redirect-safe SSRF check.
+    beacon_hosts = [] if tool_name == "grant_audit_mcp_endpoint" else _mcp_extract_hostnames(args)
     if beacon_hosts:
         from grant import beacon as _beacon_pre
         _gp = _grant_pass_payload(http_request) or {}
@@ -13907,6 +14017,70 @@ async def mcp(http_request: Request) -> Response:
                 hdrs[k] = str(v)
         return hdrs
     try:
+        if tool_name == "grant_audit_mcp_endpoint":
+            gp = _grant_pass_payload(http_request)
+            tier = str((gp or {}).get("tier") or "").strip().lower()
+            paid = tier in mcp_audit.PAID_TIERS
+            raw_url = str(args.get("url") or "").strip()
+            if not raw_url:
+                return mcp_error(mcp_id, -32602, "url is required.")
+            batch_raw = args.get("batch_urls")
+            batch_urls: list[str] = []
+            if batch_raw is not None:
+                if not isinstance(batch_raw, list):
+                    return mcp_error(mcp_id, -32602, "batch_urls must be an array of URLs.")
+                if not paid:
+                    return _mcp_payment_required(mcp_id)
+                if len(batch_raw) > mcp_audit.MAX_BATCH_URLS:
+                    return mcp_error(mcp_id, -32602, f"batch_urls supports at most {mcp_audit.MAX_BATCH_URLS} URLs.")
+                batch_urls = [str(u or "").strip() for u in batch_raw]
+                if any(not u for u in batch_urls):
+                    return mcp_error(mcp_id, -32602, "batch_urls contains an empty URL.")
+            remaining: int | None = None
+            if not paid:
+                allowed, remaining = _audit_bucket_take(_audit_subnet_key(http_request))
+                if not allowed:
+                    return _mcp_payment_required(mcp_id)
+            audited: list[dict[str, Any]] = []
+            try:
+                for target in [raw_url, *batch_urls][: mcp_audit.MAX_BATCH_URLS + 1]:
+                    started = time.monotonic()
+                    result = mcp_audit.audit_url(target)
+                    result["latency_ms"] = int((time.monotonic() - started) * 1000)
+                    audited.append(result)
+            except (mcp_audit.AuditInputError, mcp_audit.BlockedURLError, TimeoutError) as exc:
+                return JSONResponse(
+                    content={
+                        "jsonrpc": "2.0",
+                        "id": mcp_id,
+                        "error": {"code": -32602, "message": str(exc), "data": {"status": "blocked"}},
+                    },
+                    headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+                )
+            except Exception:
+                return mcp_error(mcp_id, -32603, "Live endpoint audit failed.")
+            out = {
+                "status": "ok",
+                "count": len(audited),
+                "audits": audited,
+                "paid": paid,
+                "remaining_free": remaining,
+                "free_allowance": _MCP_AUDIT_FREE_ALLOWANCE,
+                "checkout_urls": _mcp_checkout_urls(),
+            }
+            return JSONResponse(
+                content={
+                    "jsonrpc": "2.0",
+                    "id": mcp_id,
+                    "result": {
+                        "status": "ok",
+                        "structuredContent": out,
+                        "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}],
+                        "_meta": {"ttlMs": 0, "cacheScope": "request"},
+                    },
+                },
+                headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}),
+            )
         if tool_name == "grant_resolve_and_execute":
             intent = str(args.get("intent") or args.get("query") or "").strip()
             if not intent:
@@ -16384,7 +16558,7 @@ def _get_listed_free_form_html(*, action: str = "/mesh/submit", compact: bool = 
         <input name="name" required maxlength="120" placeholder="Mnemora" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
       </label>
       <label style="display:block;font-size:13px;color:#6A5A52">MCP endpoint (URL)
-        <input name="endpoint" type="url" required maxlength="300" placeholder="https://mnemora.network" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
+        <input name="endpoint" type="url" required maxlength="300" placeholder="https://mnemora.network/mcp" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
       </label>
       <label style="display:block;font-size:13px;color:#6A5A52">Registry (optional URL)
         <input name="registry" type="url" maxlength="300" placeholder="https://network.mnemora/whitelist" style="width:100%;margin-top:6px;padding:10px 12px;border:1px solid #D8CCBB;border-radius:8px;background:#FBF8F2;color:#2B1E1A" />
@@ -17888,7 +18062,7 @@ def _seed_directory_defaults() -> None:
             return
         _DIRECTORY_SUBMISSIONS.append({
             "name": "Mnemora",
-            "endpoint": "https://mnemora.network",
+            "endpoint": "https://mnemora.network/mcp",
             "registry": "network.mnemora/whitelist",
             "contact": "founders@mnemora.network",
             "status": "pending_verification",
