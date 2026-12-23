@@ -131,7 +131,7 @@ def test_mesh_traffic_is_elevated_with_gate_headers(api):
     assert r.headers.get("x-grant-seq")
     assert r.headers.get("x-grant-slot")
     assert r.headers.get("x-grant-pass")
-    assert r.headers.get("x-grant-stamp")
+    assert r.headers.get("x-grant-stamp-v5")  # v5 JSON gStamp, v6 credential headers stripped
     assert "dns-query" in r.headers.get("x-grant-beacon-doh", "")
 
 

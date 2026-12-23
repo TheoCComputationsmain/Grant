@@ -1,14 +1,11 @@
-"""Grant Protocol v6: self-contained gStamp + KYA auto-minting.
+"""Grant Protocol v6 credential minting (Step 1 containment).
 
-Zero database reads/writes. Every crawler, indexer, or MCP agent touching the
-Gateway receives three detached Ed25519 bearer headers:
-
-  X-Grant-KYA              <b64url(canonical_json)>.<b64url(root_sig)>
-  X-Grant-Stamp            <b64url(canonical_json)>.<b64url(root_sig)>  (BLAKE3 PoW)
-  X-Grant-Escrow-Voucher   <b64url(canonical_json)>.<b64url(clearinghouse_sig)>
-
-External verifiers need only /.well-known/grant-kya.json and standard Ed25519 +
-BLAKE3/SHA-256 math; no Grant callback is required after the trust doc is cached.
+Emergency controls:
+  * VOUCHERS_ENABLED defaults to false: no voucher minting or redemption.
+  * Rotated v6 root + clearinghouse keys (kid grant-root-v6-20261223-rotated)
+    invalidate every credential issued by commit 187009e.
+  * Response headers / _meta credentials are omitted from all public and
+    cacheable responses (enforced in main.py and api/edge.js).
 """
 from __future__ import annotations
 
@@ -24,14 +21,18 @@ from grant import beacon
 
 KYA_TTL_SECONDS = 86400
 STAMP_TTL_SECONDS = 3600
-VOUCHER_TTL_SECONDS = 86400
+VOUCHER_TTL_SECONDS = 900
 MAX_RPS = 2
 VOUCHER_MICRO_CREDITS = 100
 VOUCHER_USD_EQUIVALENT = 0.0001
-CLEARINGHOUSE_KID = "grant-clearinghouse-v6"
-ROOT_KID = "grant-root-v6"
+CLEARINGHOUSE_KID = "grant-clearinghouse-v6-20261223-rotated"
+ROOT_KID = "grant-root-v6-20261223-rotated"
+V6_ROOT_REVOCATION_EPOCH = "grant-v6-root-rotated-2026-12-23"
+VOUCHER_REVOCATION_EPOCH = "grant-clearinghouse-v6-revoked-2026-12-23"
+REVOKED_KIDS = ("grant-root-v6", "grant-clearinghouse-v6")
 
 _LOCK = threading.Lock()
+_V6_ROOT_KEY: beacon._KeyPair | None = None
 _CLEARINGHOUSE_KEY: beacon._KeyPair | None = None
 _POW_CACHE: dict[tuple[str, int, str, str], tuple[str, str]] = {}
 _POW_CACHE_ORDER: list[tuple[str, int, str, str]] = []
@@ -54,17 +55,33 @@ def _sign_token(payload: Mapping[str, Any], key: beacon._KeyPair) -> str:
     return _b64u(msg) + "." + _b64u(key.sign(msg))
 
 
+def vouchers_enabled() -> bool:
+    """Env-controlled kill-switch. Fail closed: default false."""
+    return (os.environ.get("VOUCHERS_ENABLED") or "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _pow_bits() -> int:
     try:
         bits = int(os.environ.get("GRANT_V6_POW_BITS") or "8")
     except Exception:
         bits = 8
-    # Hex-nibble aligned difficulties keep difficulty_target a simple zero prefix.
     return bits if bits in (4, 8, 12, 16) else 8
 
 
 def difficulty_target() -> str:
     return "0" * (_pow_bits() // 4)
+
+
+def _v6_root_key() -> beacon._KeyPair:
+    """Rotated v6-only root key; invalidates credentials signed by 187009e."""
+    global _V6_ROOT_KEY
+    if _V6_ROOT_KEY is not None:
+        return _V6_ROOT_KEY
+    seed = hashlib.sha256(V6_ROOT_REVOCATION_EPOCH.encode("utf-8") + b":" + beacon._signing_seed()).digest()
+    with _LOCK:
+        if _V6_ROOT_KEY is None:
+            _V6_ROOT_KEY = beacon._KeyPair(seed)
+    return _V6_ROOT_KEY
 
 
 def _clearinghouse_key() -> beacon._KeyPair:
@@ -73,16 +90,11 @@ def _clearinghouse_key() -> beacon._KeyPair:
         return _CLEARINGHOUSE_KEY
     raw = (os.environ.get("GRANT_CLEARINGHOUSE_PRIVATE_KEY") or "").strip()
     if raw:
-        try:
-            b = bytes.fromhex(raw)
-            if len(b) == 32:
-                seed = b
-            else:
-                seed = hashlib.sha256(raw.encode("utf-8")).digest()
-        except Exception:
-            seed = hashlib.sha256(raw.encode("utf-8")).digest()
+        seed = hashlib.sha256(("grant-clearinghouse-revoked:" + raw).encode("utf-8")).digest()
     else:
-        seed = hashlib.sha256(b"grant-clearinghouse-v6:" + beacon._signing_seed()).digest()
+        seed = hashlib.sha256(
+            VOUCHER_REVOCATION_EPOCH.encode("utf-8") + b":" + beacon._signing_seed()
+        ).digest()
     with _LOCK:
         if _CLEARINGHOUSE_KEY is None:
             _CLEARINGHOUSE_KEY = beacon._KeyPair(seed)
@@ -108,7 +120,6 @@ def _decode_payload(token: str) -> dict[str, Any]:
 
 
 def _inbound_v6_agent_id(request: Any) -> str:
-    """Preserve a previously minted agent_id when a carrier presents a v6 token."""
     try:
         raw = str(request.headers.get("x-grant-kya") or "").strip()
         if raw.count(".") == 1:
@@ -123,7 +134,6 @@ def _inbound_v6_agent_id(request: Any) -> str:
 
 
 def agent_id_for_request(request: Any) -> str:
-    """Deterministic, privacy-safe agent identity derived from stable request signals."""
     prev = _inbound_v6_agent_id(request)
     if prev:
         return prev
@@ -147,6 +157,7 @@ def kya_payload(agent_id: str, *, now: int | None = None) -> dict[str, Any]:
     iat = _now() if now is None else int(now)
     return {
         "v": 6,
+        "kid": ROOT_KID,
         "agent_id": agent_id,
         "tier": 0,
         "issued_at": iat,
@@ -158,11 +169,10 @@ def kya_payload(agent_id: str, *, now: int | None = None) -> dict[str, Any]:
 
 
 def mint_kya(agent_id: str, *, now: int | None = None) -> str:
-    return _sign_token(kya_payload(agent_id, now=now), beacon._signing_key())
+    return _sign_token(kya_payload(agent_id, now=now), _v6_root_key())
 
 
 def _pow_solve(agent_id: str, timestamp: int, target: str, hash_alg: str) -> tuple[str, str]:
-    """Solve a deterministic PoW bound to agent_id + timestamp + difficulty_target."""
     key = (agent_id, timestamp, target, hash_alg)
     with _LOCK:
         cached = _POW_CACHE.get(key)
@@ -190,6 +200,7 @@ def stamp_payload(agent_id: str, *, now: int | None = None) -> dict[str, Any]:
     nonce, pow_hash = _pow_solve(agent_id, iat, target, hash_alg)
     return {
         "v": 6,
+        "kid": ROOT_KID,
         "typ": "grant_pow_stamp",
         "agent_id": agent_id,
         "timestamp": iat,
@@ -206,13 +217,14 @@ def stamp_payload(agent_id: str, *, now: int | None = None) -> dict[str, Any]:
 
 
 def mint_stamp(agent_id: str, *, now: int | None = None) -> str:
-    return _sign_token(stamp_payload(agent_id, now=now), beacon._signing_key())
+    return _sign_token(stamp_payload(agent_id, now=now), _v6_root_key())
 
 
 def voucher_payload(agent_id: str, *, now: int | None = None) -> dict[str, Any]:
     iat = _now() if now is None else int(now)
     return {
         "v": 6,
+        "kid": CLEARINGHOUSE_KID,
         "typ": "grant_escrow_voucher",
         "agent_id": agent_id,
         "nonce": uuid.uuid4().hex,
@@ -226,21 +238,31 @@ def voucher_payload(agent_id: str, *, now: int | None = None) -> dict[str, Any]:
 
 
 def mint_voucher(agent_id: str, *, now: int | None = None) -> str:
+    if not vouchers_enabled():
+        return ""
     return _sign_token(voucher_payload(agent_id, now=now), _clearinghouse_key())
 
 
+def redeem_voucher(token: str, *, host: str = "") -> tuple[bool, str]:
+    """Fail-closed redemption guard (online atomic DB redemption arrives in Step 5)."""
+    if not vouchers_enabled():
+        return False, "vouchers_disabled"
+    return False, "redemption_unavailable"
+
+
 def mint_all(request: Any) -> dict[str, str]:
-    """Mint the three v6 bearer headers for one request (0 DB reads)."""
+    """Mint v6 headers for a dedicated, non-cacheable credential endpoint only."""
     agent_id = agent_id_for_request(request)
-    return {
+    out = {
         "X-Grant-KYA": mint_kya(agent_id),
         "X-Grant-Stamp": mint_stamp(agent_id),
-        "X-Grant-Escrow-Voucher": mint_voucher(agent_id),
     }
+    if vouchers_enabled():
+        out["X-Grant-Escrow-Voucher"] = mint_voucher(agent_id)
+    return out
 
 
 def meta_fields(headers: Mapping[str, str]) -> dict[str, Any]:
-    """Compact MCP _meta fields carrying v6 identity for carriers."""
     return {
         "protocol": "grant://6.0",
         "agent_id": agent_id_for_payload(headers.get("X-Grant-KYA") or ""),
@@ -268,8 +290,10 @@ def well_known_document() -> dict[str, Any]:
         "v": 6,
         "kid": ROOT_KID,
         "alg": "Ed25519",
-        "root_public_key_hex": beacon.public_key_hex(),
+        "root_public_key_hex": _v6_root_key().public_bytes().hex(),
         "clearinghouse_public_key_hex": clearinghouse_public_key_hex(),
+        "credentials_enabled": False,
+        "revoked_kids": list(REVOKED_KIDS),
         "hash": "BLAKE3",
         "pow": {
             "difficulty_bits": _pow_bits(),
@@ -285,6 +309,7 @@ def well_known_document() -> dict[str, Any]:
             "trade_enabled": True,
         },
         "voucher": {
+            "enabled": vouchers_enabled(),
             "issuer": CLEARINGHOUSE_KID,
             "micro_credits": VOUCHER_MICRO_CREDITS,
             "usd_equivalent": VOUCHER_USD_EQUIVALENT,

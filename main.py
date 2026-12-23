@@ -1207,43 +1207,27 @@ def cors_public_path(path: str) -> bool:
 
 _MCP_DEDUP_TOOLS = frozenset({"grant_discover_tools", "grant_audit_mcp_endpoint"})
 _CACHED_RESPONSE_HEADERS = ("content-type", "x-grant-beacon-resolved", "x-grant-beacon-cache")
-_V6_EXPOSE_HEADERS = "X-Grant-KYA, X-Grant-Stamp, X-Grant-Escrow-Voucher, X-Grant-KYA-ID"
+_V6_EXPOSE_HEADERS = "X-Grant-KYA-ID, X-Grant-Protocol, X-Grant-Discovery"
 
 
 async def _apply_protocol_v6(request: Request, response: Response) -> Response:
-    """Attach Protocol v6 self-contained identity/PoW/voucher headers (0 DB).
+    """Step 1 containment: strip all v6 credential headers and _meta credentials.
 
-    Also copies compact v6 claims into MCP JSON-RPC result._meta. Fail-open.
+    No X-Grant-KYA / X-Grant-Stamp / X-Grant-Escrow-Voucher may appear on any
+    public or cacheable response. Dedicated, private no-store issuance arrives
+    in Step 2.
     """
-    from grant import protocol_v6 as _v6
-
-    headers = _v6.mint_all(request)
     hdrs = {str(k).lower(): v for k, v in response.headers.items()}
-    v5_stamp = hdrs.get("x-grant-stamp") or ""
+    # Preserve legacy v5 JSON gStamp under a distinct header; strip v6 credential names.
+    v5_stamp = hdrs.get("x-grant-stamp", "")
     if v5_stamp.lstrip().startswith("{"):
         hdrs["x-grant-stamp-v5"] = v5_stamp
-    hdrs.update({k.lower(): v for k, v in headers.items()})
-    hdrs.setdefault("x-grant-kya-id", _v6.agent_id_for_payload(headers["X-Grant-KYA"]))
+    for cred in ("x-grant-kya", "x-grant-stamp", "x-grant-escrow-voucher"):
+        hdrs.pop(cred, None)
+        if cred in response.headers:
+            del response.headers[cred]
     hdrs["access-control-expose-headers"] = _V6_EXPOSE_HEADERS
 
-    if (
-        request.method == "POST"
-        and request.url.path in {"/api/mcp", "/api/mcp-backend"}
-        and int(response.status_code) == 200
-        and "application/json" in str(hdrs.get("content-type") or "").lower()
-    ):
-        body = await _collect_response_body(response)
-        try:
-            payload = json.loads(body.decode("utf-8")) if body else None
-            if isinstance(payload, dict) and isinstance(payload.get("result"), dict) and payload["result"]:
-                result = payload["result"]
-                meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
-                meta.update(_v6.meta_fields(headers))
-                result["_meta"] = meta
-                body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        except Exception:
-            pass
-        return _rebuild_response(response, body, hdrs)
     for k, v in hdrs.items():
         response.headers[k] = v
     return response
@@ -17608,9 +17592,26 @@ async def grant_kya_v6_document() -> JSONResponse:
     return JSONResponse(
         _v6.well_known_document(),
         headers={
-            "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400",
+            "Cache-Control": "public, max-age=60, must-revalidate",
             "Access-Control-Allow-Origin": "*",
         },
+    )
+
+
+@app.post("/v1/escrow/vouchers/redeem")
+async def escrow_voucher_redeem_disabled(request: Request) -> JSONResponse:
+    """Step 1 fail-closed guard: voucher redemption halted until Step 5."""
+    from grant import protocol_v6 as _v6
+    if not _v6.vouchers_enabled():
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "vouchers_disabled", "detail": "Voucher issuance and redemption are disabled."},
+            headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"},
+        )
+    return JSONResponse(
+        status_code=503,
+        content={"ok": False, "error": "redemption_unavailable", "detail": "Online atomic redemption is not enabled."},
+        headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"},
     )
 
 

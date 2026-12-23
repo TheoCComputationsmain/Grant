@@ -198,18 +198,29 @@ async function v6ImportPrivate(seed) {
   return crypto.subtle.importKey('pkcs8', pkcs8, { name: 'Ed25519' }, true, ['sign']);
 }
 
+async function deriveSeed(prefix, seed) {
+  const p = new TextEncoder().encode(prefix);
+  const input = new Uint8Array(p.length + 1 + seed.length);
+  input.set(p, 0);
+  input.set([0x3a], p.length); // ':'
+  input.set(seed, p.length + 1);
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', input));
+}
+
+function vouchersEnabled() {
+  return ['1', 'true', 'yes', 'on'].includes((process.env.VOUCHERS_ENABLED || 'false').trim().toLowerCase());
+}
+
 async function v6Keys() {
   if (V6_KEYS) return V6_KEYS;
   if (!V6_KEYS_PROMISE) {
     V6_KEYS_PROMISE = (async () => {
       const seed = await v6SeedBytes();
       if (!seed) return null;
-      const root = await v6ImportPrivate(seed);
-      const prefix = new TextEncoder().encode('grant-clearinghouse-v6:');
-      const chSeedInput = new Uint8Array(prefix.length + seed.length);
-      chSeedInput.set(prefix, 0);
-      chSeedInput.set(seed, prefix.length);
-      const chSeed = new Uint8Array(await crypto.subtle.digest('SHA-256', chSeedInput));
+      // Rotated v6 root + clearinghouse keys invalidate all 187009e credentials.
+      const rootSeed = await deriveSeed('grant-v6-root-rotated-2026-12-23', seed);
+      const chSeed = await deriveSeed('grant-clearinghouse-v6-revoked-2026-12-23', seed);
+      const root = await v6ImportPrivate(rootSeed);
       const clearinghouse = await v6ImportPrivate(chSeed);
       return { root, clearinghouse };
     })();
@@ -259,6 +270,7 @@ async function v6Pow(agentId, timestamp, target) {
 
 async function mintV6(request) {
   try {
+    if (!vouchersEnabled()) return null;
     const keys = await v6Keys();
     if (!keys) return null;
     const agent_id = await v6AgentId(request);
@@ -313,7 +325,9 @@ async function json(data, status = 200, extraHeaders = {}, base = null, kya = nu
       'x-grant-seq': String(s.seq),
       'x-grant-slot': s.slot,
       'x-grant-pass': s.token,
-      'x-grant-stamp': s.stamp,
+      // Step 1 containment: v5 JSON gStamp kept under distinct name; X-Grant-Stamp reserved for v6 and never emitted.
+      'x-grant-stamp-v5': s.stamp,
+      'access-control-expose-headers': 'X-Grant-KYA-ID, X-Grant-Protocol, X-Grant-Discovery',
       ...extraHeaders,
   };
   if (kya && kya.kya_id) headers['x-grant-kya-id'] = String(kya.kya_id);
@@ -337,7 +351,8 @@ export default async function handler(request) {
   BASE = ((typeof process !== 'undefined' && (process.env.PUBLIC_BASE_URL || process.env.GRANT_PUBLIC_BASE_URL)) || url.origin).replace(/\/$/, '');
   const p = url.pathname;
   const kya = resolveKya(request);
-  const v6 = await mintV6(request);
+  // Step 1 containment: never attach v6 credentials to public/edge responses.
+  const v6 = null;
 
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,authorization,x-grant-kya-token,x-grant-referrer,x-grant-kya-id' } });
