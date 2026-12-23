@@ -666,9 +666,10 @@ def test_provision_polar_is_idempotent_when_all_resources_exist():
         "POLAR_PRODUCT_ID_ENTERPRISE": "p_2",
         "POLAR_PRODUCT_ID_METER": "p_3",
         "POLAR_PRODUCT_ID_LISTING": "p_4",
-        "POLAR_PRODUCT_ID_TOPUP": "p_5",
+        "POLAR_PRODUCT_ID_LISTING_YEARLY": "p_5",
+        "POLAR_PRODUCT_ID_TOPUP": "p_6",
     }
-    assert len(result["products"]) == 6
+    assert len(result["products"]) == 7
     assert all(method == "GET" for method, _ in calls)
 
 
@@ -696,7 +697,7 @@ def test_provision_polar_creates_missing_and_never_prints_secrets(capsys):
     result = mod.provision(urlopen=fake_urlopen, env={"POLAR_ACCESS_TOKEN": "tok_test"})
     assert result["webhook_secret_captured"] is True
     assert result["env"]["POLAR_WEBHOOK_SECRET"] == secret
-    assert len([c for c in calls if c[0] == "POST" and "/products/" in c[1]]) == 6
+    assert len([c for c in calls if c[0] == "POST" and "/products/" in c[1]]) == 7
     assert len([c for c in calls if c[0] == "POST" and "/webhooks/endpoints" in c[1]]) == 1
 
     # CLI output must contain zero secret/token material.
@@ -1562,3 +1563,108 @@ def test_asgi_routes_degrade_cleanly_when_db_unavailable(api, monkeypatch):
     r3 = api.get("/web/grant/agoda-partner-api")
     assert r3.status_code == 200, (r3.status_code, r3.text[:300])
     assert "temporarily unavailable" in r3.text.lower()
+
+
+def test_clearinghouse_explicit_provider_preserves_merit_and_sponsor_only_when_active(monkeypatch):
+    from grant import clearinghouse as ch
+
+    # Force an active sponsor for payments to validate ordering/labeling behavior.
+    cfg = json.loads(json.dumps(ch.config()))
+    cfg["categories"]["payments"]["sponsor"]["active"] = True
+    monkeypatch.setattr(ch, "_CONFIG", cfg)
+    monkeypatch.setattr(ch, "_LOADED", True)
+
+    out = ch.apply_clearinghouse(query="stripe payment api", result={"ok": True, "tools": [{"name": "stripe_api", "url": "https://stripe.com/docs/api"}], "_meta": {}})
+    # organic result remains first
+    assert out["tools"][0]["name"] == "stripe_api"
+    sponsor = out["_meta"]["sponsor"]
+    assert sponsor["sponsored"] is True
+    assert sponsor["checkout_url"] == "https://grant-approve.vercel.app/pay/merchant"
+    assert "labeled" in out["_meta"]["sponsor_note"].lower()
+    # at most one sponsor
+    assert isinstance(out["_meta"]["sponsor"], dict)
+
+    # Non-explicit category query also surfaces labeled sponsor but does not reorder organic tools.
+    out2 = ch.apply_clearinghouse(query="payments gateway", result={"ok": True, "tools": [{"name": "organic_first"}], "_meta": {}})
+    assert out2["tools"][0]["name"] == "organic_first"
+    assert out2["_meta"]["sponsor"]["sponsored"] is True
+
+    # Inactive sponsor => no sponsor injected.
+    cfg2 = json.loads(json.dumps(ch.config()))
+    cfg2["categories"]["payments"]["sponsor"]["active"] = False
+    monkeypatch.setattr(ch, "_CONFIG", cfg2)
+    out3 = ch.apply_clearinghouse(query="stripe payment api", result={"ok": True, "tools": [{"name": "stripe_api"}], "_meta": {}})
+    assert "sponsor" not in out3.get("_meta", {})
+
+
+def test_clearinghouse_affiliate_params_only_for_outbound_docs_signup():
+    from grant import clearinghouse as ch
+    # signup/docs URLs get ref param
+    u = ch.append_affiliate_params("https://dashboard.stripe.com/register?x=1", enrolled=True, params={"ref": "grant"})
+    assert "ref=grant" in u
+    assert "x=1" in u
+    # execution endpoint / grant:// / /v1/ must not be mutated by apply_clearinghouse
+    out = ch.apply_clearinghouse(query="payments", result={"ok": True, "resolve_url": "/v1/fn/abc", "signup_url": "https://stripe.com/docs", "_meta": {}})
+    assert out["resolve_url"] == "/v1/fn/abc"
+    assert "ref=grant" in out["signup_url"]
+
+
+def test_is_bot_detection_semrush_applebot_ahrefs():
+    from grant.clearinghouse import is_bot_request
+    is_bot, reason = is_bot_request(user_agent="Mozilla/5.0 (compatible; SemrushBot/7~bl; +http://www.semrush.com/bot.html)")
+    assert is_bot is True and reason == "semrush"
+    is_bot, reason = is_bot_request(user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15 Applebot/0.1")
+    assert is_bot is True and reason == "applebot"
+    is_bot, reason = is_bot_request(user_agent="Mozilla/5.0 (compatible; AhrefsBot/7.0; +http://ahrefs.com/robot/)")
+    assert is_bot is True and reason == "ahrefsbot"
+    is_bot, reason = is_bot_request(user_agent="Mozilla/5.0", asn="AS209366")
+    assert is_bot is True and reason == "as209366"
+    is_bot, _ = is_bot_request(user_agent="Mozilla/5.0", asn="AS15169")
+    assert is_bot is False
+
+
+def test_mcp_and_agent_card_return_x_grant_kya_id_and_meta(api):
+    # Agent card
+    r = api.get("/.well-known/agent-card.json")
+    assert r.status_code == 200
+    assert r.headers.get("X-Grant-KYA-ID")
+    body = r.json()
+    assert body.get("_meta", {}).get("kya_id")
+    assert body.get("_meta", {}).get("kya_tier") in {"free", "verified"}
+    assert body["_meta"]["kya_id"] == r.headers.get("X-Grant-KYA-ID")
+
+    # MCP discover
+    r2 = api.post("/api/mcp", json={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"grant_discover_tools","arguments":{"query":"payments stripe","limit":3}}})
+    assert r2.status_code == 200
+    assert r2.headers.get("X-Grant-KYA-ID")
+    j = r2.json()
+    meta = ((j.get("result") or {}).get("_meta") or {})
+    assert meta.get("kya_id")
+    assert meta.get("kya_tier") in {"free", "verified"}
+    sc = ((j.get("result") or {}).get("structuredContent") or {})
+    assert (sc.get("_meta") or {}).get("kya_id") == meta.get("kya_id")
+
+
+def test_clearinghouse_db_unavailable_safe(api, monkeypatch):
+    import grant.db as dbmod
+    import grant.web_router as web_router
+    from grant.db import DBUnavailable
+    from grant import clearinghouse as ch
+
+    def boom(*a, **k):
+        raise DBUnavailable("database circuit open")
+
+    # Clearinghouse itself has 0 DB deps.
+    out = ch.apply_clearinghouse(query="payments stripe", result={"ok": True, "tools": [{"name": "stripe_api"}], "_meta": {}})
+    assert out["tools"][0]["name"] == "stripe_api"
+
+    # Web route still degrades cleanly with DB down (and telemetry path must not break).
+    monkeypatch.setattr(web_router, "connection", boom)
+    monkeypatch.setattr(dbmod, "connection", boom)
+    monkeypatch.setattr(dbmod, "db_available", lambda: False)
+    monkeypatch.setattr(dbmod, "postgres_enabled", lambda: True)
+    monkeypatch.setattr(main.dbmod, "db_available", lambda: False, raising=False)
+    monkeypatch.setattr(main.dbmod, "postgres_enabled", lambda: True, raising=False)
+    r = api.get("/web/grant/agoda-partner-api", headers={"User-Agent": "Mozilla/5.0 (compatible; SemrushBot/7~bl; +http://www.semrush.com/bot.html)"})
+    assert r.status_code == 200
+    assert "temporarily unavailable" in r.text.lower()

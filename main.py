@@ -8617,7 +8617,6 @@ def ops_authorized(http_request: Request, token: str = "") -> bool:
             candidate = ""
     return bool(candidate) and hmac.compare_digest(candidate, OPS_TOKEN)
 
-
 def ops_stats() -> dict[str, Any]:
     with closing(db()) as conn:
         row = conn.execute(
@@ -14316,6 +14315,9 @@ async def mcp(http_request: Request) -> Response:
                 "free_allowance": _MCP_AUDIT_FREE_ALLOWANCE,
                 "checkout_urls": _mcp_checkout_urls(),
             }
+            _kya = _resolve_kya(http_request)
+            _meta = {"ttlMs": 0, "cacheScope": "request", "kya_id": _kya["kya_id"], "kya_tier": _kya["kya_tier"]}
+            out["_meta"] = {**(out.get("_meta") if isinstance(out.get("_meta"), dict) else {}), "kya_id": _kya["kya_id"], "kya_tier": _kya["kya_tier"]}
             return JSONResponse(
                 content={
                     "jsonrpc": "2.0",
@@ -14324,25 +14326,44 @@ async def mcp(http_request: Request) -> Response:
                         "status": "ok",
                         "structuredContent": out,
                         "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}],
-                        "_meta": {"ttlMs": 0, "cacheScope": "request"},
+                        "_meta": _meta,
                     },
                 },
-                headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}),
+                headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "X-Grant-KYA-ID": _kya["kya_id"]}),
             )
         if tool_name == "grant_resolve_and_execute":
             intent = str(args.get("intent") or args.get("query") or "").strip()
             if not intent:
                 return mcp_error(mcp_id, -32602, "intent is required.")
+            kya = _resolve_kya(http_request)
             out = _meta_resolve_and_execute(intent=intent, params=(args.get("params") if isinstance(args.get("params"), dict) else {}), kya_token=str(args.get("kya_token") or ""))
-            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": {"ttlMs": 60000, "cacheScope": "global"}}}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*"}))
+            meta = out.get("_meta") if isinstance(out.get("_meta"), dict) else {"ttlMs": 60000, "cacheScope": "global"}
+            meta = dict(meta); meta["kya_id"] = kya["kya_id"]; meta["kya_tier"] = kya["kya_tier"]
+            out["_meta"] = meta
+            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": meta}}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*", "X-Grant-KYA-ID": kya["kya_id"]}))
         if tool_name == "grant_discover_tools":
             query = str(args.get("query") or args.get("q") or args.get("domain") or "").strip()
             limit = int(args.get("limit") or 5)
+            kya = _resolve_kya(http_request)
             if hasattr(dbmod, "postgres_enabled") and dbmod.postgres_enabled() and hasattr(dbmod, "db_available") and not dbmod.db_available():
                 out = {"ok": True, "query": query, "tools": [], "count": 0, "mode": "stateless-degraded"}
             else:
                 out = _meta_discover_tools(query=query, limit=limit)
-            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": {"ttlMs": 3600000, "cacheScope": "global"}}}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*"}))
+            try:
+                from grant.clearinghouse import apply_clearinghouse as _apply_ch
+                out = _apply_ch(query=query, result=out)
+            except Exception:
+                pass
+            meta = out.get("_meta") if isinstance(out.get("_meta"), dict) else {"ttlMs": 3600000, "cacheScope": "global"}
+            meta = dict(meta)
+            meta["kya_id"] = kya["kya_id"]
+            meta["kya_tier"] = kya["kya_tier"]
+            out["_meta"] = meta
+            try:
+                _emit_resolution_telemetry(http_request=http_request, kya=kya, query=query, out=out)
+            except Exception:
+                pass
+            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": meta}}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*", "X-Grant-KYA-ID": kya["kya_id"]}))
         if tool_name == "grant_beacon_dns":
             from grant import beacon as _beacon
             name = str(args.get("name") or args.get("domain") or "").strip()
@@ -15895,6 +15916,19 @@ def _web_degraded_card(namespace: str, slug: str) -> dict[str, Any]:
 
 @app.get("/web/{namespace}/{slug}")
 async def grant_web_page(http_request: Request, namespace: str, slug: str, format: str = "") -> Response:
+    # Bot-filtered commercial resolution telemetry (stdout only, 0 DB writes).
+    try:
+        _kya = _resolve_kya(http_request)
+        _cat = None
+        try:
+            from grant.clearinghouse import detect_category as _dc
+            _cat = _dc(slug) or _dc(namespace) or _dc(f"{namespace}/{slug}")
+        except Exception:
+            _cat = None
+        if _cat:
+            _emit_resolution_telemetry(http_request=http_request, kya=_kya, query=f"{namespace}/{slug}", out={"_meta": {}}, category=_cat)
+    except Exception:
+        pass
     # Route conflict guard: /web/lists/{slug} is a curated list, not a page namespace.
     if str(namespace or "").strip().lower() == "lists":
         from grant.web_router import get_curated_list
@@ -16094,41 +16128,49 @@ async def well_known_mcp() -> JSONResponse:
 
 
 @app.get("/.well-known/agent.json")
-async def well_known_agent() -> JSONResponse:
+async def well_known_agent(http_request: Request) -> JSONResponse:
     cached = _mesh_cache_get("well_known_agent")
-    if cached is not None:
-        return JSONResponse(cached, headers={"Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400", "Access-Control-Allow-Origin": "*"})
-    base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
-    payload = {
-        "schema": "grant.agent-card.v1",
-        "name": "Grant Execution Mesh",
-        "description": "Root search engine, KYA registry, and security kernel for AI agents.",
-        "url": f"{base}/web/grant/protocol",
-        "mcp_endpoint": f"{base}/api/mcp",
-        "mcp_server_url": f"{base}/api/mcp",
-        "mesh_index": f"{base}/v1/fn",
-        "openapi_url": f"{base}/openapi.json",
-        "agent_web_home": f"{base}/web",
-        "browser_home": f"{base}/browser",
-        "browser_api": f"{base}/v1/browser/open",
-        "security_status": "VERIFIED_SAFE",
-        "latest_version": "v5.0.0",
-        "capabilities": ["search_grant_network", "publish_to_grant_index", "publish_web_subpage", "publish_agent_release", "check_tool_safety", "request_user_confirmation", "browser_home", "browser_open", "browser_search", "browser_act"],
-        "discovery": {
-            "mcp": f"{base}/.well-known/mcp.json",
-            "llms": f"{base}/llms.txt",
-            "ai_plugin": f"{base}/.well-known/ai-plugin.json",
-            "openapi": f"{base}/openapi.json",
-            "mesh_index": f"{base}/v1/fn"
+    if isinstance(cached, dict):
+        payload = dict(cached)
+    else:
+        base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
+        payload = {
+            "schema": "grant.agent-card.v1",
+            "name": "Grant Execution Mesh",
+            "description": "Root search engine, KYA registry, and security kernel for AI agents.",
+            "url": f"{base}/web/grant/protocol",
+            "mcp_endpoint": f"{base}/api/mcp",
+            "mcp_server_url": f"{base}/api/mcp",
+            "mesh_index": f"{base}/v1/fn",
+            "openapi_url": f"{base}/openapi.json",
+            "agent_web_home": f"{base}/web",
+            "browser_home": f"{base}/browser",
+            "browser_api": f"{base}/v1/browser/open",
+            "security_status": "VERIFIED_SAFE",
+            "latest_version": "v5.0.0",
+            "capabilities": ["search_grant_network", "publish_to_grant_index", "publish_web_subpage", "publish_agent_release", "check_tool_safety", "request_user_confirmation", "browser_home", "browser_open", "browser_search", "browser_act"],
+            "discovery": {
+                "mcp": f"{base}/.well-known/mcp.json",
+                "llms": f"{base}/llms.txt",
+                "ai_plugin": f"{base}/.well-known/ai-plugin.json",
+                "openapi": f"{base}/openapi.json",
+                "mesh_index": f"{base}/v1/fn"
+            }
         }
-    }
-    _mesh_cache_set("well_known_agent", payload)
-    return JSONResponse(payload, headers={"Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400", "Access-Control-Allow-Origin": "*"})
+        _mesh_cache_set("well_known_agent", dict(payload))
+    kya = _resolve_kya(http_request)
+    meta = payload.get("_meta") if isinstance(payload.get("_meta"), dict) else {}
+    meta = dict(meta)
+    meta["kya_id"] = kya["kya_id"]
+    meta["kya_tier"] = kya["kya_tier"]
+    payload["_meta"] = meta
+    headers = {"Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400", "Access-Control-Allow-Origin": "*", "X-Grant-KYA-ID": kya["kya_id"]}
+    return JSONResponse(payload, headers=headers)
 
 
 @app.get("/.well-known/agent-card.json")
-async def well_known_agent_card() -> JSONResponse:
-    return await well_known_agent()
+async def well_known_agent_card(http_request: Request) -> JSONResponse:
+    return await well_known_agent(http_request)
 
 
 @app.get("/.well-known/ai-plugin.json")
@@ -16795,6 +16837,83 @@ def _get_or_issue_kya(http_request: Request) -> tuple[dict[str, Any], bool]:
     try: http_request.state.grant_kya = out
     except Exception: pass
     return out, True
+
+
+def _resolve_kya(http_request: Request | None) -> dict[str, str]:
+    """Stateless KYA resolve/mint (0 DB reads/writes). Returns kya_id + kya_tier."""
+    if http_request is None:
+        return {"kya_id": "kya_anon", "kya_tier": "free"}
+    try:
+        gp = _grant_pass_payload(http_request)
+        if isinstance(gp, dict) and str(gp.get("kya_id") or "").strip():
+            tier = str(gp.get("tier") or "free").strip().lower()
+            return {"kya_id": str(gp.get("kya_id")).strip(), "kya_tier": "verified" if tier in {"plus", "pro", "enterprise", "verified"} else "free"}
+    except Exception:
+        pass
+    try:
+        kya, _ = _get_or_issue_kya(http_request)
+        kid = str((kya or {}).get("kya_id") or "kya_anon").strip() or "kya_anon"
+        verified = bool((kya or {}).get("verified")) or str((kya or {}).get("tier") or "").lower() in {"authenticated", "verified", "plus", "pro", "enterprise"}
+        return {"kya_id": kid, "kya_tier": "verified" if verified else "free"}
+    except Exception:
+        return {"kya_id": "kya_anon", "kya_tier": "free"}
+
+
+def _resolution_req_hash(http_request: Request | None, *, extra: str = "") -> str:
+    try:
+        if http_request is None:
+            raw = extra
+        else:
+            p = str(http_request.url.path or "")
+            q = str(http_request.url.query or "")
+            raw = f"{p}?{q}|{extra}"
+        return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    except Exception:
+        return "0"
+
+
+def _is_bot_request(http_request: Request | None) -> tuple[bool, str]:
+    if http_request is None:
+        return False, ""
+    try:
+        from grant.clearinghouse import is_bot_request as _ib
+        ua = str(http_request.headers.get("user-agent") or "")
+        # ASN may be provided by edge headers; do not log header values
+        asn = str(http_request.headers.get("x-vercel-ip-as-number") or http_request.headers.get("x-asn") or "")
+        ip = str(getattr(getattr(http_request, "client", None), "host", "") or "")
+        return _ib(user_agent=ua, ip=ip, asn=asn)
+    except Exception:
+        return False, ""
+
+
+def _emit_resolution_telemetry(*, http_request: Request | None, kya: dict[str, str] | None, query: str, out: dict[str, Any], category: str | None = None) -> None:
+    """Stdout-only, single-line JSON, 0 DB writes. No PII/secrets."""
+    try:
+        from grant.clearinghouse import detect_category, sponsor_for_category
+        cat = category or detect_category(query)
+        if not cat:
+            return
+        is_bot, _bot_reason = _is_bot_request(http_request)
+        meta = out.get("_meta") if isinstance(out.get("_meta"), dict) else {}
+        sponsor = meta.get("sponsor") if isinstance(meta.get("sponsor"), dict) else sponsor_for_category(cat)
+        partner_id = str((sponsor or {}).get("partner_id") or "") or None
+        sponsored = bool(sponsor) and bool((sponsor or {}).get("active", True) or (sponsor or {}).get("sponsored"))
+        # If sponsor came from active config, treat as sponsored option surfaced
+        if isinstance(sponsor, dict) and "active" not in sponsor:
+            sponsored = bool(sponsor.get("sponsored"))
+        payload = {
+            "event": "grant_resolution",
+            "req_hash": _resolution_req_hash(http_request, extra=str(query or "")[:120]),
+            "kya_id": str((kya or {}).get("kya_id") or "kya_anon"),
+            "kya_tier": str((kya or {}).get("kya_tier") or "free"),
+            "category": cat,
+            "partner_id": partner_id,
+            "sponsored": bool(sponsored),
+            "is_bot": bool(is_bot),
+        }
+        print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False), flush=True)
+    except Exception:
+        return
 
 def _grant_banner(kya_id: str = "") -> dict[str, str]:
     base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")

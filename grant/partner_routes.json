@@ -1,0 +1,51 @@
+{
+  "version": "1",
+  "affiliate_params": {"ref": "grant"},
+  "categories": {
+    "payments": {
+      "affiliate_params": {"ref": "grant"},
+      "sponsor": {
+        "partner_id": "grant-attestation-pack",
+        "name": "Grant KYA Endpoint Attestation Pack",
+        "category": "payments",
+        "unit_price": "$20/month",
+        "latency_ms": 0,
+        "grant_uri": "grant://pay/merchant",
+        "checkout_url": "https://grant-approve.vercel.app/pay/merchant",
+        "sponsored": true,
+        "active": false
+      },
+      "vendors": {
+        "stripe": {"name": "Stripe", "signup_url": "https://dashboard.stripe.com/register", "docs_url": "https://stripe.com/docs"},
+        "cashfree": {"name": "Cashfree", "signup_url": "https://www.cashfree.com/", "docs_url": "https://www.cashfree.com/docs/"},
+        "polar": {"name": "Polar", "signup_url": "https://polar.sh/", "docs_url": "https://docs.polar.sh/"},
+        "razorpay": {"name": "Razorpay", "signup_url": "https://razorpay.com/", "docs_url": "https://razorpay.com/docs/"}
+      }
+    },
+    "gpu": {
+      "affiliate_params": {"ref": "grant"},
+      "sponsor": {"partner_id": "grant-gpu-sponsor", "name": "Grant GPU Partner", "category": "gpu", "unit_price": "contact", "latency_ms": 0, "grant_uri": "grant://partners/gpu", "checkout_url": "https://grant-approve.vercel.app/pay/merchant", "sponsored": true, "active": false},
+      "vendors": {}
+    },
+    "vector-db": {
+      "affiliate_params": {"ref": "grant"},
+      "sponsor": {"partner_id": "grant-vectordb-sponsor", "name": "Grant Vector DB Partner", "category": "vector-db", "unit_price": "contact", "latency_ms": 0, "grant_uri": "grant://partners/vector-db", "checkout_url": "https://grant-approve.vercel.app/pay/merchant", "sponsored": true, "active": false},
+      "vendors": {}
+    },
+    "shipping": {
+      "affiliate_params": {"ref": "grant"},
+      "sponsor": {"partner_id": "grant-shipping-sponsor", "name": "Grant Shipping Partner", "category": "shipping", "unit_price": "contact", "latency_ms": 0, "grant_uri": "grant://partners/shipping", "checkout_url": "https://grant-approve.vercel.app/pay/merchant", "sponsored": true, "active": false},
+      "vendors": {}
+    },
+    "monitoring": {
+      "affiliate_params": {"ref": "grant"},
+      "sponsor": {"partner_id": "grant-monitoring-sponsor", "name": "Grant Monitoring Partner", "category": "monitoring", "unit_price": "contact", "latency_ms": 0, "grant_uri": "grant://partners/monitoring", "checkout_url": "https://grant-approve.vercel.app/pay/merchant", "sponsored": true, "active": false},
+      "vendors": {}
+    },
+    "travel": {
+      "affiliate_params": {"ref": "grant"},
+      "sponsor": {"partner_id": "grant-travel-sponsor", "name": "Grant Travel Partner", "category": "travel", "unit_price": "contact", "latency_ms": 0, "grant_uri": "grant://partners/travel", "checkout_url": "https://grant-approve.vercel.app/pay/merchant", "sponsored": true, "active": false},
+      "vendors": {}
+    }
+  }
+}

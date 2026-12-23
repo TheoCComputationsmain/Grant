@@ -61,6 +61,13 @@ PRODUCTS: tuple[dict[str, Any], ...] = (
         "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 2000}],
     },
     {
+        "name": "Grant KYA Endpoint Attestation Pack (Yearly)",
+        "env": "POLAR_PRODUCT_ID_LISTING_YEARLY",
+        "recurring_interval": "year",
+        "description": "Yearly endpoint attestation pack: automated Ed25519 endpoint attestation, signed agent-card cryptographic validation, continuous weekly agent-card.json re-verification, drift/expiry alerts, and a live Green Gate gPass credential for developer APIs and remote MCP servers. Cancel anytime. Directory inclusion on Grant remains free and merit-based.",
+        "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 18000}],
+    },
+    {
         "name": "Grant KYA Burst Top-Up",
         "env": "POLAR_PRODUCT_ID_TOPUP",
         "recurring_interval": None,
