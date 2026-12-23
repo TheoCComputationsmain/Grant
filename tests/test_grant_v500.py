@@ -1724,3 +1724,235 @@ def test_polar_checkout_payload_listing_monthly_and_yearly(monkeypatch):
     assert captured["json"]["metadata"]["interval"] == "year"
     assert captured["json"]["customer_email"] == "billing@grant-approve.vercel.app"
     assert "note" not in captured["json"]["metadata"]
+
+
+# ---------------------------------------------------------------------------
+# Machine-first agent payments, discovery metadata & attestation feed (v5.0.0)
+# ---------------------------------------------------------------------------
+
+_EXPECTED_BOT_AGENTS = [
+    "mcpbeat/0.1", "histor/1.0", "mcptry/0.2", "SentinelOracle/1.0",
+    "HostedMCPBot/1.0", "Glama/1.0", "contextdogbot/1.0", "probe/1.0",
+    "prober/1.0", "SealKeeperBot/1.0", "SearchlessBot/1.0", "verificador/1.0",
+    "scanner/1.0", "smartbench/1.0", "reliability-bureau/1.0", "mcpnow/1.0",
+    "creora/1.0", "Census/1.0", "catalog-retest/1.0", "SemrushBot/7.0",
+    "Applebot/0.1", "AhrefsBot/7.0",
+]
+
+
+def test_pay_402_json_negotiation_under_db_unavailable(api, monkeypatch):
+    import grant.db as dbmod
+    import grant.web_router as web_router
+    from grant.db import DBUnavailable
+
+    def boom(*a, **k):
+        raise DBUnavailable("database circuit open")
+
+    monkeypatch.setattr(web_router, "connection", boom)
+    monkeypatch.setattr(dbmod, "connection", boom)
+    monkeypatch.setattr(dbmod, "db_available", lambda: False)
+    monkeypatch.setattr(dbmod, "postgres_enabled", lambda: True)
+
+    plans = {
+        "/pay/merchant": "listing",
+        "/pay/topup": "topup",
+        "/pay/plus": "plus",
+        "/pay/pro": "pro",
+    }
+    for path, expected_plan in plans.items():
+        r = api.get(path, headers={"Accept": "application/json"})
+        assert r.status_code == 402, (path, r.status_code, r.text[:200])
+        data = r.json()
+        assert data["plan"] == expected_plan
+        assert data["kya_id"]
+        assert data["usd_rail"] == "polar_usd"
+        assert data["inr_rail"] == "cashfree_inr"
+        assert data["create_order_endpoint"] == "/pay/create-order"
+        assert data["mcp_tool"] == "grant_create_checkout"
+        assert data["pricing"]["listing"]["usd_monthly"] == 20
+        assert data["pricing"]["listing"]["usd_yearly"] == 180
+        assert data["pricing"]["listing"]["inr_30d_onetime"] == 1699
+        assert data["pricing"]["topup"]["usd"] == 25
+        assert data["pricing"]["topup"]["inr"] == 2000
+
+        r2 = api.get(path, headers={"X-Grant-Client": "agent"})
+        assert r2.status_code == 402
+        assert r2.json()["plan"] == expected_plan
+
+        # Browser HTML unchanged
+        rb = api.get(path, headers={"Accept": "text/html,application/xhtml+xml"})
+        assert rb.status_code == 200
+        assert "text/html" in rb.headers.get("content-type", "")
+
+
+def test_pay_create_order_json_mode_polar(api, monkeypatch):
+    from grant import polar
+
+    monkeypatch.setenv("POLAR_ACCESS_TOKEN", "tok_test")
+    monkeypatch.setenv("POLAR_PRODUCT_ID_LISTING", "prod_month")
+    monkeypatch.setenv("POLAR_PRODUCT_ID_LISTING_YEARLY", "prod_year")
+
+    monkeypatch.setattr(polar, "create_checkout", lambda **kw: {
+        "ok": True,
+        "checkout_url": "https://polar.sh/checkout/polar_c_test_listing",
+        "checkout_id": "polar_c_test_listing",
+    })
+
+    r = api.post("/pay/create-order", json={
+        "plan": "listing", "rail": "polar_usd", "billing": "monthly", "kya_id": "kya_agent_1",
+    })
+    assert r.status_code == 200, (r.status_code, r.text[:300])
+    data = r.json()
+    assert data["ok"] is True
+    assert "polar.sh" in data["checkout_url"]
+    assert data["rail"] == "polar_usd"
+    assert data["plan"] == "listing"
+    assert data["billing"] == "monthly"
+    assert data["kya_id"] == "kya_agent_1"
+
+    def boom(**kw):
+        raise RuntimeError("Polar checkout failed (HTTP 422)")
+
+    monkeypatch.setattr(polar, "create_checkout", boom)
+    r2 = api.post("/pay/create-order", json={
+        "plan": "listing", "rail": "polar_usd", "billing": "monthly", "kya_id": "kya_agent_1",
+    })
+    assert r2.status_code == 502, (r2.status_code, r2.text[:300])
+    assert r2.json()["ok"] is False
+    assert "error" in r2.json()
+
+
+def test_pay_create_order_get_no_gateway_call(api, monkeypatch):
+    from grant import polar, cashfree
+
+    def forbid(*a, **k):
+        raise AssertionError("gateway must not be called on GET")
+
+    monkeypatch.setattr(polar, "create_checkout", forbid)
+    monkeypatch.setattr(cashfree, "create_payment_order", forbid)
+    r = api.get("/pay/create-order")
+    assert r.status_code in (405, 303), (r.status_code, r.text[:200])
+    if r.status_code == 303:
+        assert r.headers.get("location", "").endswith("/pay/merchant")
+
+
+def test_mcp_tools_list_grant_create_checkout_and_payment(api):
+    r = api.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    assert r.status_code == 200
+    assert r.headers.get("cache-control") == "public, s-maxage=3600, stale-while-revalidate=86400"
+    result = r.json()["result"]
+    names = {t["name"] for t in result["tools"]}
+    assert "grant_create_checkout" in names
+    tool = next(t for t in result["tools"] if t["name"] == "grant_create_checkout")
+    props = tool["inputSchema"]["properties"]
+    for key in ("plan", "rail", "billing", "email", "kya_id"):
+        assert key in props
+        assert props[key].get("type")
+    payment = result["payment"]
+    assert payment["checkout_base"]
+    assert payment["create_order_endpoint"] == "/pay/create-order"
+    assert payment["mcp_tool"] == "grant_create_checkout"
+    assert payment["listing"]["usd_monthly"] == 20
+    assert payment["listing"]["usd_yearly"] == 180
+    assert payment["listing"]["inr_30d_onetime"] == 1699
+    assert payment["topup"]["usd"] == 25
+    assert payment["topup"]["inr"] == 2000
+    assert payment["attestations_feed"].endswith("/v1/attestations/verified.json")
+
+
+def test_discovery_paths_strictly_200_with_cache(api, monkeypatch):
+    from grant.db import DBUnavailable
+    import grant.db as dbmod
+
+    def boom(*a, **k):
+        raise DBUnavailable("database circuit open")
+
+    monkeypatch.setattr(dbmod, "connection", boom)
+    monkeypatch.setattr(dbmod, "db_available", lambda: False)
+    monkeypatch.setattr(dbmod, "postgres_enabled", lambda: True)
+
+    r_mcp = api.post("/api/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    assert r_mcp.status_code == 200
+    assert r_mcp.headers.get("cache-control") == "public, s-maxage=3600, stale-while-revalidate=86400"
+
+    r_card = api.get("/.well-known/agent-card.json")
+    assert r_card.status_code == 200
+    assert r_card.headers.get("cache-control") == "public, s-maxage=3600, stale-while-revalidate=86400"
+    assert r_card.json()["payment"]["mcp_tool"] == "grant_create_checkout"
+
+    r_llms = api.get("/llms.txt")
+    assert r_llms.status_code == 200
+    assert r_llms.headers.get("cache-control", "").startswith("public")
+
+
+def test_attestations_feed_signed_ed25519(api, monkeypatch):
+    from grant.db import DBUnavailable
+    import grant.db as dbmod
+
+    def boom(*a, **k):
+        raise DBUnavailable("database circuit open")
+
+    monkeypatch.setattr(dbmod, "connection", boom)
+    monkeypatch.setattr(dbmod, "db_available", lambda: False)
+    monkeypatch.setattr(dbmod, "postgres_enabled", lambda: True)
+
+    for path in ("/v1/attestations/verified.json", "/.well-known/grant-attestations.json"):
+        r = api.get(path)
+        assert r.status_code == 200, (path, r.status_code, r.text[:200])
+        assert r.headers.get("cache-control") == "public, s-maxage=300, stale-while-revalidate=3600"
+        data = r.json()
+        assert data["schema"] == "grant.attestation.feed.v1"
+        assert data["issuer"] == "grant"
+        assert data["kya_tier"] == "verified"
+        assert data["enroll_url"].endswith("/pay/merchant")
+        assert data["pricing"]["usd_monthly"] == 20
+        assert data["pricing"]["usd_yearly"] == 180
+        assert data["pricing"]["inr_30d_onetime"] == 1699
+        assert data["pricing"]["usd_rail"] == "polar_usd"
+        assert data["pricing"]["inr_rail"] == "cashfree_inr"
+        assert data["attestations"]
+        att = data["attestations"][0]
+        assert str(att.get("sig") or "").startswith("ed25519:")
+        assert "private" not in json.dumps(data).lower()
+
+
+def test_is_bot_classification_extended():
+    from grant import clearinghouse
+    for ua in _EXPECTED_BOT_AGENTS:
+        assert clearinghouse.is_bot_request(user_agent=ua)[0] is True, ua
+        assert clearinghouse.is_bot_request(user_agent=ua.lower())[0] is True, ua
+    assert clearinghouse.is_bot_request(user_agent="python-httpx/0.28.1")[0] is False
+    assert clearinghouse.is_bot_request(user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")[0] is False
+
+
+def test_grant_sponsor_active_categories_and_affiliate_params(monkeypatch):
+    from grant import clearinghouse
+
+    cats = clearinghouse.categories()
+    for cat in ("payments", "gpu", "vector-db", "shipping", "monitoring", "travel"):
+        assert cat in cats
+        assert cats[cat].get("affiliate_params") == {"ref": "grant"}
+
+    monkeypatch.delenv("GRANT_SPONSOR_ACTIVE_CATEGORIES", raising=False)
+    assert clearinghouse.sponsor_for_category("payments") is None
+
+    monkeypatch.setenv("GRANT_SPONSOR_ACTIVE_CATEGORIES", "payments,gpu")
+    assert clearinghouse.sponsor_for_category("payments") is not None
+    assert clearinghouse.sponsor_for_category("gpu") is not None
+    assert clearinghouse.sponsor_for_category("travel") is None
+
+    monkeypatch.setenv("GRANT_SPONSOR_ACTIVE_CATEGORIES", "*")
+    assert clearinghouse.sponsor_for_category("travel") is not None
+
+    monkeypatch.setenv("GRANT_SPONSOR_ACTIVE_CATEGORIES", "-")
+    assert clearinghouse.sponsor_for_category("payments") is None
+
+    monkeypatch.delenv("GRANT_SPONSOR_ACTIVE_CATEGORIES", raising=False)
+    result = clearinghouse.apply_clearinghouse(
+        query="stripe payment signup",
+        result={"search_url": "https://example.com/api/search", "items": [{"signup_url": "https://dashboard.stripe.com/register", "docs_url": "https://stripe.com/docs", "execute_url": "https://api.stripe.com/v1/charges"}]},
+    )
+    assert "ref=grant" in result["items"][0]["signup_url"]
+    assert "ref=grant" in result["items"][0]["docs_url"]
+    assert "ref=grant" not in result["items"][0]["execute_url"]
+    assert "ref=grant" not in result["search_url"]

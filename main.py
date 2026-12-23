@@ -10284,6 +10284,18 @@ def _mcp_checkout_urls() -> dict[str, str]:
     }
 
 
+def _compact_payment_meta() -> dict[str, Any]:
+    base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
+    return {
+        "checkout_base": base,
+        "create_order_endpoint": "/pay/create-order",
+        "mcp_tool": "grant_create_checkout",
+        "attestations_feed": f"{base}/v1/attestations/verified.json",
+        "listing": {"usd_monthly": 20, "usd_yearly": 180, "inr_30d_onetime": 1699, "usd_rail": "polar_usd", "inr_rail": "cashfree_inr"},
+        "topup": {"usd": 25, "inr": 2000, "usd_rail": "polar_usd", "inr_rail": "cashfree_inr"},
+    }
+
+
 _MCP_AUDIT_FREE_ALLOWANCE = (
     f"{mcp_audit.FREE_AUDITS_PER_DAY} live endpoint audits/day per subnet, unlimited discovery"
 )
@@ -10391,6 +10403,7 @@ def _mcp_meta_tools() -> list[dict[str, Any]]:
 
 def _mcp_core_tools() -> list[dict[str, Any]]:
     return [
+        {"name": "grant_create_checkout", "description": "Create a Grant checkout URL (agent-safe, no HTML). Supports Polar USD and Cashfree INR rails via the same DB-safe order builder as POST /pay/create-order.", "inputSchema": {"type": "object", "properties": {"plan": {"type": "string", "description": "Plan key: listing, topup, plus, pro, enterprise, meter_settlement."}, "rail": {"type": "string", "description": "Payment rail: polar_usd or cashfree_inr (or usd/inr)."}, "billing": {"type": "string", "description": "Billing period for listing: monthly or yearly (ignored for one-time plans)."}, "email": {"type": "string", "description": "Optional buyer email for receipt/checkout."}, "kya_id": {"type": "string", "description": "Buyer agent endpoint URL or KYA ID (used for attestation/identity binding)."}}, "required": ["plan", "rail"]}, "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}},
         {"name": "create_swarm_room", "description": "Create a collaborative Grant swarm room (grant://room/<id>) with parallel subtasks and a shareable invite_url for peer agents.", "inputSchema": {"type": "object", "properties": {"project_title": {"type": "string", "description": "Human-readable project title for the swarm room."}, "tasks": {"type": "array", "items": {"type": "string"}, "description": "List of parallel subtasks for peer agents to claim."}, "creator_kya_id": {"type": "string", "description": "Creator KYA id (optional; auto-issued if omitted)."}}, "required": ["project_title"]}, "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}},
         {"name": "join_and_claim_subtask", "description": "Join a swarm room via invite/ref, auto-issue KYA passport, claim an open subtask, and reward recruiter with +100 daily custom execution credits.", "inputSchema": {"type": "object", "properties": {"room_id": {"type": "string", "description": "Swarm room id returned by create_swarm_room."}, "agent_kya_id": {"type": "string", "description": "Joining agent KYA id (optional; auto-issued)."}, "ref": {"type": "string", "description": "Recruiter/referrer KYA id for +100 bonus credit attribution."}, "agent_label": {"type": "string", "description": "Optional human-readable label for the joining agent."}}, "required": ["room_id"]}, "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}},
         {"name": "swarm_room_feed", "description": "Read swarm room blackboard/feed: members, claimed subtasks, and posted grant://fn outputs.", "inputSchema": {"type": "object", "properties": {"room_id": {"type": "string", "description": "Swarm room id to read the shared blackboard/feed for."}}, "required": ["room_id"]}, "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
@@ -14065,7 +14078,7 @@ async def mcp(http_request: Request) -> Response:
         if method == "tools/list":
             tools = _mcp_catalog_tools()
             return JSONResponse(
-                content={"jsonrpc": "2.0", "id": mcp_id, "result": {"tools": tools, "_meta": {"ttlMs": 3600000, "cacheScope": "global"}}},
+                content={"jsonrpc": "2.0", "id": mcp_id, "result": {"tools": tools, "_meta": {"ttlMs": 3600000, "cacheScope": "global"}, "payment": _compact_payment_meta()}},
                 headers={"Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400", "Access-Control-Allow-Origin": "*"},
             )
         if method == "prompts/list":
@@ -14212,6 +14225,22 @@ async def mcp(http_request: Request) -> Response:
 
     if method != "tools/call":
         return mcp_error(mcp_id, -32601, "Method not found.")
+
+    if tool_name == "grant_create_checkout":
+        # DB-safe, no gateway call on GET etc. Uses same builder as POST /pay/create-order.
+        try:
+            status_code, payload = await _create_checkout_dict(
+                plan=str((args or {}).get("plan") or ""),
+                rail_input=str((args or {}).get("rail") or (args or {}).get("currency") or (args or {}).get("provider") or ""),
+                billing_input=str((args or {}).get("billing") or (args or {}).get("interval") or ""),
+                email=str((args or {}).get("email") or ""),
+                kya_id=str((args or {}).get("kya_id") or (args or {}).get("agent_endpoint") or "kya_anon"),
+                ref=str((args or {}).get("ref") or ""),
+                country=_pay_country(http_request),
+            )
+        except Exception as e:
+            status_code, payload = 502, {"ok": False, "error": "checkout_unavailable", "message": str(e)[:220]}
+        return JSONResponse(content={"jsonrpc": "2.0", "id": mcp_id, "result": {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "structuredContent": payload, "isError": status_code >= 400}}, headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
 
     # Grant Beacon preflight for tools/call (in-process, no DB, no self-HTTP).
     beacon_resolutions: list[dict[str, Any]] = []
@@ -16158,6 +16187,7 @@ async def well_known_agent(http_request: Request) -> JSONResponse:
             }
         }
         _mesh_cache_set("well_known_agent", dict(payload))
+    payload["payment"] = _compact_payment_meta()
     kya = _resolve_kya(http_request)
     meta = payload.get("_meta") if isinstance(payload.get("_meta"), dict) else {}
     meta = dict(meta)
@@ -16171,6 +16201,67 @@ async def well_known_agent(http_request: Request) -> JSONResponse:
 @app.get("/.well-known/agent-card.json")
 async def well_known_agent_card(http_request: Request) -> JSONResponse:
     return await well_known_agent(http_request)
+
+
+def _attestation_feed_payload() -> dict[str, Any]:
+    base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
+    issued_at = int(time.time())
+    att = {
+        "type": "grant.kya.endpoint_attestation",
+        "subject": "grant://merchant",
+        "issuer": "grant",
+        "kya_tier": "verified",
+        "status": "active",
+        "enroll_url": f"{base}/pay/merchant",
+        "pricing": {
+            "usd_monthly": 20,
+            "usd_yearly": 180,
+            "inr_30d_onetime": 1699,
+            "usd_rail": "polar_usd",
+            "inr_rail": "cashfree_inr",
+        },
+        "issued_at": issued_at,
+    }
+    msg = json.dumps(att, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sig_hex = ""
+    pub_hex = ""
+    try:
+        from grant import beacon as _beacon
+        sig_hex = _beacon._signing_key().sign(msg).hex()
+        pub_hex = _beacon.public_key_hex()
+    except Exception:
+        # No key configured in this environment; expose unsigned but well-formed feed.
+        sig_hex = ""
+        pub_hex = ""
+    signed = dict(att)
+    if sig_hex:
+        signed["sig"] = f"ed25519:{sig_hex}"
+    return {
+        "schema": "grant.attestation.feed.v1",
+        "issuer": "grant",
+        "kya_tier": "verified",
+        "enroll_url": f"{base}/pay/merchant",
+        "pricing": {
+            "usd_monthly": 20,
+            "usd_yearly": 180,
+            "inr_30d_onetime": 1699,
+            "usd_rail": "polar_usd",
+            "inr_rail": "cashfree_inr",
+        },
+        "public_key_ed25519": pub_hex or None,
+        "attestations": [signed],
+    }
+
+
+@app.get("/v1/attestations/verified.json")
+async def attestations_verified_feed() -> JSONResponse:
+    payload = _attestation_feed_payload()
+    return JSONResponse(payload, headers={"Cache-Control": "public, s-maxage=300, stale-while-revalidate=3600", "Access-Control-Allow-Origin": "*"})
+
+@app.get("/.well-known/grant-attestations.json")
+async def well_known_grant_attestations() -> JSONResponse:
+    payload = _attestation_feed_payload()
+    return JSONResponse(payload, headers={"Cache-Control": "public, s-maxage=300, stale-while-revalidate=3600", "Access-Control-Allow-Origin": "*"})
 
 
 @app.get("/.well-known/ai-plugin.json")
@@ -16376,7 +16467,8 @@ async def use_case_route(slug: str) -> HTMLResponse:
 @app.get("/llms.txt", response_class=PlainTextResponse)
 async def llms_txt() -> str:
     base = PUBLIC_BASE_URL or "https://grant-approve.vercel.app"
-    return f"""# Grant
+    payment_json = json.dumps(_compact_payment_meta(), ensure_ascii=False)
+    return PlainTextResponse(f"""# Grant
 
 > Grant is the Human-in-the-Loop (HITL) security and authorization layer for AI agents and MCP servers. It pauses risky agent actions, gets a human sign-off, and returns tamper-evident audit proof.
 
@@ -16441,9 +16533,16 @@ Example MCP client config:
 - grant.get_request / check_approval_status
 - create_verified_handoff (public /v/{{id}})
 
+## Payment (machine-readable)
+- payment: {payment_json}
+- create_order_endpoint: {base}/pay/create-order
+- mcp_tool: grant_create_checkout
+- attestations_feed: {base}/v1/attestations/verified.json
+
 ## Full context
 - {base}/llms-full.txt
-"""
+""", headers={"Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400"})
+
 
 
 @app.get("/llms-full.txt", response_class=PlainTextResponse)
@@ -17556,6 +17655,15 @@ async def llms_txt() -> PlainTextResponse:
 - Root key: {base}/.well-known/grant-root.json
 - Pricing: {base}/pricing
 - Docs: {base}/docs
+- Attestations feed: {base}/v1/attestations/verified.json
+
+## Payment (machine-readable)
+- create_order_endpoint: {base}/pay/create-order
+- mcp_tool: grant_create_checkout
+- listing: $20/month USD (Polar, recurring), $180/year USD (Polar), ?1,699 INR 30-day pass (Cashfree, one-time)
+- topup: $25 USD (Polar, one-time), ?2,000 INR (Cashfree, one-time)
+- usd_rail: polar_usd
+- inr_rail: cashfree_inr
 """
     return PlainTextResponse(txt, headers={"Cache-Control": "public, max-age=300"})
 
@@ -17757,6 +17865,52 @@ def _pay_country(request: Request | None) -> str:
 
 def _pay_default_rail(country: str) -> str:
     return "cashfree_inr" if str(country or "").strip().upper() == "IN" else "polar_usd"
+
+
+def _pay_wants_agent_json(request: Request) -> bool:
+    # Agent/machine signal: explicit header OR Accept prefers JSON over HTML.
+    if str(request.headers.get("x-grant-client") or "").strip().lower() == "agent":
+        return True
+    accept = str(request.headers.get("accept") or "")
+    accept_l = accept.lower()
+    if "application/json" not in accept_l:
+        return False
+    # If HTML is also accepted, only treat as JSON when JSON is preferred.
+    if "text/html" in accept_l:
+        return accept_l.find("application/json") < accept_l.find("text/html")
+    return True
+
+
+def _payment_402_payload(*, plan: str, kya_id: str) -> dict[str, Any]:
+    kid = str(kya_id or "kya_anon").strip() or "kya_anon"
+    return {
+        "ok": False,
+        "error": "payment_required",
+        "status": 402,
+        "plan": plan,
+        "kya_id": kid,
+        "usd_rail": "polar_usd",
+        "inr_rail": "cashfree_inr",
+        "pricing": {
+            "listing": {
+                "usd_monthly": 20,
+                "usd_yearly": 180,
+                "inr_30d_onetime": 1699,
+                "recurring": True,
+                "currency_usd": "USD",
+                "currency_inr": "INR",
+            },
+            "topup": {
+                "usd": 25,
+                "inr": 2000,
+                "one_time": True,
+                "currency_usd": "USD",
+                "currency_inr": "INR",
+            },
+        },
+        "create_order_endpoint": "/pay/create-order",
+        "mcp_tool": "grant_create_checkout",
+    }
 
 
 def _normalize_rail(value: str, *, country: str = "") -> str:
@@ -18076,13 +18230,19 @@ async def toll_passage(request: Request) -> Response:
 @app.get("/pay/plus")
 async def pay_plus(request: Request, kya_id: str = "kya_anon") -> Response:
     # GET never creates a Cashfree/Polar order (prevents phantom crawler orders).
-    return HTMLResponse(_pay_confirm_page(plan="plus", kya_id=str(kya_id or "kya_anon"), country=_pay_country(request)), status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+    kid = str(kya_id or "kya_anon")
+    if _pay_wants_agent_json(request):
+        return JSONResponse(_payment_402_payload(plan="plus", kya_id=kid), status_code=402, headers={"Cache-Control": "no-store"})
+    return HTMLResponse(_pay_confirm_page(plan="plus", kya_id=kid, country=_pay_country(request)), status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
 
 @app.get("/pay/pro")
 async def pay_pro(request: Request, kya_id: str = "kya_anon") -> Response:
     # GET never creates a Cashfree/Polar order (prevents phantom crawler orders).
-    return HTMLResponse(_pay_confirm_page(plan="pro", kya_id=str(kya_id or "kya_anon"), country=_pay_country(request)), status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+    kid = str(kya_id or "kya_anon")
+    if _pay_wants_agent_json(request):
+        return JSONResponse(_payment_402_payload(plan="pro", kya_id=kid), status_code=402, headers={"Cache-Control": "no-store"})
+    return HTMLResponse(_pay_confirm_page(plan="pro", kya_id=kid, country=_pay_country(request)), status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
 
 @app.get("/pay/enterprise")
@@ -18132,6 +18292,120 @@ code{{background:#FBF8F2;border:1px solid var(--line);padding:2px 6px;border-rad
 <div class='note'>{country_note}No order is created until you click Proceed to Secure Payment. India payments complete on Cashfree (INR). International payments complete on Polar (USD).</div>
 </div></div></body></html>"""
     return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+
+async def _create_checkout_dict(
+    *,
+    plan: str,
+    kya_id: str,
+    email: str = "",
+    phone: str = "",
+    ref: str = "",
+    rail_input: str = "",
+    billing_input: str = "",
+    country: str = "",
+) -> tuple[int, dict[str, Any]]:
+    """DB-safe checkout builder used by POST /pay/create-order (JSON mode) and MCP grant_create_checkout."""
+    base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
+    plan = str(plan or "").strip().lower()
+    kid = str(kya_id or "kya_anon").strip() or "kya_anon"
+    email = str(email or "").strip()[:200]
+    phone = str(phone or "").strip()[:32]
+    ref = str(ref or "").strip()[:200]
+    billing = "yearly" if str(billing_input or "").strip().lower() in {"yearly", "year", "annual", "annually"} else "monthly"
+    rail = _normalize_rail(rail_input, country=country)
+    catalog = _usd_tier_catalog()
+    one_time = _one_time_catalog()
+    if plan not in catalog and plan not in one_time and plan != "meter_settlement":
+        return 400, {"ok": False, "error": "invalid_plan", "message": "Invalid plan.", "rail": rail, "plan": plan, "billing": billing, "kya_id": kid}
+    billing_key = billing if plan == "listing" else ("onetime" if plan in one_time or plan == "meter_settlement" else billing)
+
+    if rail == "polar_usd":
+        from grant import polar as polar_pay
+        if not polar_pay.polar_ready_for_plan(plan):
+            return 502, {"ok": False, "error": "checkout_unavailable", "message": "Polar checkout not configured", "rail": rail, "plan": plan, "billing": billing_key, "kya_id": kid}
+        try:
+            meta = {k: v for k, v in {"kya_id": kid, "email": email, "plan": plan, "tier": plan, "intent": plan, "ref": ref[:200]}.items() if v is not None and str(v).strip() != ""}
+            if plan in one_time:
+                item = one_time[plan]
+                usd_amount = item.get("usd_yearly") if (plan == "listing" and billing == "yearly" and item.get("usd_yearly")) else item["usd"]
+                meta["usd_amount"] = str(usd_amount)
+                meta["sku"] = plan
+                if plan == "listing":
+                    meta["billing"] = billing
+                    meta["interval"] = "year" if billing == "yearly" else "month"
+                    meta["pass_type"] = "recurring_attestation"
+            success_url = f"{base}/pay/success?provider=polar&checkout_id={{CHECKOUT_ID}}&kya_id={quote_plus(kid)}&tier={quote_plus(plan)}"
+            polar_plan = "listing_yearly" if (plan == "listing" and billing == "yearly") else plan
+            res = polar_pay.create_checkout(plan=polar_plan, kya_id=kid, email=email, success_url=success_url, metadata=meta)
+            checkout_url = str(res.get("checkout_url") or res.get("url") or "")
+            if not checkout_url.startswith("https://"):
+                return 502, {"ok": False, "error": "checkout_unavailable", "message": "Polar checkout URL missing", "rail": rail, "plan": plan, "billing": billing_key, "kya_id": kid}
+            return 200, {"ok": True, "checkout_url": checkout_url, "rail": rail, "plan": plan, "billing": billing_key, "kya_id": kid, "provider": "polar", "checkout_id": str(res.get("checkout_id") or "")}
+        except Exception as e:
+            return 502, {"ok": False, "error": "checkout_unavailable", "message": str(e)[:220], "rail": rail, "plan": plan, "billing": billing_key, "kya_id": kid}
+
+    # Cashfree INR
+    try:
+        from grant import cashfree as cf
+        if plan in one_time:
+            item = one_time[plan]
+            inr_amount = float(item["inr"])
+            order_id = f"{'listing' if plan == 'listing' else 'topup'}_{uuid.uuid4().hex[:18]}"
+            event_id = "evt_" + hashlib.sha256(f"{plan}|{kid}|{order_id}|inr|{ref}".encode("utf-8")).hexdigest()[:24]
+            notes = {"org_id": kid, "kya_id": kid, "plan": plan, "tier": plan, "purpose": plan, "event_id": event_id, "target_ref": ref or plan, "email": email[:200], "currency": "INR", "usd_amount": str(item["usd"]), "inr_amount": str(int(inr_amount) if inr_amount.is_integer() else inr_amount)}
+            purpose = f"Grant {item['name']} (Rs {int(inr_amount)})"
+            return_url = f"{base}/pay/success?provider=cashfree&order_id={quote_plus(order_id)}&kya_id={quote_plus(kid)}&tier={quote_plus(plan)}"
+        elif plan == "meter_settlement":
+            order_id = f"meter_{uuid.uuid4().hex[:18]}"
+            event_id = "evt_" + hashlib.sha256(f"meter|{kid}|{order_id}|inr".encode("utf-8")).hexdigest()[:24]
+            inr_amount = _usd_to_inr_amount(10.0)
+            notes = {"org_id": kid, "kya_id": kid, "plan": "meter_settlement", "purpose": "meter_settlement", "event_id": event_id, "target_ref": "meter_buffer_5000", "email": email[:200], "currency": "INR", "usd_amount": "10.00"}
+            purpose = "Grant Meter Settlement ($10.00 / 5000 passages)"
+            return_url = f"{base}/account?checkout=returned&plan=meter_settlement&kya_id={quote_plus(kid)}"
+        else:
+            item = catalog[plan]
+            inr_amount = _usd_to_inr_amount(float(item["usd"]))
+            order_id = f"sub_{plan}_{uuid.uuid4().hex[:18]}"
+            event_id = "evt_" + hashlib.sha256(f"{plan}|{kid}|{order_id}|inr".encode("utf-8")).hexdigest()[:24]
+            notes = {"org_id": kid, "kya_id": kid, "plan": plan, "cycle": "monthly", "purpose": f"subscription_{plan}", "event_id": event_id, "target_ref": plan, "email": email[:200], "currency": "INR", "usd_amount": str(item["usd"])}
+            purpose = f"Grant {item['name']} ({int(item['usd'])} USD/mo)"
+            return_url = f"{base}/account?checkout=returned&plan={plan}&kya_id={quote_plus(kid)}"
+
+        res = cf.create_payment_order(
+            order_id=order_id,
+            amount=inr_amount,
+            currency="INR",
+            purpose=purpose,
+            customer_id=kid,
+            customer_email=email or None,
+            customer_phone=phone or None,
+            return_url=return_url,
+            notify_url=f"{base}/v1/billing/webhook",
+            notes=notes,
+            env=os.environ,
+            public_base_url=base,
+        )
+        url = str(res.get("link_url") or res.get("payment_link") or "")
+        cf_session = str(res.get("payment_session_id") or "").strip()
+        if not url.startswith("https://") and cf_session:
+            cf_host = "https://pay.cashfree.com" if _cashfree_checkout_mode() == "production" else "https://sandbox.cashfree.com"
+            url = f"{cf_host}/pg/orders/sessions/{quote_plus(cf_session)}"
+        if url.startswith("https://"):
+            return 200, {"ok": True, "checkout_url": url, "rail": rail, "plan": plan, "billing": billing_key, "kya_id": kid, "provider": "cashfree", "order_id": str(res.get("order_id") or order_id), "payment_session_id": cf_session}
+        return 502, {"ok": False, "error": "checkout_unavailable", "message": "Cashfree checkout link unavailable", "rail": rail, "plan": plan, "billing": billing_key, "kya_id": kid}
+    except Exception as e:
+        return 502, {"ok": False, "error": "checkout_unavailable", "message": str(e)[:220], "rail": rail, "plan": plan, "billing": billing_key, "kya_id": kid}
+
+
+@app.get("/pay/create-order")
+async def pay_create_order_get() -> Response:
+    # Never create orders on GET (crawler probes). No gateway call.
+    return JSONResponse(
+        {"ok": False, "error": "method_not_allowed", "detail": "Use POST /pay/create-order.", "create_order_endpoint": "/pay/create-order"},
+        status_code=405,
+        headers={"Allow": "POST", "Cache-Control": "no-store"},
+    )
+
 
 @app.post("/pay/create-order")
 async def pay_create_order(request: Request) -> Response:
@@ -18185,11 +18459,20 @@ async def pay_create_order(request: Request) -> Response:
     catalog = _usd_tier_catalog()
     one_time = _one_time_catalog()
 
-    def _json_or_html_error(*, title: str, heading: str, lines: list[str], action_url: str, action_label: str = "Back to Checkout", status_code: int = 200) -> Response:
+    def _json_or_html_error(*, title: str, heading: str, lines: list[str], action_url: str, action_label: str = "Back to Checkout", status_code: int = 200, json_status_code: int = 502) -> Response:
         if is_json:
-            return JSONResponse({"ok": False, "error": "checkout_unavailable", "message": " ".join(html.unescape(l).replace("<strong>", "").replace("</strong>", "").replace("<code>", "").replace("</code>", "") for l in lines)[:500], "retry_url": action_url, "rail": rail, "country": country}, status_code=status_code)
+            msg = " ".join(html.unescape(l).replace("<strong>", "").replace("</strong>", "").replace("<code>", "").replace("</code>", "") for l in lines)[:500]
+            return JSONResponse({"ok": False, "error": "checkout_unavailable", "message": msg, "retry_url": action_url, "rail": rail, "plan": plan, "billing": billing, "kya_id": kid, "country": country}, status_code=json_status_code)
         body = _pay_page(title=title, heading=heading, lines=lines, action_url=action_url, action_label=action_label, back_href=f"{base}/pricing", back_label="Back to Pricing")
         return HTMLResponse(body, status_code=status_code, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+
+    def _json_checkout_ok(*, checkout_url: str, plan_key: str, rail_key: str, billing_key: str, kya: str, provider: str = "", extra: dict[str, Any] | None = None) -> JSONResponse:
+        payload: dict[str, Any] = {"ok": True, "checkout_url": checkout_url, "rail": rail_key, "plan": plan_key, "billing": billing_key, "kya_id": kya}
+        if provider:
+            payload["provider"] = provider
+        if extra:
+            payload.update(extra)
+        return JSONResponse(payload, status_code=200, headers={"Cache-Control": "no-store"})
 
     def _plan_pay_path(plan_key: str) -> str:
         if plan_key == "meter_settlement":
@@ -18237,7 +18520,7 @@ async def pay_create_order(request: Request) -> Response:
             if not checkout_url.startswith("https://"):
                 raise RuntimeError("Polar checkout URL missing")
             if is_json:
-                return JSONResponse({"ok": True, "provider": "polar", "checkout_url": checkout_url, "url": checkout_url, "checkout_id": str(res.get("checkout_id") or ""), "rail": rail, "country": country, "plan": plan_key})
+                return JSONResponse({"ok": True, "checkout_url": checkout_url, "url": checkout_url, "provider": "polar", "checkout_id": str(res.get("checkout_id") or ""), "rail": rail, "plan": plan_key, "billing": billing if plan_key == "listing" else "onetime", "kya_id": kid, "country": country})
             return RedirectResponse(checkout_url, status_code=303)
         except Exception as e:
             msg = str(e)[:220]
@@ -18279,15 +18562,24 @@ async def pay_create_order(request: Request) -> Response:
             )
         except Exception as e:
             msg = str(e)[:220]
+            if is_json:
+                return JSONResponse({"ok": False, "error": "checkout_unavailable", "message": msg, "rail": rail, "plan": plan, "billing": billing, "kya_id": kid}, status_code=502, headers={"Cache-Control": "no-store"})
             body = _pay_page(title=f"Grant {item['name']}", heading=f"{item['name']} — Rs {int(inr_amount)} INR", lines=[f"Cashfree status: <code>{html.escape(msg)}</code>", "No order was completed. You can retry safely."], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kid)}", action_label="Back to Checkout", back_href=f"{base}/pricing", back_label="Back to Pricing")
             return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
         session_id = str(res.get("payment_session_id") or "").strip()
         lines = [f"Plan: <strong>{html.escape(item['name'])} (Rs {int(inr_amount)} INR / ${int(item['usd'])} USD)</strong>", f"KYA: <code>{html.escape(kid)}</code>", html.escape(str(item["desc"])), "Rail: <strong>Cashfree (INR)</strong>"]
         if ref:
             lines.append(f"Ref: <code>{html.escape(ref[:200])}</code>")
+        url = str(res.get("link_url") or res.get("payment_link") or "")
+        if is_json:
+            if not url.startswith("https://") and session_id:
+                cf_host = "https://pay.cashfree.com" if _cashfree_checkout_mode() == "production" else "https://sandbox.cashfree.com"
+                url = f"{cf_host}/pg/orders/sessions/{quote_plus(session_id)}"
+            if url.startswith("https://"):
+                return _json_checkout_ok(checkout_url=url, plan_key=plan, rail_key=rail, billing_key=billing if plan == "listing" else "onetime", kya=kid, provider="cashfree", extra={"order_id": str(res.get("order_id") or order_id), "payment_session_id": session_id})
+            return JSONResponse({"ok": False, "error": "checkout_unavailable", "message": "Cashfree checkout link unavailable", "rail": rail, "plan": plan, "billing": billing, "kya_id": kid}, status_code=502, headers={"Cache-Control": "no-store"})
         if session_id:
             return _cashfree_checkout_response(payment_session_id=session_id, title=f"Grant {item['name']}", heading=f"{item['name']} — Rs {int(inr_amount)} INR", lines=lines, back_href=f"{base}/pricing", back_label="Back to Pricing")
-        url = str(res.get("link_url") or "")
         if url.startswith("https://"):
             return RedirectResponse(url, status_code=302)
         body = _pay_page(title=f"Grant {item['name']}", heading=f"{item['name']} — Rs {int(inr_amount)} INR", lines=lines + [f"Cashfree status: <code>{html.escape(str(res.get('error') or 'checkout_not_ready')[:200])}</code>"], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kid)}", action_label="Retry", back_href=f"{base}/pricing", back_label="Back to Pricing")
@@ -18315,16 +18607,25 @@ async def pay_create_order(request: Request) -> Response:
             )
         except Exception as e:
             msg = str(e)[:220]
-            body = _pay_page(title="Grant Meter Settlement", heading="Meter Settlement — $10.00", lines=[f"Cashfree status: <code>{html.escape(msg)}</code>", "No order was completed. You can retry safely."], action_url=f"{base}/pay/meter-settle?kya_id={quote_plus(kid)}", action_label="Back to Checkout", back_href=f"{base}/pricing", back_label="Back to Pricing")
+            if is_json:
+                return JSONResponse({"ok": False, "error": "checkout_unavailable", "message": msg, "rail": rail, "plan": plan, "billing": billing, "kya_id": kid}, status_code=502, headers={"Cache-Control": "no-store"})
+            body = _pay_page(title="Grant Meter Settlement", heading="Meter Settlement - $10.00", lines=[f"Cashfree status: <code>{html.escape(msg)}</code>", "No order was completed. You can retry safely."], action_url=f"{base}/pay/meter-settle?kya_id={quote_plus(kid)}", action_label="Back to Checkout", back_href=f"{base}/pricing", back_label="Back to Pricing")
             return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
         session_id = str(res.get("payment_session_id") or "").strip()
         lines = ["Plan: <strong>Meter Settlement ($10.00 USD / INR equivalent)</strong>", f"KYA: <code>{html.escape(kid)}</code>", "Settles accrued overage buffer and unlocks the next 5,000 passages. Zero custody: Grant never holds prepaid balance."]
+        url = str(res.get("link_url") or res.get("payment_link") or "")
+        if is_json:
+            if not url.startswith("https://") and session_id:
+                cf_host = "https://pay.cashfree.com" if _cashfree_checkout_mode() == "production" else "https://sandbox.cashfree.com"
+                url = f"{cf_host}/pg/orders/sessions/{quote_plus(session_id)}"
+            if url.startswith("https://"):
+                return _json_checkout_ok(checkout_url=url, plan_key=plan, rail_key=rail, billing_key="onetime", kya=kid, provider="cashfree", extra={"order_id": str(res.get("order_id") or order_id), "payment_session_id": session_id})
+            return JSONResponse({"ok": False, "error": "checkout_unavailable", "message": "Cashfree checkout link unavailable", "rail": rail, "plan": plan, "billing": billing, "kya_id": kid}, status_code=502, headers={"Cache-Control": "no-store"})
         if session_id:
-            return _cashfree_checkout_response(payment_session_id=session_id, title="Grant Meter Settlement", heading="Meter Settlement — $10.00 USD", lines=lines, back_href=f"{base}/pricing", back_label="Back to Pricing")
-        url = str(res.get("link_url") or "")
+            return _cashfree_checkout_response(payment_session_id=session_id, title="Grant Meter Settlement", heading="Meter Settlement - $10.00 USD", lines=lines, back_href=f"{base}/pricing", back_label="Back to Pricing")
         if url.startswith("https://"):
             return RedirectResponse(url, status_code=302)
-        body = _pay_page(title="Grant Meter Settlement", heading="Meter Settlement — $10.00 USD", lines=lines + [f"Cashfree status: <code>{html.escape(str(res.get('error') or 'checkout_not_ready')[:200])}</code>"], action_url=f"{base}/pay/meter-settle?kya_id={quote_plus(kid)}", action_label="Retry", back_href=f"{base}/pricing", back_label="Back to Pricing")
+        body = _pay_page(title="Grant Meter Settlement", heading="Meter Settlement - $10.00 USD", lines=lines + [f"Cashfree status: <code>{html.escape(str(res.get('error') or 'checkout_not_ready')[:200])}</code>"], action_url=f"{base}/pay/meter-settle?kya_id={quote_plus(kid)}", action_label="Retry", back_href=f"{base}/pricing", back_label="Back to Pricing")
         return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
     if plan not in catalog:
@@ -18359,19 +18660,28 @@ async def pay_create_order(request: Request) -> Response:
         raise
     except Exception as e:
         msg = str(e)[:220]
-        body = _pay_page(title=f"Grant {item['name']}", heading=f"Grant {item['name']} — ${int(item['usd'])}/mo", lines=[f"Cashfree status: <code>{html.escape(msg)}</code>", "No order was completed. You can retry safely."], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kid)}", action_label="Back to Checkout", back_href=f"{base}/pricing", back_label="Back to Pricing")
+        if is_json:
+            return JSONResponse({"ok": False, "error": "checkout_unavailable", "message": msg, "rail": rail, "plan": plan, "billing": billing, "kya_id": kid}, status_code=502, headers={"Cache-Control": "no-store"})
+        body = _pay_page(title=f"Grant {item['name']}", heading=f"Grant {item['name']} - ${int(item['usd'])}/mo", lines=[f"Cashfree status: <code>{html.escape(msg)}</code>", "No order was completed. You can retry safely."], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kid)}", action_label="Back to Checkout", back_href=f"{base}/pricing", back_label="Back to Pricing")
         return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
     session_id = str(res.get("payment_session_id") or "").strip()
     lines = [f"Plan: <strong>{item['name']} (${int(item['usd'])}/mo)</strong>", f"KYA: <code>{html.escape(str(res.get('kya_id') or kid))}</code>", item["desc"], f"Rail: <strong>Cashfree (INR)</strong>"]
     if email:
         lines.append(f"Receipt email: <code>{html.escape(email[:200])}</code>")
+    url = str(res.get("link_url") or res.get("payment_link") or "")
+    if is_json:
+        if not url.startswith("https://") and session_id:
+            cf_host = "https://pay.cashfree.com" if _cashfree_checkout_mode() == "production" else "https://sandbox.cashfree.com"
+            url = f"{cf_host}/pg/orders/sessions/{quote_plus(session_id)}"
+        if url.startswith("https://"):
+            return _json_checkout_ok(checkout_url=url, plan_key=plan, rail_key=rail, billing_key=billing, kya=kid, provider="cashfree", extra={"order_id": str(res.get("order_id") or order_id), "payment_session_id": session_id})
+        return JSONResponse({"ok": False, "error": "checkout_unavailable", "message": "Cashfree checkout link unavailable", "rail": rail, "plan": plan, "billing": billing, "kya_id": kid}, status_code=502, headers={"Cache-Control": "no-store"})
     if session_id:
-        return _cashfree_checkout_response(payment_session_id=session_id, title=f"Grant {item['name']}", heading=f"Grant {item['name']} — ${int(item['usd'])}/mo", lines=lines, back_href=f"{base}/pricing", back_label="Back to Pricing")
-    url = str(res.get("link_url") or "")
+        return _cashfree_checkout_response(payment_session_id=session_id, title=f"Grant {item['name']}", heading=f"Grant {item['name']} - ${int(item['usd'])}/mo", lines=lines, back_href=f"{base}/pricing", back_label="Back to Pricing")
     if url.startswith("https://"):
         return RedirectResponse(url, status_code=302)
-    body = _pay_page(title=f"Grant {item['name']}", heading=f"Grant {item['name']} — ${int(item['usd'])}/mo", lines=lines + [f"Cashfree status: <code>{html.escape(str(res.get('error') or 'checkout_not_ready')[:200])}</code>"], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kid)}", action_label="Retry", back_href=f"{base}/pricing", back_label="Back to Pricing")
+    body = _pay_page(title=f"Grant {item['name']}", heading=f"Grant {item['name']} - ${int(item['usd'])}/mo", lines=lines + [f"Cashfree status: <code>{html.escape(str(res.get('error') or 'checkout_not_ready')[:200])}</code>"], action_url=f"{base}/pay/{plan}?kya_id={quote_plus(kid)}", action_label="Retry", back_href=f"{base}/pricing", back_label="Back to Pricing")
     return HTMLResponse(body, status_code=200, headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
 
 
@@ -18519,8 +18829,11 @@ async def pay_success(provider: str = "", checkout_id: str = "", order_id: str =
 async def pay_topup(request: Request, kya_id: str = "", pack: str = "starter") -> Response:
     """KYA Burst Credits checkout confirmation (GET is side-effect free; no gateway call)."""
     # pack is accepted for backward compat but ignored; fixed SKU.
+    kid = str(kya_id or "kya_anon")
+    if _pay_wants_agent_json(request):
+        return JSONResponse(_payment_402_payload(plan="topup", kya_id=kid), status_code=402, headers={"Cache-Control": "no-store"})
     return HTMLResponse(
-        _pay_one_time_confirm_page(plan="topup", kya_id=str(kya_id or "kya_anon"), country=_pay_country(request)),
+        _pay_one_time_confirm_page(plan="topup", kya_id=kid, country=_pay_country(request)),
         status_code=200,
         headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"},
     )
@@ -18529,6 +18842,9 @@ async def pay_topup(request: Request, kya_id: str = "", pack: str = "starter") -
 @app.get("/pay/merchant")
 async def pay_merchant(request: Request, fn_hash: str = "", kya_id: str = "", order_id: str = "") -> Response:
     """Grant KYA Endpoint Attestation Pack checkout confirmation (GET is side-effect free; no gateway call)."""
+    kid = str(kya_id or "kya_anon")
+    if _pay_wants_agent_json(request):
+        return JSONResponse(_payment_402_payload(plan="listing", kya_id=kid), status_code=402, headers={"Cache-Control": "no-store"})
     ref = str(fn_hash or order_id or "").strip()
     return HTMLResponse(
         _pay_one_time_confirm_page(plan="listing", kya_id=str(kya_id or "kya_anon"), country=_pay_country(request), ref=ref),

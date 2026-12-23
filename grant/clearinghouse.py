@@ -6,6 +6,7 @@ Affiliate params are appended only to outbound commercial vendor signup/docs URL
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -114,6 +115,19 @@ def append_affiliate_params(url: str, *, enrolled: bool = True, params: dict[str
         return raw
 
 
+def active_sponsor_categories() -> set[str]:
+    """Parse GRANT_SPONSOR_ACTIVE_CATEGORIES env override (comma-separated, '*' = all, '-' = none)."""
+    raw = str(os.environ.get("GRANT_SPONSOR_ACTIVE_CATEGORIES") or "").strip().lower()
+    if not raw:
+        return set()
+    parts = {p.strip() for p in raw.split(",") if p.strip()}
+    if "*" in parts or "all" in parts:
+        return set(categories().keys())
+    if "-" in parts or "none" in parts:
+        return set()
+    return parts
+
+
 def sponsor_for_category(category: str | None) -> dict[str, Any] | None:
     cat = str(category or "").strip().lower()
     if not cat:
@@ -124,7 +138,12 @@ def sponsor_for_category(category: str | None) -> dict[str, Any] | None:
     sponsor = cat_cfg.get("sponsor")
     if not isinstance(sponsor, dict):
         return None
-    if not bool(sponsor.get("active")):
+    override = active_sponsor_categories()
+    override_present = bool(str(os.environ.get("GRANT_SPONSOR_ACTIVE_CATEGORIES") or "").strip())
+    active = bool(sponsor.get("active"))
+    if override_present:
+        active = cat in override
+    if not active:
         return None
     out = {
         "partner_id": str(sponsor.get("partner_id") or "").strip() or f"grant-{cat}-sponsor",
@@ -173,8 +192,10 @@ def apply_clearinghouse(*, query: str, result: dict[str, Any]) -> dict[str, Any]
                 if val.startswith("grant://") or val.startswith("/v1/"):
                     continue
                 result[k] = _maybe_affix_url(val)
-        tools = result.get("tools")
-        if isinstance(tools, list):
+        for container_key in ("tools", "items"):
+            tools = result.get(container_key)
+            if not isinstance(tools, list):
+                continue
             for item in tools:
                 if not isinstance(item, dict):
                     continue
@@ -212,13 +233,33 @@ def is_bot_request(*, user_agent: str = "", ip: str = "", asn: str = "") -> tupl
     ua = str(user_agent or "").lower()
     ip_s = str(ip or "").strip()
     asn_s = str(asn or "").strip().lower()
-    # explicit bot names
-    if "semrush" in ua:
-        return True, "semrush"
-    if "applebot" in ua:
-        return True, "applebot"
-    if "ahrefsbot" in ua or "ahrefs" in ua:
-        return True, "ahrefsbot"
+    # explicit bot names (case-insensitive)
+    bot_markers = [
+        "semrush", "semrushbot",
+        "applebot",
+        "ahrefsbot", "ahrefs",
+        "mcpbeat",
+        "histor",
+        "mcptry",
+        "sentineloracle",
+        "hostedmcpbot",
+        "glama",
+        "contextdogbot",
+        "prober", "probe",
+        "sealkeeperbot",
+        "searchlessbot",
+        "verificador",
+        "scanner",
+        "smartbench",
+        "reliability-bureau",
+        "mcpnow",
+        "creora",
+        "census",
+        "catalog-retest",
+    ]
+    for marker in bot_markers:
+        if marker in ua:
+            return True, marker
     # AS209366 (SEMrush) - best-effort based on provided asn string/header; no external lookup
     if "as209366" in asn_s or asn_s == "209366":
         return True, "as209366"
