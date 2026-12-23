@@ -350,5 +350,5 @@ def test_pay_merchant_redirects_to_pro_v5(api, monkeypatch):
     r = api.get("/pay/merchant?fn_hash=abc123&kya_id=kya_test", follow_redirects=False)
     assert r.status_code == 200
     assert "Grant KYA Endpoint Attestation Pack" in r.text
-    assert "4999" in r.text
+    assert ("1,699" in r.text or "1699" in r.text)
     assert "kya_test" in r.text

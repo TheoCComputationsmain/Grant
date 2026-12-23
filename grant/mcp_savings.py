@@ -114,7 +114,7 @@ def savings_payload(
         upgrade = (
             f"; free quota has {remaining_free} call(s) left; KYA Burst Credits "
             f"{base}/pay/topup ($25 USD / ₹2,000 INR one-time) or Grant KYA Endpoint Attestation Pack "
-            f"{base}/pay/merchant ($60 USD / ₹4,999 INR one-time) are available"
+            f"{base}/pay/merchant ($20/month USD recurring, cancel anytime, $180/year optional; ₹1,699 INR 30-day non-recurring pass) are available"
         )
     note = f"Avoided about {total} input tokens by schema trimming and deduplication{upgrade}."
     return {

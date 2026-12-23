@@ -5760,17 +5760,18 @@ curl -s {base}/api/mcp -H 'content-type: application/json' \\
       <a class="btn ghost" href="/directory">View Directory</a>
     </div>
     <div class="tier">
-      <span class="eyebrow">ATTESTATION (ONE-TIME)</span>
+      <span class="eyebrow">ATTESTATION (RECURRING)</span>
       <h3>Grant KYA Endpoint Attestation Pack</h3>
-      <div class="price">$60 <span style="font-size:14px;color:#6b7280;font-weight:800">USD</span></div>
-      <div class="alt">&#8377;4,999 INR one-time (India, Cashfree)</div>
+      <div class="price">$20 <span style="font-size:14px;color:#6b7280;font-weight:800">USD / month</span></div>
+      <div class="alt">$180/year (2 months free) · &#8377;1,699 INR 30-day pass (India, Cashfree)</div>
       <ul>
         <li>Automated Ed25519 endpoint attestation</li>
-        <li>Signed agent-card cryptographic validation</li>
-        <li>Verifiable Green Gate <code>gPass</code> credential</li>
+        <li>Continuous weekly <code>agent-card.json</code> re-verification</li>
+        <li>Drift/expiry alerts + live Green Gate <code>gPass</code> renewal</li>
+        <li>Cancel anytime (USD/Polar). INR is a one-time 30-day non-recurring pass (no auto-debit)</li>
         <li>Directory inclusion on Grant remains <strong>free and merit/KYA-verified</strong></li>
       </ul>
-      <a class="btn" href="/pay/merchant">Buy Attestation Pack</a>
+      <a class="btn" href="/pay/merchant">Get Attestation</a>
     </div>
     <div class="tier">
       <span class="eyebrow">BURST (ONE-TIME)</span>
@@ -10296,7 +10297,7 @@ def _grant_audit_tool_descriptor() -> dict[str, Any]:
         f"reachability and tool count, redirect/injection header warnings, and a BLAKE3 response-schema "
         f"fingerprint. Free allowance: {_MCP_AUDIT_FREE_ALLOWANCE}. Paid upgrades: "
         f"KYA Burst Credits ($25 USD / ₹2,000 INR one-time) at {urls['topup']}; "
-        f"Grant KYA Endpoint Attestation Pack ($60 USD / ₹4,999 INR one-time) at {urls['attestation']}; "
+        f"Grant KYA Endpoint Attestation Pack ($20/month USD recurring, cancel anytime, $180/year optional; ₹1,699 INR 30-day non-recurring pass) at {urls['attestation']}; "
         f"Plus ($50/mo USD) at {urls['plus']}."
     )
     return {
@@ -15852,7 +15853,9 @@ async def grant_web_index(q: str = "", category: str = "all") -> HTMLResponse:
     from grant.web_router import render_web_index_html
     try:
         return HTMLResponse(render_web_index_html(q=q[:200], category=category[:40], base_url=PUBLIC_BASE_URL))
-    except dbmod.DBUnavailable:
+    except Exception as _db_e:
+        if not dbmod.is_db_down_error(_db_e):
+            raise
         return HTMLResponse("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Grant Web</title></head><body style='font-family:system-ui;padding:24px'><h1>Grant Web</h1><p>Temporarily unavailable while Grant is in stateless-degraded mode. Please retry shortly.</p></body></html>", status_code=200, headers={"Cache-Control": "no-store"})
 
 
@@ -15942,7 +15945,9 @@ async def grant_web_page(http_request: Request, namespace: str, slug: str, forma
         # render_web_page_html performs secondary DB reads (subpages/releases);
         # any open-circuit error here degrades to a DB-free deterministic page.
         return HTMLResponse(render_web_page_html(row, base_url=PUBLIC_BASE_URL))
-    except dbmod.DBUnavailable:
+    except Exception as _db_e:
+        if not dbmod.is_db_down_error(_db_e):
+            raise
         if _wants_json(http_request, fmt):
             return JSONResponse({"ok": True, "page": {"namespace": namespace[:80], "slug": slug[:120], "status": "DEGRADED", "security_status": "UNKNOWN"}, "degraded": True}, headers={"Cache-Control": "no-store"})
         return HTMLResponse(_web_degraded_page_html(namespace, slug), headers={"Cache-Control": "no-store"})
@@ -15973,7 +15978,9 @@ async def grant_web_agent_card(namespace: str, slug: str) -> JSONResponse:
         rel = latest_release(str(row.get("id") or ""))
         subs = [x.get("path") for x in list_subpages(str(row.get("id") or "")) if x.get("security_status") == "VERIFIED_SAFE"]
         return JSONResponse(page_to_agent_card(row, latest_version=str((rel or {}).get("version_tag") or ""), subpages=subs), headers=cache)
-    except dbmod.DBUnavailable:
+    except Exception as _db_e:
+        if not dbmod.is_db_down_error(_db_e):
+            raise
         return JSONResponse(_web_degraded_card(namespace, slug), headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
 
 
@@ -16000,7 +16007,9 @@ async def grant_web_subpage(namespace: str, slug: str, path: str) -> HTMLRespons
                 return degraded_html
             raise HTTPException(status_code=404, detail="Subpage not found.")
         return HTMLResponse(render_web_subpage_html(row, sub, base_url=PUBLIC_BASE_URL))
-    except dbmod.DBUnavailable:
+    except Exception as _db_e:
+        if not dbmod.is_db_down_error(_db_e):
+            raise
         return degraded_html
 
 
@@ -17444,7 +17453,8 @@ Grant is a production execution layer for AI agents.
 - Trust root: {base}/.well-known/grant-root.json (Ed25519 + BLAKE3 gStamp verification)
 - Pricing: Free $0, Plus $50/mo, Pro $500/mo, Enterprise $5500/mo
 - Checkout: GET /pay/plus|pro|enterprise|merchant|topup|meter-settle (confirmation), POST /pay/create-order (creates checkout)
-- Featured one-time: /pay/merchant (₹4,999 INR / $60 USD), /pay/topup (₹2,000 INR / $25 USD)
+- Attestation: /pay/merchant ($20/month USD recurring on Polar, cancel anytime, $180/year optional; ₹1,699 INR 30-day non-recurring pass on Cashfree)
+- Burst credits (one-time): /pay/topup (₹2,000 INR / $25 USD)
 """
     return PlainTextResponse(txt, headers={"Cache-Control": "public, max-age=300"})
 
@@ -17649,15 +17659,19 @@ def _usd_to_inr_amount(usd: float) -> float:
 
 
 def _one_time_catalog() -> dict[str, dict[str, Any]]:
-    # Fixed-price one-time SKUs (INR exact on Cashfree; USD fixed on Polar).
+    # Pricing SKUs. "listing" is a recurring Polar (USD) attestation subscription
+    # with an optional yearly toggle, and a one-time INR 30-day pass on Cashfree.
     return {
         "listing": {
             "name": "Grant KYA Endpoint Attestation Pack",
-            "usd": 60.0,
-            "inr": 4999.0,
-            "desc": "One-time software provisioning pack: automated Ed25519 endpoint attestation, signed agent-card cryptographic validation, and a verifiable Green Gate gPass credential for developer APIs and remote MCP servers. Directory inclusion on Grant remains free and merit/KYA-verified.",
+            "usd": 20.0,
+            "usd_yearly": 180.0,
+            "inr": 1699.0,
+            "desc": "Continuous endpoint attestation: automated Ed25519 endpoint attestation, signed agent-card cryptographic validation, weekly agent-card.json re-verification, drift/expiry alerts, and a live Green Gate gPass credential for developer APIs and remote MCP servers. Directory inclusion on Grant remains free and merit/KYA-verified.",
             "cta": "Proceed to Secure Payment",
-            "eyebrow": "KYA ENDPOINT ATTESTATION (ONE-TIME)",
+            "eyebrow": "KYA ENDPOINT ATTESTATION",
+            "recurring_usd": True,
+            "inr_one_time_pass_days": 30,
         },
         "topup": {
             "name": "KYA Burst Credits",
@@ -17710,10 +17724,15 @@ def _pay_one_time_confirm_page(*, plan: str, kya_id: str, country: str = "", ref
     item = catalog[plan]
     base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
     kid = html.escape(str(kya_id or "kya_anon"))
+    kid_value = html.escape(str(kya_id or "")[:300])
     ref_safe = html.escape(str(ref or "")[:200])
     plan_name = html.escape(item["name"])
     usd = int(item["usd"]) if float(item["usd"]).is_integer() else item["usd"]
+    usd_yearly = item.get("usd_yearly")
+    if usd_yearly is not None:
+        usd_yearly = int(usd_yearly) if float(usd_yearly).is_integer() else usd_yearly
     inr = int(item["inr"]) if float(item["inr"]).is_integer() else item["inr"]
+    inr_display = f"{inr:,}" if isinstance(inr, int) else str(inr)
     desc = html.escape(str(item["desc"]))
     eyebrow = html.escape(str(item.get("eyebrow") or "ONE-TIME"))
     default_rail = _pay_default_rail(country)
@@ -17722,6 +17741,48 @@ def _pay_one_time_confirm_page(*, plan: str, kya_id: str, country: str = "", ref
     country_note = f"Detected country: <code>{html.escape(country)}</code>. " if country else "Country not detected (defaulting to international). "
     ref_block = f"<p class='pay-line'>Ref: <code>{ref_safe}</code></p>" if ref_safe else ""
     hidden_ref = f"\n    <input type='hidden' name='ref' value='{ref_safe}'/>" if ref_safe else ""
+    recurring_usd = bool(item.get("recurring_usd"))
+    inr_pass_days = int(item.get("inr_one_time_pass_days") or 0)
+
+    # Merchant/listing: editable endpoint/KYA field + sample signed attestation receipt.
+    identity_block = f"<p class='pay-line'>KYA: <code>{kid}</code></p>"
+    billing_block = ""
+    sample_receipt = ""
+    if plan == "listing":
+        identity_block = (
+            "<label for='agent_endpoint'>Agent endpoint URL or KYA ID (optional)</label>"
+            f"<input id=\"agent_endpoint\" name=\"kya_id\" type=\"text\" value=\"{kid_value}\" placeholder=\"https://api.example.com/mcp or kya_...\" autocomplete=\"off\"/>"
+        )
+        billing_block = f"""
+    <label for='billing'>USD billing interval (Polar)</label>
+    <select id='billing' name='billing'>
+      <option value='monthly' selected>$20/month — cancel anytime</option>
+      <option value='yearly'>$180/year — 2 months free</option>
+    </select>"""
+        sample_receipt_obj = {
+            "schema": "grant.attestation.v1",
+            "subject": "https://api.example.com/mcp",
+            "status": "VERIFIED_SAFE",
+            "issued_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-01-08T00:00:00Z",
+            "sig": "ed25519:..."
+        }
+        sample_receipt = (
+            "<label>Sample signed attestation receipt (JSON)</label>"
+            f"<pre class='receipt'>{html.escape(json.dumps(sample_receipt_obj, indent=2))}</pre>"
+        )
+
+    if recurring_usd:
+        price_line = f"International: <strong>${usd}/month</strong> recurring on Polar (USD) — cancel anytime. Optional <strong>${usd_yearly}/year</strong>."
+        inr_line = f"India: <strong>&#8377;{inr_display} INR</strong> one-time {inr_pass_days}-day pass (Cashfree, non-recurring, no auto-debit mandate)."
+        rail_note = "International USD checkout is a recurring Polar subscription. India INR checkout is a one-time 30-day pass (no auto-debit)."
+        heading = f"{plan_name} — ${usd}/month (USD) or &#8377;{inr_display} INR ({inr_pass_days}-day pass)"
+    else:
+        price_line = f"International: <strong>${usd} USD</strong> (Polar). One-time, no custody of funds."
+        inr_line = f"India: <strong>&#8377;{inr_display} INR</strong> (Cashfree)."
+        rail_note = "One-time, no custody of funds."
+        heading = f"{plan_name} — &#8377;{inr_display} INR / ${usd} USD"
+
     return f"""<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
 <title>Grant {plan_name}</title>
 <style>
@@ -17740,35 +17801,36 @@ h1{{margin:10px 0 12px;font-size:34px;line-height:1.1;color:var(--burgundy2)}}
 .note{{margin-top:16px;color:var(--muted);font-size:14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;line-height:1.6}}
 .stamp{{display:inline-block;border:2px solid var(--burgundy);color:var(--burgundy);padding:4px 10px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:12px;transform:rotate(-2deg);margin-bottom:10px}}
 label{{display:block;margin-top:14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:var(--muted)}}
-input[type=email],input[type=tel],select{{width:100%;max-width:420px;margin-top:6px;padding:12px 14px;border:2px solid var(--line);border-radius:8px;background:#FBF8F2;color:var(--ink);font-size:16px}}
+input[type=email],input[type=tel],input[type=text],select{{width:100%;max-width:420px;margin-top:6px;padding:12px 14px;border:2px solid var(--line);border-radius:8px;background:#FBF8F2;color:var(--ink);font-size:16px}}
+.receipt{{margin-top:6px;max-width:520px;padding:12px 14px;background:#FBF8F2;border:1px solid var(--line);border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5;overflow:auto;white-space:pre}}
 </style></head><body><div class='wrap'>
 <div class='top'><a href='{base}'>GRANT / MESH</a><a href='{base}/pricing'>Back to Pricing</a></div>
 <div class='card'>
   <div class='stamp'>SECURE DUAL-RAIL CHECKOUT</div>
   <div class='eyebrow'>{eyebrow}</div>
-  <h1>{plan_name} — &#8377;{inr} INR / ${usd} USD</h1>
-  <p class='pay-line'>KYA: <code>{kid}</code></p>
+  <h1>{heading}</h1>
+  {identity_block}
   {ref_block}
   <p class='pay-line'>{desc}</p>
-  <p class='pay-line'>India: <strong>&#8377;{inr} INR</strong> (Cashfree). International: <strong>${usd} USD</strong> (Polar). One-time, no custody of funds.</p>
+  <p class='pay-line'>{inr_line} {price_line}</p>
+  {sample_receipt}
   <form method='post' action='/pay/create-order'>
-    <input type='hidden' name='plan' value='{html.escape(plan)}'/>
-    <input type='hidden' name='kya_id' value='{kid}'/>{hidden_ref}
+    <input type='hidden' name='plan' value='{html.escape(plan)}'/>{hidden_ref}
     <label for='email'>Email (for receipt &amp; activation)</label>
     <input id='email' name='email' type='email' placeholder='you@company.com' autocomplete='email'/>
     <label for='phone'>Phone (optional, INR rail)</label>
     <input id='phone' name='phone' type='tel' placeholder='+91...' autocomplete='tel'/>
     <label for='rail'>Currency / Payment rail</label>
     <select id='rail' name='rail'>
-      <option value='cashfree_inr'{inr_selected}>INR — India (Cashfree)</option>
-      <option value='polar_usd'{usd_selected}>USD — International (Polar)</option>
-    </select>
+      <option value='cashfree_inr'{inr_selected}>INR — India (Cashfree, &#8377;{inr_display}{' one-time 30-day pass' if recurring_usd else ' one-time'})</option>
+      <option value='polar_usd'{usd_selected}>USD — International (Polar{', $'+str(usd)+'/mo recurring' if recurring_usd else ', $'+str(usd)+' one-time'})</option>
+    </select>{billing_block}
     <div class='actions'>
       <button class='btn' type='submit'>{html.escape(str(item.get('cta') or 'Proceed to Secure Payment'))}</button>
       <a class='btn ghost' href='{base}/pricing'>Back to Pricing</a>
     </div>
   </form>
-  <div class='note'>{country_note}No order is created until you click Proceed to Secure Payment. Grant never handles card data. India payments complete on Cashfree (INR). International payments complete on Polar (USD). Standard merit/KYA "Get Listed" directory submission remains free ($0).</div>
+  <div class='note'>{country_note}No order is created until you click Proceed to Secure Payment. Grant never handles card data. India payments complete on Cashfree (INR). International payments complete on Polar (USD). {rail_note} Standard merit/KYA &quot;Get Listed&quot; directory submission remains free ($0).</div>
 </div></div></body></html>"""
 
 
@@ -17968,25 +18030,28 @@ async def pay_create_order(request: Request) -> Response:
     phone = ""
     ref = ""
     rail_input = ""
+    billing_input = ""
     is_json = "application/json" in content_type
     try:
         if is_json:
             payload = await request.json()
             if isinstance(payload, dict):
                 plan = str(payload.get("plan") or "")
-                kya_id = str(payload.get("kya_id") or "kya_anon")
+                kya_id = str(payload.get("kya_id") or payload.get("agent_endpoint") or "kya_anon")
                 email = str(payload.get("email") or "")
                 phone = str(payload.get("phone") or payload.get("customer_phone") or "")
                 ref = str(payload.get("ref") or payload.get("fn_hash") or "")
                 rail_input = str(payload.get("rail") or payload.get("currency") or payload.get("provider") or "")
+                billing_input = str(payload.get("billing") or payload.get("interval") or "")
         else:
             form = await request.form()
             plan = str(form.get("plan") or "")
-            kya_id = str(form.get("kya_id") or "kya_anon")
+            kya_id = str(form.get("kya_id") or form.get("agent_endpoint") or "kya_anon")
             email = str(form.get("email") or "")
             phone = str(form.get("phone") or form.get("customer_phone") or "")
             ref = str(form.get("ref") or form.get("fn_hash") or "")
             rail_input = str(form.get("rail") or form.get("currency") or form.get("provider") or "")
+            billing_input = str(form.get("billing") or form.get("interval") or "")
     except Exception:
         pass
 
@@ -17995,6 +18060,7 @@ async def pay_create_order(request: Request) -> Response:
     email = str(email or "").strip()[:200]
     phone = str(phone or "").strip()[:32]
     ref = str(ref or "").strip()[:200]
+    billing = "yearly" if str(billing_input or "").strip().lower() in {"yearly", "year", "annual", "annually"} else "monthly"
     country = _pay_country(request)
     rail = _normalize_rail(rail_input, country=country)
     catalog = _usd_tier_catalog()
@@ -18035,10 +18101,19 @@ async def pay_create_order(request: Request) -> Response:
         try:
             meta = {k: v for k, v in {"kya_id": kid, "email": email, "plan": plan_key, "tier": plan_key, "intent": plan_key, "ref": ref[:200]}.items() if v is not None and str(v).strip() != ""}
             if plan_key in one_time:
-                meta["usd_amount"] = str(one_time[plan_key]["usd"])
+                item = one_time[plan_key]
+                usd_amount = item.get("usd_yearly") if (plan_key == "listing" and billing == "yearly" and item.get("usd_yearly")) else item["usd"]
+                meta["usd_amount"] = str(usd_amount)
                 meta["sku"] = plan_key
+                if plan_key == "listing":
+                    meta["billing"] = billing
+                    meta["interval"] = "year" if billing == "yearly" else "month"
+                    meta["pass_type"] = "recurring_attestation"
             success_url = f"{base}/pay/success?provider=polar&checkout_id={{CHECKOUT_ID}}&kya_id={quote_plus(kid)}&tier={quote_plus(plan_key)}"
-            res = polar_pay.create_checkout(plan=plan_key, kya_id=kid, email=email, success_url=success_url, metadata=meta)
+            polar_plan = plan_key
+            if plan_key == "listing" and billing == "yearly":
+                polar_plan = "listing_yearly"
+            res = polar_pay.create_checkout(plan=polar_plan, kya_id=kid, email=email, success_url=success_url, metadata=meta)
             checkout_url = str(res.get("checkout_url") or res.get("url") or "")
             if not checkout_url.startswith("https://"):
                 raise RuntimeError("Polar checkout URL missing")
@@ -18886,7 +18961,9 @@ async def web_list_detail_route(http_request: Request, list_slug: str, format: s
         raise HTTPException(status_code=404, detail="List not found.")
     try:
         data = get_list_items(list_slug, limit=20)
-    except dbmod.DBUnavailable:
+    except Exception as _db_e:
+        if not dbmod.is_db_down_error(_db_e):
+            raise
         data = {"ok": True, "list": item, "results": [], "sponsored": [], "degraded": True}
     results = data.get("results") or []
     sponsored = data.get("sponsored") or []

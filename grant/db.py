@@ -142,18 +142,27 @@ class Cursor:
     def __init__(self, cursor: Any) -> None:
         self._cursor = cursor
 
+    def _run(self, fn: Any, *args: Any) -> Any:
+        try:
+            return fn(*args)
+        except Exception as exc:
+            if is_db_down_error(exc):
+                mark_db_failure(exc)
+                raise DBUnavailable(f"database unavailable: {type(exc).__name__}") from exc
+            raise
+
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> "Cursor":
         query = _translate(sql)
         # A schema bootstrap contains several statements; passing an empty
         # parameter tuple can force server-side preparation in psycopg.
         if params:
-            self._cursor.execute(query, params)
+            self._run(self._cursor.execute, query, params)
         else:
-            self._cursor.execute(query)
+            self._run(self._cursor.execute, query)
         return self
 
     def executemany(self, sql: str, seq: Any) -> "Cursor":
-        self._cursor.executemany(_translate(sql), seq)
+        self._run(self._cursor.executemany, _translate(sql), seq)
         return self
 
     def fetchone(self) -> dict[str, Any] | None:
@@ -175,7 +184,16 @@ class Cursor:
 def _is_transient(exc: Exception) -> bool:
     """Neon cold starts surface as OperationalError / InterfaceError."""
     name = type(exc).__name__
-    return name in {"OperationalError", "InterfaceError"}
+    return name in {"OperationalError", "InterfaceError", "DBUnavailable"}
+
+
+def is_db_down_error(exc: Exception | None) -> bool:
+    """True for circuit-open / DB-connectivity failures that should degrade, not 500."""
+    if exc is None:
+        return False
+    if isinstance(exc, DBUnavailable):
+        return True
+    return _is_transient(exc)
 
 
 def _pool_get() -> Any | None:
@@ -220,11 +238,17 @@ def _connect_postgres(psycopg: Any, dict_row: Any) -> Any:
         except Exception as exc:
             last = exc
             mark_db_failure(exc)
-            if not _is_transient(exc) or attempt == _RETRY_ATTEMPTS - 1:
+            transient = _is_transient(exc)
+            if not transient or attempt == _RETRY_ATTEMPTS - 1:
+                # Normalize connectivity/pool errors to DBUnavailable so callers
+                # (routes/middleware/post-response hooks) can degrade cleanly
+                # instead of leaking an ASGI traceback.
+                if transient or isinstance(exc, (OSError, TimeoutError)):
+                    raise DBUnavailable(f"database unavailable: {type(exc).__name__}") from exc
                 raise
             time.sleep(_RETRY_BASE_DELAY * (2 ** attempt))
     assert last is not None  # pragma: no cover - loop always raises or returns
-    raise last
+    raise DBUnavailable(f"database unavailable: {type(last).__name__}") from last
 
 
 class Connection:
@@ -274,12 +298,20 @@ def connection():
             from psycopg.rows import dict_row
         except ImportError as exc:  # pragma: no cover - dependency declared in requirements
             raise RuntimeError("psycopg is required when a Neon DATABASE_URL is configured") from exc
-        raw = _pool_get()
-        if raw is None:
-            raw = _connect_postgres(psycopg, dict_row)
-            return Connection(raw)
-        mark_db_success()
-        return Connection(raw, pooled=True)
+        try:
+            raw = _pool_get()
+            if raw is None:
+                raw = _connect_postgres(psycopg, dict_row)
+                return Connection(raw)
+            mark_db_success()
+            return Connection(raw, pooled=True)
+        except DBUnavailable:
+            raise
+        except Exception as exc:
+            mark_db_failure(exc)
+            if is_db_down_error(exc) or isinstance(exc, (OSError, TimeoutError)):
+                raise DBUnavailable(f"database unavailable: {type(exc).__name__}") from exc
+            raise
     SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(SQLITE_PATH), timeout=10)
     conn.row_factory = sqlite3.Row

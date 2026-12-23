@@ -46,13 +46,20 @@ def polar_product_id(plan: str) -> str:
         "meter": "POLAR_PRODUCT_ID_METER",
         "listing": "POLAR_PRODUCT_ID_LISTING",
         "featured_listing": "POLAR_PRODUCT_ID_LISTING",
+        "listing_yearly": "POLAR_PRODUCT_ID_LISTING_YEARLY",
+        "attestation_yearly": "POLAR_PRODUCT_ID_LISTING_YEARLY",
         "topup": "POLAR_PRODUCT_ID_TOPUP",
         "burst_topup": "POLAR_PRODUCT_ID_TOPUP",
     }
     env_name = mapping.get(key)
     if not env_name:
         return ""
-    return _env(env_name)
+    pid = _env(env_name)
+    # Yearly listing falls back to the monthly listing product if a dedicated
+    # yearly product ID is not configured (metadata carries the interval).
+    if not pid and key in {"listing_yearly", "attestation_yearly"}:
+        pid = _env("POLAR_PRODUCT_ID_LISTING")
+    return pid
 
 
 def polar_ready_for_plan(plan: str) -> bool:

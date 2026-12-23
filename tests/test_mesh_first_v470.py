@@ -71,8 +71,8 @@ def test_pay_merchant_confirmation_page_v5(api, monkeypatch):
     r = api.get("/pay/merchant?fn_hash=abc123&kya_id=kya_test", follow_redirects=False)
     assert r.status_code == 200
     assert "Grant KYA Endpoint Attestation Pack" in r.text
-    assert "4999" in r.text
-    assert "60" in r.text
+    assert ("1,699" in r.text or "1699" in r.text)
+    assert "$20/month" in r.text
     assert "kya_test" in r.text
 
 
@@ -80,6 +80,6 @@ def test_pay_topup_confirmation_page_v5(api, monkeypatch):
     r = api.get("/pay/topup?kya_id=kya_test&pack=starter", follow_redirects=False)
     assert r.status_code == 200
     assert "KYA Burst Credits" in r.text
-    assert "2000" in r.text
+    assert ("2,000" in r.text or "2000" in r.text)
     assert "25" in r.text
     assert "kya_test" in r.text

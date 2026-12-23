@@ -938,13 +938,13 @@ def test_create_order_listing_topup_cashfree_exact_inr_no_fx(monkeypatch, api):
         seen.append(dict(kwargs))
         return {'order_id': kwargs.get('order_id','ord_test'), 'payment_session_id': 'sess_test_123', 'link_url': 'https://payments-test.cashfree.com/pay/test'}
     monkeypatch.setattr(cf, 'create_payment_order', fake_create_payment_order)
-    # listing: exact 4999 INR
+    # listing: exact 1699 INR (30-day non-recurring pass)
     r = api.post('/pay/create-order', data={'plan':'listing','kya_id':'kya_list','email':'a@example.com','phone':'+919876543210','rail':'cashfree_inr'})
     assert r.status_code == 200
-    assert seen[-1]['amount'] == 4999.0
+    assert seen[-1]['amount'] == 1699.0
     assert seen[-1]['currency'] == 'INR'
     assert seen[-1]['customer_phone'] == '+919876543210'
-    assert '4999' in (seen[-1].get('purpose') or '')
+    assert '1699' in (seen[-1].get('purpose') or '')
     # topup: exact 2000 INR
     r = api.post('/pay/create-order', data={'plan':'topup','kya_id':'kya_top','email':'b@example.com','rail':'inr'})
     assert r.status_code == 200
@@ -1020,8 +1020,9 @@ def test_home_page_shows_free_and_featured_listing_and_topup_and_plans(api):
     assert 'Grant KYA Endpoint Attestation Pack' in html
     assert 'directory inclusion on grant remains' in html.lower()
     assert 'free and merit/kya-verified' in html.lower()
-    assert ('₹4,999' in html or '&#8377;4,999' in html or '4,999' in html)
-    assert '$60' in html
+    assert ('₹1,699' in html or '&#8377;1,699' in html or '1,699' in html)
+    assert '$20' in html
+    assert '$180/year' in html
     assert 'KYA Burst Credits' in html
     assert ('₹2,000' in html or '&#8377;2,000' in html or '2,000' in html)
     assert '$25' in html
@@ -1037,26 +1038,35 @@ def test_provision_polar_listing_maps_to_attestation_pack():
     assert len(listing) == 1
     spec = listing[0]
     assert spec['name'] == 'Grant KYA Endpoint Attestation Pack'
-    assert spec['recurring_interval'] is None
-    assert spec['prices'] == [{'amount_type': 'fixed', 'price_currency': 'usd', 'price_amount': 6000}]
+    assert spec['recurring_interval'] == 'month'
+    assert spec['prices'] == [{'amount_type': 'fixed', 'price_currency': 'usd', 'price_amount': 2000}]
 
 def test_pay_merchant_copy_and_checkout_routes_attestation_pack(api, monkeypatch):
     # /pay/merchant page copy
     r = api.get('/pay/merchant?kya_id=kya_copy')
     assert r.status_code == 200
     assert 'Grant KYA Endpoint Attestation Pack' in r.text
-    assert '' in r.text
-    assert 'one-time' in r.text.lower()
+    assert '$20/month' in r.text
+    assert '$180/year' in r.text
+    assert '30-day' in r.text
+    assert 'cancel anytime' in r.text.lower()
+    assert 'non-recurring' in r.text.lower()
     assert 'free and merit/kya-verified' in r.text.lower()
-    assert '4999' in r.text
+    assert ('1,699' in r.text or '1699' in r.text)
+    # endpoint/KYA input + sample signed attestation JSON receipt
+    assert 'name="kya_id"' in r.text
+    assert 'agent endpoint url or kya id' in r.text.lower()
+    assert 'grant.attestation.v1' in r.text
+    assert 'VERIFIED_SAFE' in r.text
+    assert 'ed25519:...' in r.text
 
     # / home copy
     home = api.get('/')
     assert home.status_code == 200
     assert 'Grant KYA Endpoint Attestation Pack' in home.text
-    assert '' in home.text
+    assert '$20' in home.text
+    assert '$180/year' in home.text
     assert 'KYA Burst Credits' in home.text
-    assert '' in home.text
 
     # create-order routing
     from grant import cashfree as cf
@@ -1066,17 +1076,29 @@ def test_pay_merchant_copy_and_checkout_routes_attestation_pack(api, monkeypatch
     monkeypatch.setattr(polar_pay, 'polar_ready_for_plan', lambda plan: True)
     monkeypatch.setattr(polar_pay, 'create_checkout', lambda **kwargs: seen['polar'].append(dict(kwargs)) or {'checkout_url':'https://polar.sh/checkout/test', 'checkout_id':'chk_test'})
 
-    r = api.post('/pay/create-order', data={'plan':'listing','kya_id':'kya_in','email':'a@example.com','rail':'cashfree_inr'})
+    # INR rail -> Cashfree one-time 30-day pass (no auto-debit)
+    r = api.post('/pay/create-order', data={'plan':'listing','kya_id':'https://agent.example.com/mcp','email':'a@example.com','rail':'cashfree_inr'})
     assert r.status_code == 200
-    assert seen['cf'][-1]['amount'] == 4999.0
+    assert seen['cf'][-1]['amount'] == 1699.0
     assert seen['cf'][-1]['currency'] == 'INR'
 
-    r = api.post('/pay/create-order', data={'plan':'listing','kya_id':'kya_us','email':'b@example.com','rail':'polar_usd'}, follow_redirects=False)
+    # USD rail -> Polar recurring
+    r = api.post('/pay/create-order', data={'plan':'listing','kya_id':'https://agent.example.com/mcp','email':'b@example.com','rail':'polar_usd','billing':'monthly'}, follow_redirects=False)
     assert r.status_code == 303
     assert seen['polar'][-1]['plan'] == 'listing'
-    # non-empty metadata values only
     meta = seen['polar'][-1].get('metadata') or {}
+    assert meta.get('kya_id') == 'https://agent.example.com/mcp'
+    assert meta.get('plan') == 'listing'
+    assert meta.get('billing') == 'monthly'
+    assert str(meta.get('usd_amount')) == '20.0'
     assert all((v is not None and str(v).strip() != '') for v in meta.values())
+
+    # USD yearly toggle
+    r = api.post('/pay/create-order', data={'plan':'listing','kya_id':'kya_year','email':'c@example.com','rail':'polar_usd','billing':'yearly'}, follow_redirects=False)
+    assert r.status_code == 303
+    meta2 = seen['polar'][-1].get('metadata') or {}
+    assert meta2.get('billing') == 'yearly'
+    assert str(meta2.get('usd_amount')) == '180.0'
 
 def test_get_listed_free_anchor_and_directory_and_submit_db_down(monkeypatch, api):
     # home has anchor target
@@ -1121,7 +1143,7 @@ def test_mcp_tools_list_advertises_audit_allowance_and_checkout_urls(api):
     assert 'unlimited discovery' in text
     for url in ('https://grant-approve.vercel.app/pay/topup', 'https://grant-approve.vercel.app/pay/merchant', 'https://grant-approve.vercel.app/pay/plus'):
         assert url in text
-    for marker in ('$25 USD', '₹2,000', '$60 USD', '₹4,999', '$50/mo USD'):
+    for marker in ('$25 USD', '₹2,000', '$20/month USD', '₹1,699', '30-day non-recurring pass', '$50/mo USD'):
         assert marker in text
 
 
@@ -1364,10 +1386,10 @@ def test_savings_note_includes_upgrade_links_when_free_quota_is_low(monkeypatch)
     for marker in (
         "https://grant-approve.vercel.app/pay/topup",
         "$25 USD",
-        "₹2,000 INR",
         "https://grant-approve.vercel.app/pay/merchant",
-        "$60 USD",
-        "₹4,999 INR",
+        "$20/month USD",
+        "₹1,699 INR",
+        "30-day non-recurring pass",
     ):
         assert marker in savings["note"]
     assert savings["note"].startswith("Avoided about ")
@@ -1498,3 +1520,45 @@ def test_web_page_secondary_db_read_failure_degrades_cleanly(api, monkeypatch):
     r = api.get("/web/grant/video-generation")
     assert r.status_code == 200, (r.status_code, r.text[:300])
     assert "temporarily unavailable" in r.text.lower()
+
+
+def test_asgi_routes_degrade_cleanly_when_db_unavailable(api, monkeypatch):
+    # Full ASGI middleware + route execution: DBUnavailable raised during DB access.
+    import grant.db as dbmod
+    import grant.web_router as web_router
+    from grant.db import DBUnavailable
+
+    def boom(*a, **k):
+        raise DBUnavailable("database circuit open")
+
+    monkeypatch.setattr(web_router, "connection", boom)
+    monkeypatch.setattr(dbmod, "connection", boom)
+    monkeypatch.setattr(dbmod, "db_available", lambda: False)
+    monkeypatch.setattr(dbmod, "postgres_enabled", lambda: True)
+    monkeypatch.setattr(main.dbmod, "db_available", lambda: False, raising=False)
+    monkeypatch.setattr(main.dbmod, "postgres_enabled", lambda: True, raising=False)
+
+    # Exact production-style slugs (agoda partner) and pay/merchant.
+    r = api.get("/web/grant/agoda-partner-api")
+    assert r.status_code == 200, (r.status_code, r.text[:300])
+    assert "temporarily unavailable" in r.text.lower()
+
+    r2 = api.get("/pay/merchant?kya_id=kya_db_down")
+    assert r2.status_code == 200, (r2.status_code, r2.text[:300])
+    assert "Grant KYA Endpoint Attestation Pack" in r2.text
+    assert "$20/month" in r2.text
+    assert "₹1,699" in r2.text or "1,699" in r2.text
+
+    # Also degrade cleanly when a raw psycopg OperationalError-style DB error escapes.
+    class FakeOperationalError(Exception):
+        pass
+    FakeOperationalError.__name__ = "OperationalError"
+
+    def boom_op(*a, **k):
+        raise FakeOperationalError("connection failed: quota exceeded")
+
+    monkeypatch.setattr(web_router, "get_web_page", boom_op)
+    monkeypatch.setattr(web_router, "connection", boom_op)
+    r3 = api.get("/web/grant/agoda-partner-api")
+    assert r3.status_code == 200, (r3.status_code, r3.text[:300])
+    assert "temporarily unavailable" in r3.text.lower()
