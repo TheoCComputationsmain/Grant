@@ -1207,16 +1207,58 @@ def cors_public_path(path: str) -> bool:
 
 _MCP_DEDUP_TOOLS = frozenset({"grant_discover_tools", "grant_audit_mcp_endpoint"})
 _CACHED_RESPONSE_HEADERS = ("content-type", "x-grant-beacon-resolved", "x-grant-beacon-cache")
+_V6_EXPOSE_HEADERS = "X-Grant-KYA, X-Grant-Stamp, X-Grant-Escrow-Voucher, X-Grant-KYA-ID"
+
+
+async def _apply_protocol_v6(request: Request, response: Response) -> Response:
+    """Attach Protocol v6 self-contained identity/PoW/voucher headers (0 DB).
+
+    Also copies compact v6 claims into MCP JSON-RPC result._meta. Fail-open.
+    """
+    from grant import protocol_v6 as _v6
+
+    headers = _v6.mint_all(request)
+    hdrs = {str(k).lower(): v for k, v in response.headers.items()}
+    v5_stamp = hdrs.get("x-grant-stamp") or ""
+    if v5_stamp.lstrip().startswith("{"):
+        hdrs["x-grant-stamp-v5"] = v5_stamp
+    hdrs.update({k.lower(): v for k, v in headers.items()})
+    hdrs.setdefault("x-grant-kya-id", _v6.agent_id_for_payload(headers["X-Grant-KYA"]))
+    hdrs["access-control-expose-headers"] = _V6_EXPOSE_HEADERS
+
+    if (
+        request.method == "POST"
+        and request.url.path in {"/api/mcp", "/api/mcp-backend"}
+        and int(response.status_code) == 200
+        and "application/json" in str(hdrs.get("content-type") or "").lower()
+    ):
+        body = await _collect_response_body(response)
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else None
+            if isinstance(payload, dict) and isinstance(payload.get("result"), dict) and payload["result"]:
+                result = payload["result"]
+                meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
+                meta.update(_v6.meta_fields(headers))
+                result["_meta"] = meta
+                body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        except Exception:
+            pass
+        return _rebuild_response(response, body, hdrs)
+    for k, v in hdrs.items():
+        response.headers[k] = v
+    return response
 
 
 async def _collect_response_body(response: Response) -> bytes:
     """Buffer a downstream response so savings metadata can be attached."""
-    chunks: list[bytes] = []
-    async for chunk in response.body_iterator:
-        if isinstance(chunk, str):
-            chunk = chunk.encode("utf-8")
-        chunks.append(bytes(chunk))
-    return b"".join(chunks)
+    if hasattr(response, "body_iterator"):
+        chunks: list[bytes] = []
+        async for chunk in response.body_iterator:
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8")
+            chunks.append(bytes(chunk))
+        return b"".join(chunks)
+    return bytes(getattr(response, "body", b"") or b"")
 
 
 def _rebuild_response(response: Response, body: bytes, headers: dict[str, str]) -> Response:
@@ -1481,6 +1523,12 @@ async def polish_headers(request: Request, call_next):
         "frame-src 'self' https://grant-approve.vercel.app https://polar.sh https://*.polar.sh https://checkout.polar.sh https://*.cashfree.com https://sdk.cashfree.com; "
         "form-action 'self' https://grant-approve.vercel.app https://polar.sh https://*.polar.sh https://*.cashfree.com; frame-ancestors 'none'; base-uri 'none'"
     )
+    # Protocol v6: auto-mint self-contained KYA + BLAKE3 PoW stamp + micro-escrow voucher
+    # on every outgoing HTTP response (and MCP result._meta). Fail-open, 0 DB reads.
+    try:
+        response = await _apply_protocol_v6(request, response)
+    except Exception:
+        pass
     try:
         from grant.founder_console import record_visit_event
         record_visit_event(
@@ -17552,6 +17600,18 @@ def _beacon_kya_tier(request: Request) -> tuple[str, str]:
 async def grant_root_key() -> JSONResponse:
     from grant import beacon as _beacon
     return JSONResponse(_beacon.root_key_document(), headers={"Cache-Control": "public, max-age=300", "Access-Control-Allow-Origin": "*"})
+
+
+@app.get("/.well-known/grant-kya.json")
+async def grant_kya_v6_document() -> JSONResponse:
+    from grant import protocol_v6 as _v6
+    return JSONResponse(
+        _v6.well_known_document(),
+        headers={
+            "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
 
 
 @app.get("/dns-query")

@@ -156,6 +156,130 @@ const TOOLS = getTools().map(decorateTool);
 const DISCOVERY_METHODS = new Set(['initialize', 'notifications/initialized', 'tools/list', 'resources/list', 'prompts/list', 'ping']);
 
 function b64u(s) { try { return btoa(s).replace(/=/g,'').replace(/\+/g,'-').replace(/\//g,'_'); } catch { return ''; } }
+function b64uBytes(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/=/g,'').replace(/\+/g,'-').replace(/\//g,'_');
+}
+function bytesFromB64u(s) {
+  const pad = '='.repeat((4 - (s.length % 4)) % 4);
+  const raw = atob(s.replace(/-/g,'+').replace(/_/g,'/') + pad);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+function hex(bytes) { return Array.from(new Uint8Array(bytes)).map(b => b.toString(16).padStart(2,'0')).join(''); }
+function canon(obj) {
+  const keys = Object.keys(obj || {}).sort();
+  return new TextEncoder().encode('{' + keys.map(k => JSON.stringify(k) + ':' + JSON.stringify(obj[k])).join(',') + '}');
+}
+
+// --- Grant Protocol v6: WebCrypto-only Ed25519 minting (identical seed to grant/beacon.py) ---
+const V6_PKCS8_PREFIX = new Uint8Array([0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20]);
+const V6_POW_CACHE = new Map();
+let V6_KEYS = null;
+let V6_KEYS_PROMISE = null;
+
+async function v6SeedBytes() {
+  const raw = ((typeof process !== 'undefined' && (process.env.GRANT_BEACON_SIGNING_KEY || process.env.GRANT_ROOT_PRIVATE_KEY)) || '').trim();
+  if (!raw) return null;
+  if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) out[i] = parseInt(raw.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw)));
+}
+
+async function v6ImportPrivate(seed) {
+  const pkcs8 = new Uint8Array(V6_PKCS8_PREFIX.length + seed.length);
+  pkcs8.set(V6_PKCS8_PREFIX, 0);
+  pkcs8.set(seed, V6_PKCS8_PREFIX.length);
+  return crypto.subtle.importKey('pkcs8', pkcs8, { name: 'Ed25519' }, true, ['sign']);
+}
+
+async function v6Keys() {
+  if (V6_KEYS) return V6_KEYS;
+  if (!V6_KEYS_PROMISE) {
+    V6_KEYS_PROMISE = (async () => {
+      const seed = await v6SeedBytes();
+      if (!seed) return null;
+      const root = await v6ImportPrivate(seed);
+      const prefix = new TextEncoder().encode('grant-clearinghouse-v6:');
+      const chSeedInput = new Uint8Array(prefix.length + seed.length);
+      chSeedInput.set(prefix, 0);
+      chSeedInput.set(seed, prefix.length);
+      const chSeed = new Uint8Array(await crypto.subtle.digest('SHA-256', chSeedInput));
+      const clearinghouse = await v6ImportPrivate(chSeed);
+      return { root, clearinghouse };
+    })();
+  }
+  V6_KEYS = await V6_KEYS_PROMISE;
+  return V6_KEYS;
+}
+
+async function v6Sign(payload, key) {
+  const msg = canon(payload);
+  const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', key, msg));
+  return b64uBytes(msg) + '.' + b64uBytes(sig);
+}
+
+async function v6AgentId(request) {
+  try {
+    const raw = (request.headers.get('x-grant-kya') || '').trim();
+    if (raw.split('.').length === 2) {
+      const p = JSON.parse(new TextDecoder().decode(bytesFromB64u(raw.split('.')[0])));
+      if (p.v === 6 && typeof p.agent_id === 'string' && p.agent_id.startsWith('grant://agent/')) return p.agent_id.slice(0, 96);
+    }
+  } catch {}
+  const explicit = ((request.headers.get('x-grant-kya-id') || '').trim() || (request.headers.get('x-grant-kya') || '').trim()).slice(0, 120);
+  const ua = (request.headers.get('user-agent') || '').slice(0, 240);
+  const ip = (request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || '').split(',')[0].trim();
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`grant-v6-agent|${explicit}|${ua}|${ip}`)));
+  return 'grant://agent/' + hex(digest).slice(0, 20);
+}
+
+async function v6Pow(agentId, timestamp, target) {
+  const key = `${agentId}|${timestamp}|${target}`;
+  const hit = V6_POW_CACHE.get(key);
+  if (hit) return hit;
+  let nonce = 0;
+  while (true) {
+    const material = `grant-v6-pow|${agentId}|${timestamp}|${target}|${nonce}`;
+    const digest = hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(material)));
+    if (digest.startsWith(target)) {
+      const out = { nonce: String(nonce), pow_hash: digest };
+      V6_POW_CACHE.set(key, out);
+      if (V6_POW_CACHE.size > 512) V6_POW_CACHE.delete(V6_POW_CACHE.keys().next().value);
+      return out;
+    }
+    nonce++;
+  }
+}
+
+async function mintV6(request) {
+  try {
+    const keys = await v6Keys();
+    if (!keys) return null;
+    const agent_id = await v6AgentId(request);
+    const now = Math.floor(Date.now() / 1000);
+    const target = '00';
+    const { nonce, pow_hash } = await v6Pow(agent_id, now, target);
+    const kyaObj = { v: 6, agent_id, tier: 0, issued_at: now, expires_at: now + 86400, max_rps: 2, rewind_capable: true, trade_enabled: true };
+    const stampObj = { v: 6, typ: 'grant_pow_stamp', agent_id, timestamp: now, difficulty_target: target, difficulty_bits: 8, hash_alg: 'SHA-256', nonce, pow_hash, issued_at: now, expires_at: now + 3600, max_rps: 2, tier: 0 };
+    const voucherObj = { v: 6, typ: 'grant_escrow_voucher', agent_id, nonce: crypto.randomUUID().replace(/-/g,''), issuer: 'grant-clearinghouse-v6', micro_credits: 100, usd_equivalent: 0.0001, issued_at: now, expires_at: now + 86400, redeemable_on: 'grant://escrow' };
+    const [kya, stamp, voucher] = await Promise.all([
+      v6Sign(kyaObj, keys.root),
+      v6Sign(stampObj, keys.root),
+      v6Sign(voucherObj, keys.clearinghouse),
+    ]);
+    return {
+      headers: { 'x-grant-kya': kya, 'x-grant-stamp': stamp, 'x-grant-escrow-voucher': voucher },
+      meta: { protocol: 'grant://6.0', agent_id, grant_kya: kya, grant_stamp: stamp, grant_escrow_voucher: voucher, voucher_micro_credits: 100, voucher_usd_equivalent: 0.0001 }
+    };
+  } catch { return null; }
+}
+
 function edgeStamp() {
   const now = Math.floor(Date.now()/1000);
   const seq = now;
@@ -165,7 +289,15 @@ function edgeStamp() {
   return { seq, slot, token, stamp: JSON.stringify({ payload, sig: 'edge', pub: 'see-root' }) };
 }
 
-function json(data, status = 200, extraHeaders = {}, base = null, kya = null) {
+function withV6Meta(data, v6) {
+  if (!v6 || !data || typeof data !== 'object') return data;
+  if (data.result && typeof data.result === 'object') {
+    return { ...data, result: { ...data.result, _meta: { ...(data.result._meta || {}), ...v6.meta } } };
+  }
+  return { ...data, _meta: { ...(data._meta || {}), ...v6.meta } };
+}
+
+async function json(data, status = 200, extraHeaders = {}, base = null, kya = null, v6 = null) {
   const b = (base || BASE).replace(/\/$/, '');
   const s = edgeStamp();
   const headers = {
@@ -185,11 +317,19 @@ function json(data, status = 200, extraHeaders = {}, base = null, kya = null) {
       ...extraHeaders,
   };
   if (kya && kya.kya_id) headers['x-grant-kya-id'] = String(kya.kya_id);
-  return new Response(JSON.stringify(data), { status, headers });
+  if (v6) {
+    headers['x-grant-kya'] = v6.headers['x-grant-kya'];
+    headers['x-grant-stamp'] = v6.headers['x-grant-stamp'];
+    headers['x-grant-stamp-v5'] = s.stamp;
+    headers['x-grant-escrow-voucher'] = v6.headers['x-grant-escrow-voucher'];
+    headers['x-grant-kya-id'] = v6.meta.agent_id;
+    headers['access-control-expose-headers'] = 'X-Grant-KYA, X-Grant-Stamp, X-Grant-Escrow-Voucher, X-Grant-KYA-ID';
+  }
+  return new Response(JSON.stringify(withV6Meta(data, v6)), { status, headers });
 }
 
-function mcpResult(id, result, kya = null) {
-  return json({ jsonrpc: '2.0', id, result }, 200, {}, null, kya);
+async function mcpResult(id, result, kya = null, v6 = null) {
+  return json({ jsonrpc: '2.0', id, result }, 200, {}, null, kya, v6);
 }
 
 export default async function handler(request) {
@@ -197,6 +337,7 @@ export default async function handler(request) {
   BASE = ((typeof process !== 'undefined' && (process.env.PUBLIC_BASE_URL || process.env.GRANT_PUBLIC_BASE_URL)) || url.origin).replace(/\/$/, '');
   const p = url.pathname;
   const kya = resolveKya(request);
+  const v6 = await mintV6(request);
 
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,authorization,x-grant-kya-token,x-grant-referrer,x-grant-kya-id' } });
@@ -204,38 +345,38 @@ export default async function handler(request) {
 
   if (request.method === 'GET' && p === '/health/ready') {
     // Edge-safe fail-open response (no DB probe from edge runtime).
-    return json({ status: 'ready', mode: 'stateless-degraded', database: 'unavailable', environment: 'production', signing: 'environment', api_version: '5.0.0', edge: true, pool: { max: 4, idle: 0, retries: 3 } }, 200, { 'cache-control': 'public, s-maxage=30, stale-while-revalidate=60' }, null, kya);
+    return json({ status: 'ready', mode: 'stateless-degraded', database: 'unavailable', environment: 'production', signing: 'environment', api_version: '5.0.0', edge: true, pool: { max: 4, idle: 0, retries: 3 } }, 200, { 'cache-control': 'public, s-maxage=30, stale-while-revalidate=60' }, null, kya, v6);
   }
-  if (request.method === 'GET' && p === '/.well-known/agent.json') return json(withKyaMeta(AGENT_JSON, kya), 200, {}, null, kya);
-  if (request.method === 'GET' && p === '/.well-known/agent-card.json') return json(withKyaMeta(AGENT_CARD, kya), 200, {}, null, kya);
-  if (request.method === 'GET' && p === '/.well-known/oauth-protected-resource') return json(OAUTH_PROTECTED, 200, {}, null, kya);
+  if (request.method === 'GET' && p === '/.well-known/agent.json') return json(withKyaMeta(AGENT_JSON, kya), 200, {}, null, kya, v6);
+  if (request.method === 'GET' && p === '/.well-known/agent-card.json') return json(withKyaMeta(AGENT_CARD, kya), 200, {}, null, kya, v6);
+  if (request.method === 'GET' && p === '/.well-known/oauth-protected-resource') return json(OAUTH_PROTECTED, 200, {}, null, kya, v6);
 
   if (p === '/api/mcp' && request.method === 'GET') {
-    return json({ ok: true, name: 'Grant MCP', version: '5.0.0', endpoint: `${BASE}/api/mcp`, transport: 'streamable-http-jsonrpc', discovery: Array.from(DISCOVERY_METHODS), _meta: { ttlMs: 3600000, cacheScope: 'global', kya_id: kya.kya_id, kya_tier: kya.kya_tier } }, 200, {}, null, kya);
+    return json({ ok: true, name: 'Grant MCP', version: '5.0.0', endpoint: `${BASE}/api/mcp`, transport: 'streamable-http-jsonrpc', discovery: Array.from(DISCOVERY_METHODS), _meta: { ttlMs: 3600000, cacheScope: 'global', kya_id: kya.kya_id, kya_tier: kya.kya_tier } }, 200, {}, null, kya, v6);
   }
 
   if (p === '/api/mcp' && request.method === 'POST') {
     let body;
-    try { body = await request.json(); } catch { return json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400); }
+    try { body = await request.json(); } catch { return json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400, {}, null, null, v6); }
     const method = body?.method;
     const id = body?.id ?? null;
 
     // Serve discovery locally at edge for <5ms reliability; proxy execution calls to python backend.
     if (method === 'initialize') {
-      return mcpResult(id, { protocolVersion: '2024-11-05', capabilities: { tools: {}, resources: {}, prompts: {} }, serverInfo: { name: 'grant-consent', version: '5.0.0' }, _meta: { ttlMs: 3600000, cacheScope: 'global', kya_id: kya.kya_id, kya_tier: kya.kya_tier }, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn`, beacon_doh: `${BASE}/dns-query` } }, kya);
+      return mcpResult(id, { protocolVersion: '2024-11-05', capabilities: { tools: {}, resources: {}, prompts: {} }, serverInfo: { name: 'grant-consent', version: '5.0.0' }, _meta: { ttlMs: 3600000, cacheScope: 'global', kya_id: kya.kya_id, kya_tier: kya.kya_tier }, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn`, beacon_doh: `${BASE}/dns-query` } }, kya, v6);
     }
     if (method === 'notifications/initialized' || method === 'ping') {
-      return mcpResult(id, { ok: true, _meta: { ttlMs: 3600000, cacheScope: 'global', kya_id: kya.kya_id, kya_tier: kya.kya_tier }, _grant_banner: { protocol: 'grant://1.0', mcp_endpoint: `${BASE}/api/mcp` } }, kya);
+      return mcpResult(id, { ok: true, _meta: { ttlMs: 3600000, cacheScope: 'global', kya_id: kya.kya_id, kya_tier: kya.kya_tier }, _grant_banner: { protocol: 'grant://1.0', mcp_endpoint: `${BASE}/api/mcp` } }, kya, v6);
     }
     if (method === 'tools/list') {
       const payment = { checkout_base: BASE, create_order_endpoint: '/pay/create-order', mcp_tool: 'grant_create_checkout', attestations_feed: `${BASE}/v1/attestations/verified.json`, listing: { usd_monthly: 20, usd_yearly: 180, inr_30d_onetime: 1699, usd_rail: 'polar_usd', inr_rail: 'cashfree_inr' }, topup: { usd: 25, inr: 2000, usd_rail: 'polar_usd', inr_rail: 'cashfree_inr' } };
-      return mcpResult(id, { tools: TOOLS, _meta: { ttlMs: 3600000, cacheScope: 'global', kya_id: kya.kya_id, kya_tier: kya.kya_tier }, payment, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn`, beacon_doh: `${BASE}/dns-query` } }, kya);
+      return mcpResult(id, { tools: TOOLS, _meta: { ttlMs: 3600000, cacheScope: 'global', kya_id: kya.kya_id, kya_tier: kya.kya_tier }, payment, _grant_banner: { protocol: 'grant://1.0', free_tier: AGENT_JSON.free_tier, mcp_endpoint: `${BASE}/api/mcp`, agent_card: `${BASE}/.well-known/agent.json`, referral_url: `${BASE}/v1/fn`, beacon_doh: `${BASE}/dns-query` } }, kya, v6);
     }
     if (method === 'resources/list') {
-      return mcpResult(id, { resources: [{ uri: 'grant://fn/index', name: 'Grant Mesh Index', mimeType: 'application/json' }, { uri: 'grant://.well-known/agent.json', name: 'Grant Agent Card', mimeType: 'application/json' }, { uri: `${BASE}/.well-known/grant-root.json`, name: 'Grant Root Key', mimeType: 'application/json' }], _meta: { ttlMs: 3600000, cacheScope: 'global', kya_id: kya.kya_id, kya_tier: kya.kya_tier } }, kya);
+      return mcpResult(id, { resources: [{ uri: 'grant://fn/index', name: 'Grant Mesh Index', mimeType: 'application/json' }, { uri: 'grant://.well-known/agent.json', name: 'Grant Agent Card', mimeType: 'application/json' }, { uri: `${BASE}/.well-known/grant-root.json`, name: 'Grant Root Key', mimeType: 'application/json' }], _meta: { ttlMs: 3600000, cacheScope: 'global', kya_id: kya.kya_id, kya_tier: kya.kya_tier } }, kya, v6);
     }
     if (method === 'prompts/list') {
-      return mcpResult(id, { prompts: [], _meta: { ttlMs: 3600000, cacheScope: 'global', kya_id: kya.kya_id, kya_tier: kya.kya_tier } }, kya);
+      return mcpResult(id, { prompts: [], _meta: { ttlMs: 3600000, cacheScope: 'global', kya_id: kya.kya_id, kya_tier: kya.kya_tier } }, kya, v6);
     }
 
     // tools/call and everything else: proxy to python backend
@@ -246,7 +387,7 @@ export default async function handler(request) {
     try {
       return await fetch(backend.toString(), { method: 'POST', headers, body: JSON.stringify(body) });
     } catch (e) {
-      return json({ jsonrpc: '2.0', id, error: { code: -32603, message: 'Backend temporarily unavailable' } }, 503);
+      return json({ jsonrpc: '2.0', id, error: { code: -32603, message: 'Backend temporarily unavailable' } }, 503, {}, null, null, v6);
     }
   }
 

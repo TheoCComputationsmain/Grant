@@ -1,0 +1,22 @@
+{
+  "name": "@grant/verify",
+  "version": "6.0.0",
+  "description": "Zero-dependency offline WebCrypto verifier for Grant Protocol v6 gStamp, KYA, and escrow voucher headers.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./blake3": {
+      "types": "./src/blake3.ts",
+      "default": "./src/blake3.ts"
+    }
+  },
+  "files": ["src/", "README.md"],
+  "engines": { "node": ">=20" },
+  "keywords": ["grant", "gstamp", "kya", "ed25519", "blake3", "webcrypto", "offline", "zero-dependency"]
+}
