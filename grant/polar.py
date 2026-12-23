@@ -105,8 +105,23 @@ def create_checkout(
         detail = ""
         try:
             j = resp.json()
-            if isinstance(j, dict):
-                detail = str(j.get("detail") or j.get("error") or j.get("message") or "")[:180]
+            raw_detail = j.get("detail") if isinstance(j, dict) else j
+            if isinstance(raw_detail, list):
+                safe = []
+                for item in raw_detail[:10]:
+                    if isinstance(item, dict):
+                        safe.append({
+                            "loc": item.get("loc"),
+                            "msg": str(item.get("msg") or "")[:200],
+                            "type": str(item.get("type") or "")[:80],
+                        })
+                    else:
+                        safe.append({"msg": str(item)[:200]})
+                detail = json.dumps(safe, ensure_ascii=False)[:800]
+            elif isinstance(j, dict):
+                detail = str(j.get("detail") or j.get("error") or j.get("message") or "")[:300]
+            else:
+                detail = str(raw_detail)[:300]
         except Exception:
             detail = ""
         msg = f"Polar checkout failed (HTTP {resp.status_code})"

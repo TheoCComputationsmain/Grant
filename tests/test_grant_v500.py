@@ -1668,3 +1668,59 @@ def test_clearinghouse_db_unavailable_safe(api, monkeypatch):
     r = api.get("/web/grant/agoda-partner-api", headers={"User-Agent": "Mozilla/5.0 (compatible; SemrushBot/7~bl; +http://www.semrush.com/bot.html)"})
     assert r.status_code == 200
     assert "temporarily unavailable" in r.text.lower()
+
+
+def test_polar_checkout_payload_listing_monthly_and_yearly(monkeypatch):
+    from grant import polar
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+        content = b'{"id":"co_1","url":"https://polar.sh/checkout/co_1","status":"open"}'
+        def json(self):
+            return {"id":"co_1","url":"https://polar.sh/checkout/co_1","status":"open"}
+
+    class FakeClient:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def post(self, url, headers=None, json=None):
+            captured['url'] = url
+            captured['headers'] = headers
+            captured['json'] = json
+            return FakeResp()
+
+    monkeypatch.setattr(polar.httpx, "Client", FakeClient)
+    monkeypatch.setenv("POLAR_ACCESS_TOKEN", "tok_test")
+    monkeypatch.setenv("POLAR_PRODUCT_ID_LISTING", "prod_month")
+    monkeypatch.setenv("POLAR_PRODUCT_ID_LISTING_YEARLY", "prod_year")
+
+    polar.create_checkout(
+        plan="listing",
+        kya_id="kya1",
+        email="billing@grant-approve.vercel.app",
+        success_url="https://grant-approve.vercel.app/account?x=1",
+        metadata={"kya_id":"kya1","plan":"listing","billing":"monthly","interval":"month","rail":"polar_usd","email":"","empty":""},
+    )
+    assert captured["url"] == "https://api.polar.sh/v1/checkouts/"
+    assert captured["json"] == {
+        "products": ["prod_month"],
+        "success_url": "https://grant-approve.vercel.app/account?x=1",
+        "metadata": {"kya_id":"kya1","plan":"listing","billing":"monthly","interval":"month","rail":"polar_usd"},
+        "customer_email": "billing@grant-approve.vercel.app",
+    }
+    assert "Authorization" in (captured["headers"] or {})
+    assert "Polar-Version" in (captured["headers"] or {})
+
+    polar.create_checkout(
+        plan="listing_yearly",
+        kya_id="kya1",
+        email="billing@grant-approve.vercel.app",
+        success_url="https://grant-approve.vercel.app/account?x=1",
+        metadata={"kya_id":"kya1","plan":"listing","billing":"yearly","interval":"year","rail":"polar_usd","note":""},
+    )
+    assert captured["json"]["products"] == ["prod_year"]
+    assert captured["json"]["metadata"]["billing"] == "yearly"
+    assert captured["json"]["metadata"]["interval"] == "year"
+    assert captured["json"]["customer_email"] == "billing@grant-approve.vercel.app"
+    assert "note" not in captured["json"]["metadata"]
