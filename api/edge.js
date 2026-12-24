@@ -318,7 +318,7 @@ async function json(data, status = 200, extraHeaders = {}, base = null, kya = nu
       'access-control-allow-origin': '*',
       'x-grant-proto': 'grant://1.0',
       'x-grant-protocol': 'grant://6.0',
-      'x-grant-discovery': 'https://vercel.app',
+      'x-grant-discovery': 'https://grant-approve.vercel.app/.well-known/grant-kya.json',
       'x-grant-banner': `free_tier=1M-cached-req/mo+50-compiles/day; mcp=${b}/api/mcp`,
       'x-grant-beacon-doh': `${b}/dns-query`,
       'x-grant-beacon-root': `${b}/.well-known/grant-root.json`,

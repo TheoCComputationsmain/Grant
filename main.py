@@ -1223,7 +1223,7 @@ async def _apply_protocol_v6(request: Request, response: Response) -> Response:
         response.headers["Cache-Control"] = "private, no-store, no-cache, must-revalidate"
         response.headers["Vary"] = "Authorization, Signature-Input"
         response.headers["X-Grant-Protocol"] = "grant://6.0"
-        response.headers["X-Grant-Discovery"] = "https://vercel.app"
+        response.headers["X-Grant-Discovery"] = "https://grant-approve.vercel.app/.well-known/grant-kya.json"
         return response
     hdrs = {str(k).lower(): v for k, v in response.headers.items()}
     # Preserve legacy v5 JSON gStamp under a distinct header; strip v6 credential names.
@@ -1237,7 +1237,7 @@ async def _apply_protocol_v6(request: Request, response: Response) -> Response:
     hdrs["access-control-expose-headers"] = _V6_EXPOSE_HEADERS
     # Step 3: non-secret protocol/discovery metadata safe for public logs and caches.
     hdrs["x-grant-protocol"] = "grant://6.0"
-    hdrs["x-grant-discovery"] = "https://vercel.app"
+    hdrs["x-grant-discovery"] = "https://grant-approve.vercel.app/.well-known/grant-kya.json"
 
     for k, v in hdrs.items():
         response.headers[k] = v

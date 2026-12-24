@@ -173,7 +173,7 @@ async function registerClient(srv: GrantServer): Promise<Client> {
   assert.equal(res.headers.get('cache-control'), 'private, no-store, no-cache, must-revalidate');
   assert.equal(res.headers.get('vary'), 'Authorization, Signature-Input');
   assert.equal(res.headers.get('x-grant-protocol'), 'grant://6.0');
-  assert.equal(res.headers.get('x-grant-discovery'), 'https://vercel.app');
+  assert.equal(res.headers.get('x-grant-discovery'), 'https://grant-approve.vercel.app/.well-known/grant-kya.json');
   const kya = res.headers.get('X-Grant-KYA') || '';
   assert.ok(kya);
   const body = await res.json() as { agent_id: string; jkt: string };
@@ -242,7 +242,7 @@ test('Grant Protocol v6 security suite', async (t) => {
         assert.equal(r.headers.get(h), null, `${h} leaked on ${path}`);
       }
       assert.equal(r.headers.get('x-grant-protocol'), 'grant://6.0');
-      assert.equal(r.headers.get('x-grant-discovery'), 'https://vercel.app');
+      assert.equal(r.headers.get('x-grant-discovery'), 'https://grant-approve.vercel.app/.well-known/grant-kya.json');
       if ((r.headers.get('content-type') || '').includes('application/json')) {
         const j = await r.clone().json() as any;
         const meta = j.result?._meta || j._meta || {};
