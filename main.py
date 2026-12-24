@@ -17616,7 +17616,7 @@ _V6_PRIVATE_HEADERS = {
 }
 
 
-async def _v6_verify_request(request: Request) -> dict[str, Any]:
+async def _v6_verify_request(request: Request, *, allow_stateless_nonce_cache: bool = False) -> dict[str, Any]:
     """Verify RFC 9421 + holder binding against exact receiving host and body."""
     from grant import protocol_v6 as _v6
     body = await request.body()
@@ -17630,6 +17630,7 @@ async def _v6_verify_request(request: Request) -> dict[str, Any]:
         body=body,
         ip_hash=_v6._client_ip_hash(request),
         asn=str(request.headers.get("x-grant-client-asn") or "")[:64],
+        allow_stateless_nonce_cache=allow_stateless_nonce_cache,
     )
 
 
@@ -17681,6 +17682,26 @@ async def kya_register(request: Request) -> JSONResponse:
             "cnf": payload["cnf"],
             "expires_at": payload["exp"],
         },
+        headers=headers,
+    )
+
+
+@app.post("/v1/kya/verify")
+async def kya_verify(request: Request) -> JSONResponse:
+    """Private no-store RFC 9421 holder-auth verification probe; mints no credentials."""
+    from grant import protocol_v6 as _v6
+    from grant.db import DBUnavailable
+    headers = dict(_V6_PRIVATE_HEADERS)
+    headers["X-Grant-Protocol"] = "grant://6.0"
+    headers["X-Grant-Discovery"] = _v6.DISCOVERY_URL
+    try:
+        verified = await _v6_verify_request(request, allow_stateless_nonce_cache=True)
+    except DBUnavailable:
+        return JSONResponse({"ok": False, "error": "db_unavailable"}, status_code=503, headers=headers)
+    if not verified["valid"]:
+        return JSONResponse({"ok": False, "error": verified["reason"]}, status_code=401, headers=headers)
+    return JSONResponse(
+        {"ok": True, "agent_id": verified["agent_id"], "jkt": verified["jkt"], "authority": verified["authority"]},
         headers=headers,
     )
 

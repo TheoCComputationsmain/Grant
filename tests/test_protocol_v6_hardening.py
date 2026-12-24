@@ -180,6 +180,22 @@ def test_voucher_atomic_cas_and_caps(monkeypatch, tmp_path):
     assert sum(1 for ok, _ in results if not ok) == 19
 
 
+def test_rfc9421_verify_probe_active(api):
+    priv, jwk, kya, _ = _register(api)
+    unsigned = api.post("/v1/kya/verify", content=b"{}")
+    assert unsigned.status_code == 401
+    assert unsigned.json()["error"] == "missing_headers"
+    body = b"{}"
+    hdrs = _sign_request(priv, jwk, kya, method="POST", authority="testserver", path="/v1/kya/verify", body=body)
+    ok = api.post("/v1/kya/verify", headers=hdrs, content=body)
+    assert ok.status_code == 200
+    assert ok.json()["ok"] is True
+    assert ok.headers.get("cache-control") == "private, no-store, no-cache, must-revalidate"
+    replay = api.post("/v1/kya/verify", headers=hdrs, content=body)
+    assert replay.status_code == 401
+    assert replay.json()["error"] == "nonce_replay"
+
+
 def test_stateless_degraded_challenge_and_pop_when_db_unavailable(monkeypatch):
     """DB outage must not break challenge/PoP registration; vouchers stay fail-closed."""
     def down(*args, **kwargs):
@@ -198,7 +214,23 @@ def test_stateless_degraded_challenge_and_pop_when_db_unavailable(monkeypatch):
     # Replay rejected
     _, _, err2 = protocol_v6.register_agent(jwk, ch["nonce"], ch["timestamp"], ch["host"], sig)
     assert err2 == "invalid_or_replayed_challenge"
-    # Vouchers fail closed on DB outage
+    # RFC 9421 verification stays active via per-instance nonce cache on the probe
+    hdrs = _sign_request(priv, jwk, token, method="POST", authority="testserver", path="/v1/kya/verify", body=b"{}")
+    res = protocol_v6.verify_rfc9421_request(
+        hdrs, authority="testserver", method="POST", path="/v1/kya/verify", body=b"{}",
+        allow_stateless_nonce_cache=True,
+    )
+    assert res["valid"] is True
+    replay = protocol_v6.verify_rfc9421_request(
+        hdrs, authority="testserver", method="POST", path="/v1/kya/verify", body=b"{}",
+        allow_stateless_nonce_cache=True,
+    )
+    assert replay["valid"] is False and replay["reason"] == "nonce_replay"
+    # Voucher paths remain strictly DB-atomic / fail closed on DB outage
     monkeypatch.setenv("VOUCHERS_ENABLED", "true")
+    with pytest.raises(db.DBUnavailable):
+        protocol_v6.verify_rfc9421_request(
+            hdrs, authority="testserver", method="POST", path="/v1/kya/verify", body=b"{}",
+        )
     with pytest.raises(db.DBUnavailable):
         protocol_v6.issue_escrow_voucher("jkt", "grant://agent/x", client_ip_hash="ip", client_subnet_hash="sub")

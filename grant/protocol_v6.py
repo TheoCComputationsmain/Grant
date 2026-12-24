@@ -59,6 +59,7 @@ _INVALID_SIG_EVENTS: list[float] = []
 # Degraded-mode (DB unavailable) stateless single-use PoP challenges.
 _STATELESS_CHALLENGE_PREFIX = "sgv6."
 _STATELESS_NONCES: set[str] = set()
+_STATELESS_RFC9421_NONCES: set[str] = set()
 _STATELESS_NONCE_MAX = 50000
 
 _SCHEMA_SQL = (
@@ -587,8 +588,14 @@ def verify_rfc9421_request(
     ip_hash: str = "",
     asn: str = "",
     candidate_authorities: tuple[str, ...] = (),
+    allow_stateless_nonce_cache: bool = False,
 ) -> dict[str, Any]:
-    """Full RFC 9421 + holder-binding verification for a single HTTP request."""
+    """Full RFC 9421 + holder-binding verification for a single HTTP request.
+
+    Nonce replay protection is DB-atomic by default (voucher endpoints fail
+    closed on DB failure). Only the dedicated verification probe may opt into
+    the per-instance in-memory nonce cache during stateless-degraded operation.
+    """
     t = _now() if now is None else int(now)
     h = {str(k).lower(): str(v).strip() for k, v in headers.items()}
     fail = lambda reason: {"valid": False, "reason": reason, "agent_id": "", "jkt": "", "payload": {}}
@@ -730,7 +737,15 @@ def verify_rfc9421_request(
             except Exception:
                 pass
             return fail("nonce_replay")
-        raise
+        if allow_stateless_nonce_cache:
+            with _LOCK:
+                if nonce in _STATELESS_RFC9421_NONCES:
+                    return fail("nonce_replay")
+                if len(_STATELESS_RFC9421_NONCES) >= _STATELESS_NONCE_MAX:
+                    _STATELESS_RFC9421_NONCES.clear()
+                _STATELESS_RFC9421_NONCES.add(nonce)
+        else:
+            raise
 
     return {
         "valid": True, "reason": "", "agent_id": agent_id, "jkt": jkt,
