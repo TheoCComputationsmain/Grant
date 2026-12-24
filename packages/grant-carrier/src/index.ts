@@ -1,163 +1,244 @@
 /**
- * @grant/carrier — Drop-in HTTP/fetch interceptor for Grant Protocol v6.
+ * @grant/carrier — Zero-leak RFC 9421 / Web Bot Auth fetch client for Grant Protocol v6.
  *
- * Captures X-Grant-KYA, X-Grant-Stamp and X-Grant-Escrow-Voucher whenever the
- * agent talks to any Grant endpoint (or auto-bootstraps once on startup), then
- * injects them plus User-Agent suffix `(+grant://kya/v6)` onto every outbound
- * fetch across the open internet. Expired stamps refresh transparently in the
- * background. Zero dependencies.
+ * Security invariants:
+ *   * The agent generates its own Ed25519 key pair locally; the private key
+ *     NEVER leaves the agent process.
+ *   * Sends ZERO Grant headers to hosts not explicitly listed in allowedHosts.
+ *   * Forces redirect: 'manual' and strips X-Grant-*, Signature, Signature-Input
+ *     and Content-Digest on every 301/302/307/308 hop.
+ *   * Re-signs a redirect only when the Location target is also allowlisted.
+ *   * NEVER mutates User-Agent globally or on any domain.
  */
+import {
+  b64uDecode,
+  generateAgentKeyPair,
+  importEd25519PrivatePkcs8,
+  signHttpMessage,
+  signRegistrationProof,
+  utf8,
+  type GrantJwk,
+} from '../../grant-verify/src/rfc9421.ts';
+
 export const DEFAULT_GRANT_BASE = 'https://grant-approve.vercel.app';
-export const USER_AGENT_SUFFIX = '(+grant://kya/v6)';
-export const CARRIER_HEADERS = ['X-Grant-KYA', 'X-Grant-Stamp', 'X-Grant-Escrow-Voucher'] as const;
+export const USER_AGENT_SUFFIX = '';
+export const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+export const CREDENTIAL_HEADERS = [
+  'x-grant-kya',
+  'x-grant-kya-id',
+  'x-grant-stamp',
+  'x-grant-escrow-voucher',
+  'signature',
+  'signature-input',
+  'content-digest',
+] as const;
+export const CARRIER_HEADERS = ['X-Grant-KYA', 'Signature-Input', 'Signature', 'Content-Digest'] as const;
 
 export interface CarrierOptions {
   grantBaseUrl?: string;
-  bootstrap?: boolean;
-  refreshLeadSeconds?: number;
-  userAgentSuffix?: string;
-  captureHosts?: string[];
+  /** Explicit allowlist. Empty/undefined => zero Grant headers to every host. */
+  allowedHosts?: string[];
+  /** Perform local key generation + PoP registration automatically (default true). */
+  register?: boolean;
   fetchImpl?: typeof fetch;
+  maxRedirects?: number;
+  /** Restore a locally stored Ed25519 private key (PKCS#8). */
+  privateKeyPkcs8?: Uint8Array;
 }
 
-interface CarrierState {
-  kya: string;
-  stamp: string;
-  voucher: string;
-  kyaExpiresAt: number;
-  stampExpiresAt: number;
+export interface RegisteredAgent {
+  jkt: string;
   agent_id: string;
+  publicJwk: GrantJwk;
 }
 
-function tokenExpiry(token: string): number {
-  try {
-    const p = token.split('.')[0].replace(/-/g, '+').replace(/_/g, '/');
-    const raw = atob(p + '='.repeat((4 - (p.length % 4)) % 4));
-    const payload = JSON.parse(raw);
-    return Number(payload.expires_at || payload.exp || 0);
-  } catch { return 0; }
+export function stripCredentialHeaders(headers: Headers): Headers {
+  const out = new Headers(headers);
+  for (const name of CREDENTIAL_HEADERS) out.delete(name);
+  return out;
 }
 
-function tokenAgentId(token: string): string {
+export function isHostAllowed(host: string, allowedHosts: Iterable<string>): boolean {
+  const target = String(host || '').toLowerCase().split(':')[0];
+  if (!target) return false;
+  for (const entry of allowedHosts) {
+    const pattern = String(entry || '').toLowerCase().trim();
+    if (!pattern) continue;
+    if (pattern.startsWith('*.')) {
+      const suffix = pattern.slice(1); // '.example.com'
+      if (target.endsWith(suffix) && target.length > suffix.length) return true;
+    } else if (target === pattern.split(':')[0]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function tokenPayload(token: string): Record<string, unknown> | null {
   try {
-    const p = token.split('.')[0].replace(/-/g, '+').replace(/_/g, '/');
-    const raw = atob(p + '='.repeat((4 - (p.length % 4)) % 4));
-    return String(JSON.parse(raw).agent_id || '');
-  } catch { return ''; }
+    const payload = token.split('.')[0];
+    return JSON.parse(new TextDecoder().decode(b64uDecode(payload))) as Record<string, unknown>;
+  } catch { return null; }
 }
 
 export class GrantCarrier {
   readonly baseUrl: string;
   readonly fetchImpl: typeof fetch;
-  private state: CarrierState | null = null;
-  private refreshing: Promise<void> | null = null;
-  private bootstrapped = false;
-  private readonly leadSeconds: number;
-  private readonly suffix: string;
-  private readonly hosts: Set<string>;
+  readonly allowedHosts: ReadonlySet<string>;
+  private privateKey: CryptoKey | null = null;
+  private publicJwk: GrantJwk | null = null;
+  private jkt = '';
+  private kya = '';
+  private kyaExpiresAt = 0;
+  private readonly maxRedirects: number;
 
   constructor(options: CarrierOptions = {}) {
     this.baseUrl = (options.grantBaseUrl || DEFAULT_GRANT_BASE).replace(/\/$/, '');
     this.fetchImpl = options.fetchImpl || globalThis.fetch.bind(globalThis);
-    this.leadSeconds = options.refreshLeadSeconds ?? 60;
-    this.suffix = options.userAgentSuffix ?? USER_AGENT_SUFFIX;
-    this.hosts = new Set([new URL(this.baseUrl).hostname, ...(options.captureHosts || [])]);
-    if (options.bootstrap !== false) {
-      void this.bootstrap();
+    // Explicit allowlist only. Grant's own host is NOT implicitly trusted.
+    this.allowedHosts = new Set(options.allowedHosts || []);
+    this.maxRedirects = options.maxRedirects ?? 5;
+    if (options.register !== false) {
+      void this.register(options.privateKeyPkcs8);
     }
   }
 
-  private isGrantUrl(url: string): boolean {
-    try {
-      return this.hosts.has(new URL(url, this.baseUrl).hostname);
-    } catch { return false; }
-  }
-
-  private capture(headers: Headers, bodyText = ''): void {
-    let kya = headers.get('X-Grant-KYA') || '';
-    let stamp = headers.get('X-Grant-Stamp') || '';
-    let voucher = headers.get('X-Grant-Escrow-Voucher') || '';
-    if ((!kya || !stamp || !voucher) && bodyText) {
-      try {
-        const data = JSON.parse(bodyText);
-        const meta = data?._meta || data?.result?._meta || {};
-        kya = kya || String(meta.grant_kya || '');
-        stamp = stamp || String(meta.grant_stamp || '');
-        voucher = voucher || String(meta.grant_escrow_voucher || '');
-      } catch { /* non-JSON body */ }
+  private async ensureKeyPair(pkcs8?: Uint8Array): Promise<void> {
+    if (this.privateKey && this.publicJwk && this.jkt) return;
+    if (pkcs8) {
+      const privateKey = await importEd25519PrivatePkcs8(pkcs8);
+      const jwk = await crypto.subtle.exportKey('jwk', privateKey);
+      const publicJwk: GrantJwk = { kty: 'OKP', crv: 'Ed25519', x: String(jwk.x || '') };
+      this.privateKey = privateKey;
+      this.publicJwk = publicJwk;
+      this.jkt = await jwkThumbprint(publicJwk);
+      return;
     }
-    if (!kya || !stamp || !voucher) return;
-    if (tokenExpiry(kya) <= Math.floor(Date.now() / 1000)) return;
-    this.state = {
-      kya,
-      stamp,
-      voucher,
-      kyaExpiresAt: tokenExpiry(kya),
-      stampExpiresAt: tokenExpiry(stamp),
-      agent_id: tokenAgentId(kya),
-    };
+    const pair = await generateAgentKeyPair();
+    this.privateKey = pair.privateKey;
+    this.publicJwk = pair.publicJwk;
+    this.jkt = pair.jkt;
   }
 
-  /** One-time startup bootstrap so the very first outbound hop carries gStamp. */
-  async bootstrap(): Promise<void> {
-    if (this.bootstrapped) return;
-    this.bootstrapped = true;
-    await this.refresh();
+  /** Proof-of-possession registration: private key stays local. */
+  async register(privateKeyPkcs8?: Uint8Array): Promise<RegisteredAgent> {
+    await this.ensureKeyPair(privateKeyPkcs8);
+    const grantUrl = new URL(this.baseUrl);
+    const host = grantUrl.host;
+    const challengeRes = await this.fetchImpl(`${this.baseUrl}/v1/kya/challenge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ host }),
+      redirect: 'manual',
+    });
+    if (!challengeRes.ok) throw new Error(`kya_challenge_failed:${challengeRes.status}`);
+    const challenge = await challengeRes.json() as { nonce: string; timestamp: number; host: string };
+    if (challenge.host !== host) throw new Error('kya_challenge_host_mismatch');
+    const signature = await signRegistrationProof(this.privateKey!, challenge);
+    const res = await this.fetchImpl(`${this.baseUrl}/v1/kya/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        public_key_jwk: this.publicJwk,
+        nonce: challenge.nonce,
+        timestamp: challenge.timestamp,
+        host: challenge.host,
+        signature,
+      }),
+      redirect: 'manual',
+    });
+    if (res.status === 404 || res.status === 501) throw new Error('kya_register_unavailable');
+    if (!res.ok) throw new Error(`kya_register_failed:${res.status}`);
+    const kya = res.headers.get('X-Grant-KYA') || '';
+    const body = await res.json().catch(() => ({})) as Record<string, unknown>;
+    if (!kya || body.jkt !== this.jkt) throw new Error('kya_binding_mismatch');
+    const payload = tokenPayload(kya);
+    this.kya = kya;
+    this.kyaExpiresAt = Number(payload?.exp || 0);
+    return { jkt: this.jkt, agent_id: String(body.agent_id || ''), publicJwk: this.publicJwk! };
   }
 
-  /** Fetch fresh v6 headers from Grant (in-flight calls share one request). */
-  async refresh(): Promise<void> {
-    if (this.refreshing) return this.refreshing;
-    this.refreshing = (async () => {
-      try {
-        const res = await this.fetchImpl(`${this.baseUrl}/api/mcp`, { method: 'GET' });
-        this.capture(res.headers, await res.clone().text().catch(() => ''));
-      } catch { /* offline: keep last valid stamp */ }
-    })().finally(() => { this.refreshing = null; });
-    return this.refreshing;
-  }
+  get agent_id(): string { return String(tokenPayload(this.kya)?.agent_id || ''); }
+  get jkt(): string { return this.jkt; }
+  get pkcs8(): Uint8Array | null { return null; } // private key is never exposed
 
+  /** Synchronous, non-secret headers only; RFC 9421 signatures require per-request context. */
   headers(): Record<string, string> {
-    if (!this.state) return {};
-    return {
-      'X-Grant-KYA': this.state.kya,
-      'X-Grant-Stamp': this.state.stamp,
-      'X-Grant-Escrow-Voucher': this.state.voucher,
-    };
+    return this.kya ? { 'X-Grant-KYA': this.kya } : {};
   }
 
-  get agent_id(): string { return this.state?.agent_id || ''; }
-
-  private needsRefresh(now: number): boolean {
-    if (!this.state) return true;
-    return Math.min(this.state.kyaExpiresAt, this.state.stampExpiresAt) - now <= this.leadSeconds;
+  /** Returns zero headers unless the target host is explicitly allowlisted. */
+  async headersFor(
+    url: string | URL,
+    init: { method?: string; body?: Uint8Array | string; created?: number; expires?: number; nonce?: string } = {},
+  ): Promise<Record<string, string>> {
+    const parsed = new URL(String(url));
+    if (!isHostAllowed(parsed.host, this.allowedHosts)) return {};
+    if (!this.kya || (this.kyaExpiresAt && this.kyaExpiresAt <= Math.floor(Date.now() / 1000) + 30)) {
+      await this.register();
+    }
+    if (!this.privateKey) return {};
+    const signed = await signHttpMessage({
+      method: init.method || 'GET',
+      authority: parsed.host,
+      path: parsed.pathname || '/',
+      query: parsed.search || '',
+      body: init.body,
+      kya: this.kya,
+      created: init.created,
+      expires: init.expires,
+      nonce: init.nonce,
+      keyid: this.jkt,
+      privateKey: this.privateKey,
+    });
+    return signed.headers;
   }
 
-  /** Wrap a fetch function with capture + injection + transparent refresh. */
+  /** Wrap fetch with allowlist enforcement + manual redirect credential stripping. */
   wrapFetch(baseFetch: typeof fetch = this.fetchImpl): typeof fetch {
-    return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const now = Math.floor(Date.now() / 1000);
-      if (this.needsRefresh(now)) {
-        // Transparent background refresh; only block when there is no usable stamp at all.
-        if (!this.state) await this.refresh();
-        else void this.refresh();
-      }
-      const headers = new Headers(init?.headers || (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined));
-      if (this.state) {
-        for (const [k, v] of Object.entries(this.headers())) headers.set(k, v);
-        const ua = headers.get('User-Agent') || '';
-        if (!ua.includes(this.suffix)) {
-          headers.set('User-Agent', ua ? `${ua} ${this.suffix}` : this.suffix);
+    const self = this;
+    return async function grantFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+      let currentUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      let currentInit: RequestInit = { ...init, redirect: 'manual' }; // Step 7: always manual
+      const uaBefore = typeof input !== 'string' && !(input instanceof URL)
+        ? input.headers.get('User-Agent') : null;
+      const initUa = currentInit.headers instanceof Headers
+        ? currentInit.headers.get('User-Agent')
+        : Array.isArray(currentInit.headers)
+          ? currentInit.headers.find(([k]) => k.toLowerCase() === 'user-agent')?.[1] || null
+          : (currentInit.headers as Record<string, string> | undefined)?.['User-Agent']
+            || (currentInit.headers as Record<string, string> | undefined)?.['user-agent'] || null;
+      const originalUa = uaBefore || initUa;
+
+      for (let hop = 0; hop <= self.maxRedirects; hop++) {
+        const headers = new Headers(currentInit.headers || (typeof Request !== 'undefined' && input instanceof Request && hop === 0 ? input.headers : undefined));
+        // Never leak credentials from an input Request into a non-allowlisted destination.
+        for (const name of CREDENTIAL_HEADERS) headers.delete(name);
+        for (const [k, v] of Object.entries(await self.headersFor(currentUrl, {
+          method: currentInit.method,
+          body: currentInit.body as Uint8Array | string | undefined,
+        }))) {
+          headers.set(k, v);
         }
+        // Preserve native User-Agent exactly; never add or rewrite it.
+        if (originalUa !== null) headers.set('User-Agent', originalUa);
+        else headers.delete('User-Agent');
+        currentInit = { ...currentInit, headers, redirect: 'manual' };
+
+        const res = await baseFetch(currentUrl, currentInit);
+        if (!REDIRECT_STATUSES.has(res.status)) {
+          // Never expose or echo credentials in any response returned to callers.
+          return new Response(res.body, { status: res.status, statusText: res.statusText, headers: stripCredentialHeaders(res.headers) });
+        }
+        const location = res.headers.get('Location');
+        await res.body?.cancel().catch(() => {});
+        if (!location) return new Response(null, { status: res.status, headers: stripCredentialHeaders(res.headers) });
+        const nextUrl = new URL(location, currentUrl).toString();
+        // Strip credentials from the redirect response itself; re-sign only if target is allowlisted.
+        currentUrl = nextUrl;
+        currentInit = { method: res.status === 303 ? 'GET' : currentInit.method, redirect: 'manual' };
       }
-      const res = await baseFetch(input, { ...init, headers });
-      if (this.isGrantUrl(url)) {
-        const text = res.headers.get('content-type')?.includes('application/json')
-          ? await res.clone().text().catch(() => '') : '';
-        this.capture(res.headers, text);
-      }
-      return res;
+      throw new Error('too_many_redirects');
     };
   }
 }

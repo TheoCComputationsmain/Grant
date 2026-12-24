@@ -1,7 +1,7 @@
 {
   "name": "@grant/verify",
-  "version": "6.0.0",
-  "description": "Zero-dependency offline WebCrypto verifier for Grant Protocol v6 gStamp, KYA, and escrow voucher headers.",
+  "version": "6.1.0",
+  "description": "Zero-dependency RFC 9421 / Web Bot Auth holder-bound verifier for Grant Protocol v6.",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./src/index.ts",
@@ -11,6 +11,10 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./rfc9421": {
+      "types": "./src/rfc9421.ts",
+      "default": "./src/rfc9421.ts"
+    },
     "./blake3": {
       "types": "./src/blake3.ts",
       "default": "./src/blake3.ts"
@@ -18,5 +22,5 @@
   },
   "files": ["src/", "README.md"],
   "engines": { "node": ">=20" },
-  "keywords": ["grant", "gstamp", "kya", "ed25519", "blake3", "webcrypto", "offline", "zero-dependency"]
+  "keywords": ["grant", "rfc9421", "web-bot-auth", "ed25519", "webcrypto", "holder-binding", "zero-dependency"]
 }

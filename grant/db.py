@@ -313,7 +313,8 @@ def connection():
                 raise DBUnavailable(f"database unavailable: {type(exc).__name__}") from exc
             raise
     SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(SQLITE_PATH), timeout=10)
+    sqlite_timeout = max(0.05, min(30.0, float(os.environ.get("GRANT_SQLITE_TIMEOUT_SECONDS", "10") or "10")))
+    conn = sqlite3.connect(str(SQLITE_PATH), timeout=sqlite_timeout)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -325,8 +326,14 @@ def transaction() -> Iterator[Any]:
         try:
             yield conn
             conn.commit()
-        except Exception:
+        except DBUnavailable:
             conn.rollback()
+            raise
+        except Exception as exc:
+            conn.rollback()
+            if is_db_down_error(exc) or isinstance(exc, (OSError, TimeoutError)):
+                mark_db_failure(exc)
+                raise DBUnavailable(f"database unavailable: {type(exc).__name__}") from exc
             raise
         finally:
             conn.close()
@@ -335,8 +342,18 @@ def transaction() -> Iterator[Any]:
         try:
             yield conn
             conn.commit()
-        except Exception:
+        except DBUnavailable:
             conn.rollback()
+            raise
+        except Exception as exc:
+            conn.rollback()
+            msg = str(exc).lower()
+            if isinstance(exc, sqlite3.OperationalError) and any(s in msg for s in ("locked", "busy", "unable to open", "readonly", "disk i/o")):
+                mark_db_failure(exc)
+                raise DBUnavailable(f"database unavailable: {type(exc).__name__}") from exc
+            if isinstance(exc, (OSError, TimeoutError)):
+                mark_db_failure(exc)
+                raise DBUnavailable(f"database unavailable: {type(exc).__name__}") from exc
             raise
 
 

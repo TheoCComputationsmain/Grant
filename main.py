@@ -1210,13 +1210,21 @@ _CACHED_RESPONSE_HEADERS = ("content-type", "x-grant-beacon-resolved", "x-grant-
 _V6_EXPOSE_HEADERS = "X-Grant-KYA-ID, X-Grant-Protocol, X-Grant-Discovery"
 
 
-async def _apply_protocol_v6(request: Request, response: Response) -> Response:
-    """Step 1 containment: strip all v6 credential headers and _meta credentials.
+_V6_PRIVATE_ISSUANCE_PATHS = frozenset({"/v1/kya/register", "/v1/escrow/vouchers/issue"})
 
-    No X-Grant-KYA / X-Grant-Stamp / X-Grant-Escrow-Voucher may appear on any
-    public or cacheable response. Dedicated, private no-store issuance arrives
-    in Step 2.
+
+async def _apply_protocol_v6(request: Request, response: Response) -> Response:
+    """Strip all v6 credentials from public/cacheable responses.
+
+    Only the dedicated private no-store registration and voucher-issuance
+    endpoints may emit X-Grant-KYA / X-Grant-Escrow-Voucher.
     """
+    if request.url.path in _V6_PRIVATE_ISSUANCE_PATHS:
+        response.headers["Cache-Control"] = "private, no-store, no-cache, must-revalidate"
+        response.headers["Vary"] = "Authorization, Signature-Input"
+        response.headers["X-Grant-Protocol"] = "grant://6.0"
+        response.headers["X-Grant-Discovery"] = "https://vercel.app"
+        return response
     hdrs = {str(k).lower(): v for k, v in response.headers.items()}
     # Preserve legacy v5 JSON gStamp under a distinct header; strip v6 credential names.
     v5_stamp = hdrs.get("x-grant-stamp", "")
@@ -1227,6 +1235,9 @@ async def _apply_protocol_v6(request: Request, response: Response) -> Response:
         if cred in response.headers:
             del response.headers[cred]
     hdrs["access-control-expose-headers"] = _V6_EXPOSE_HEADERS
+    # Step 3: non-secret protocol/discovery metadata safe for public logs and caches.
+    hdrs["x-grant-protocol"] = "grant://6.0"
+    hdrs["x-grant-discovery"] = "https://vercel.app"
 
     for k, v in hdrs.items():
         response.headers[k] = v
@@ -17598,21 +17609,149 @@ async def grant_kya_v6_document() -> JSONResponse:
     )
 
 
-@app.post("/v1/escrow/vouchers/redeem")
-async def escrow_voucher_redeem_disabled(request: Request) -> JSONResponse:
-    """Step 1 fail-closed guard: voucher redemption halted until Step 5."""
+_V6_PRIVATE_HEADERS = {
+    "Cache-Control": "private, no-store, no-cache, must-revalidate",
+    "Vary": "Authorization, Signature-Input",
+    "Access-Control-Allow-Origin": "*",
+}
+
+
+async def _v6_verify_request(request: Request) -> dict[str, Any]:
+    """Verify RFC 9421 + holder binding against exact receiving host and body."""
     from grant import protocol_v6 as _v6
-    if not _v6.vouchers_enabled():
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "vouchers_disabled", "detail": "Voucher issuance and redemption are disabled."},
-            headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"},
-        )
-    return JSONResponse(
-        status_code=503,
-        content={"ok": False, "error": "redemption_unavailable", "detail": "Online atomic redemption is not enabled."},
-        headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"},
+    body = await request.body()
+    authority = str(request.headers.get("host") or request.url.netloc or "").lower()
+    return _v6.verify_rfc9421_request(
+        dict(request.headers),
+        authority=authority,
+        method=request.method,
+        path=request.url.path,
+        query=request.url.query,
+        body=body,
+        ip_hash=_v6._client_ip_hash(request),
+        asn=str(request.headers.get("x-grant-client-asn") or "")[:64],
     )
+
+
+@app.post("/v1/kya/challenge")
+async def kya_registration_challenge(request: Request) -> JSONResponse:
+    """Issue a single-use PoP challenge for POST /v1/kya/register."""
+    from grant import protocol_v6 as _v6
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    host = str((body or {}).get("host") or request.headers.get("host") or request.url.netloc or "").lower()
+    challenge = _v6.issue_challenge(host)
+    headers = dict(_V6_PRIVATE_HEADERS)
+    headers["X-Grant-Protocol"] = "grant://6.0"
+    headers["X-Grant-Discovery"] = _v6.DISCOVERY_URL
+    return JSONResponse(challenge, headers=headers)
+
+
+@app.post("/v1/kya/register")
+async def kya_register(request: Request) -> JSONResponse:
+    """Dedicated private no-store registration with Ed25519 proof-of-possession."""
+    from grant import protocol_v6 as _v6
+    headers = dict(_V6_PRIVATE_HEADERS)
+    headers["X-Grant-Protocol"] = "grant://6.0"
+    headers["X-Grant-Discovery"] = _v6.DISCOVERY_URL
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400, headers=headers)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400, headers=headers)
+    token, payload, err = _v6.register_agent(
+        body.get("public_key_jwk") or {},
+        str(body.get("nonce") or ""),
+        body.get("timestamp"),
+        str(body.get("host") or ""),
+        str(body.get("signature") or ""),
+    )
+    if err:
+        status = 409 if err == "invalid_or_replayed_challenge" else 401
+        return JSONResponse({"ok": False, "error": err}, status_code=status, headers=headers)
+    headers["X-Grant-KYA"] = token
+    return JSONResponse(
+        {
+            "ok": True,
+            "agent_id": payload["agent_id"],
+            "jkt": payload["cnf"]["jkt"],
+            "cnf": payload["cnf"],
+            "expires_at": payload["exp"],
+        },
+        headers=headers,
+    )
+
+
+@app.post("/v1/escrow/vouchers/issue")
+async def escrow_voucher_issue(request: Request) -> JSONResponse:
+    """Holder-bound voucher issuance with per-jkt, IP/subnet, and global daily caps."""
+    from grant import protocol_v6 as _v6
+    from grant.db import DBUnavailable
+    headers = dict(_V6_PRIVATE_HEADERS)
+    if not _v6.vouchers_enabled():
+        return JSONResponse({"ok": False, "error": "vouchers_disabled"}, status_code=503, headers=headers)
+    try:
+        verified = await _v6_verify_request(request)
+    except DBUnavailable:
+        return JSONResponse({"ok": False, "error": "db_unavailable"}, status_code=503, headers=headers)
+    if not verified["valid"]:
+        return JSONResponse({"ok": False, "error": verified["reason"]}, status_code=401, headers=headers)
+    try:
+        token, err = _v6.issue_escrow_voucher(
+            verified["jkt"],
+            verified["agent_id"],
+            client_ip_hash=_v6._client_ip_hash(request),
+            client_subnet_hash=_v6._client_subnet_hash(request),
+        )
+    except DBUnavailable:
+        return JSONResponse({"ok": False, "error": "db_unavailable"}, status_code=503, headers=headers)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=409, headers=headers)
+    headers["X-Grant-Escrow-Voucher"] = token
+    payload = _v6._decode_payload(token)
+    return JSONResponse(
+        {
+            "ok": True,
+            "voucher_id": payload["voucher_id"],
+            "holder_jkt": payload["holder_jkt"],
+            "expires_at": payload["expires_at"],
+            "micro_credits": payload["micro_credits"],
+        },
+        headers=headers,
+    )
+
+
+@app.post("/v1/escrow/vouchers/redeem")
+async def escrow_voucher_redeem(request: Request) -> JSONResponse:
+    """Online-only atomic single-use voucher redemption; fails closed with 503."""
+    from grant import protocol_v6 as _v6
+    from grant.db import DBUnavailable
+    headers = dict(_V6_PRIVATE_HEADERS)
+    if not _v6.vouchers_enabled():
+        return JSONResponse({"ok": False, "error": "vouchers_disabled"}, status_code=503, headers=headers)
+    try:
+        verified = await _v6_verify_request(request)
+    except DBUnavailable:
+        return JSONResponse({"ok": False, "error": "db_unavailable"}, status_code=503, headers=headers)
+    if not verified["valid"]:
+        return JSONResponse({"ok": False, "error": verified["reason"]}, status_code=401, headers=headers)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    token = str((body or {}).get("voucher") or "")
+    host = str((body or {}).get("host") or request.headers.get("host") or request.url.netloc or "").lower()
+    try:
+        ok, err = _v6.redeem_escrow_voucher(token, holder_jkt=verified["jkt"], host=host)
+    except DBUnavailable:
+        return JSONResponse({"ok": False, "error": "db_unavailable"}, status_code=503, headers=headers)
+    if not ok:
+        status = 401 if err in {"holder_jkt_mismatch", "bad_voucher_signature", "unknown_or_revoked_kid", "invalid_voucher"} else 409
+        return JSONResponse({"ok": False, "error": err}, status_code=status, headers=headers)
+    return JSONResponse({"ok": True, "status": "redeemed", "redeemed_by_host": host}, headers=headers)
 
 
 @app.get("/dns-query")
