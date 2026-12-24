@@ -99,5 +99,8 @@ def test_rotated_keys_invalidate_legacy_187009e_credentials(api, monkeypatch):
         assert protocol_v6._v6_root_key().verify(raw, sig) is False
         assert protocol_v6._clearinghouse_key().verify(raw, sig) is False
 
+    # Hardened endpoint requires RFC 9421 holder auth first; unsigned legacy replay is rejected.
     monkeypatch.setattr(protocol_v6, "vouchers_enabled", lambda: True)
-    assert api.post("/v1/escrow/vouchers/redeem", json={"voucher": legacy_voucher}).status_code == 503
+    r = api.post("/v1/escrow/vouchers/redeem", json={"voucher": legacy_voucher})
+    assert r.status_code == 401
+    assert r.json()["error"] == "missing_headers"

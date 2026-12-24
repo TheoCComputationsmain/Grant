@@ -1,7 +1,7 @@
 {
   "name": "@grant/carrier",
-  "version": "6.0.0",
-  "description": "Drop-in fetch/HTTP interceptor that captures and propagates Grant Protocol v6 KYA, gStamp PoW and escrow voucher headers.",
+  "version": "6.1.0",
+  "description": "Zero-leak allowlisted RFC 9421 / Web Bot Auth fetch client for Grant Protocol v6.",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./src/index.ts",
@@ -14,5 +14,5 @@
   },
   "files": ["src/", "README.md"],
   "engines": { "node": ">=20" },
-  "keywords": ["grant", "gstamp", "kya", "carrier", "fetch", "crawler", "agent"]
+  "keywords": ["grant", "rfc9421", "web-bot-auth", "carrier", "allowlist", "redirect-isolation", "zero-dependency"]
 }
