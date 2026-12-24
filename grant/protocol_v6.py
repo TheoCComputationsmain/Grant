@@ -715,8 +715,8 @@ def verify_rfc9421_request(
         return fail("bad_signature")
 
     # Single-use nonce cache (DB-backed, atomic across serverless instances).
-    ensure_schema()
     try:
+        ensure_schema()
         with db.transaction() as conn:
             conn.execute(
                 "INSERT INTO grant_v6_nonces (nonce, ip_hash, asn, agent_id, expires_at) VALUES (?, ?, ?, ?, ?)",

@@ -202,7 +202,6 @@ def test_stateless_degraded_challenge_and_pop_when_db_unavailable(monkeypatch):
         raise db.DBUnavailable("simulated outage")
 
     monkeypatch.setattr(protocol_v6.db, "transaction", down)
-    monkeypatch.setattr(protocol_v6, "ensure_schema", lambda *a, **k: None)
     ch = protocol_v6.issue_challenge("testserver")
     assert ch["nonce"].startswith(protocol_v6._STATELESS_CHALLENGE_PREFIX)
     priv = _seed_key(os.urandom(32))
