@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -55,6 +56,10 @@ _LOCK = threading.Lock()
 _V6_ROOT_KEY: beacon._KeyPair | None = None
 _CLEARINGHOUSE_KEY: beacon._KeyPair | None = None
 _INVALID_SIG_EVENTS: list[float] = []
+# Degraded-mode (DB unavailable) stateless single-use PoP challenges.
+_STATELESS_CHALLENGE_PREFIX = "sgv6."
+_STATELESS_NONCES: set[str] = set()
+_STATELESS_NONCE_MAX = 50000
 
 _SCHEMA_SQL = (
     """CREATE TABLE IF NOT EXISTS grant_v6_challenges (
@@ -336,31 +341,85 @@ def jwk_thumbprint(jwk: Mapping[str, Any]) -> str:
     return _b64u(hashlib.sha256(canonical).digest())
 
 
+def _stateless_challenge_mac(nonce: str, timestamp: int, expires_at: int, host: str) -> str:
+    """HMAC over degraded-mode challenge fields, keyed by the server signing seed."""
+    key = hashlib.sha256(b"grant-v6-stateless-challenge:" + beacon._signing_seed()).digest()
+    msg = _canon({"nonce": nonce, "timestamp": int(timestamp), "expires_at": int(expires_at), "host": str(host)})
+    return _b64u(hmac.new(key, msg, hashlib.sha256).digest())
+
+
+def _issue_stateless_challenge(host: str, t: int) -> dict[str, Any]:
+    """Private no-store challenge fallback when the durable store is unavailable."""
+    token = _b64u(secrets.token_bytes(16))
+    expires_at = t + CHALLENGE_TTL_SECONDS
+    mac = _stateless_challenge_mac(token, t, expires_at, host)
+    nonce = f"{_STATELESS_CHALLENGE_PREFIX}{token}.{t}.{expires_at}.{mac}"
+    return {"nonce": nonce, "timestamp": t, "host": str(host), "expires_at": expires_at}
+
+
+def _consume_stateless_challenge(nonce: str, host: str, t: int) -> tuple[bool, str]:
+    """Verify and consume a degraded-mode challenge in a bounded in-memory set."""
+    parts = str(nonce or "").split(".")
+    if len(parts) != 5 or parts[0] != _STATELESS_CHALLENGE_PREFIX.rstrip("."):
+        return False, "invalid_or_replayed_challenge"
+    _, token, ts_raw, exp_raw, mac = parts
+    try:
+        timestamp, expires_at = int(ts_raw), int(exp_raw)
+    except ValueError:
+        return False, "invalid_or_replayed_challenge"
+    if expires_at <= t or timestamp > t + ALLOWED_CLOCK_SKEW_SECONDS:
+        return False, "challenge_expired"
+    expected = _stateless_challenge_mac(token, timestamp, expires_at, host)
+    if not hmac.compare_digest(mac, expected):
+        return False, "invalid_or_replayed_challenge"
+    with _LOCK:
+        if nonce in _STATELESS_NONCES:
+            return False, "invalid_or_replayed_challenge"
+        if len(_STATELESS_NONCES) >= _STATELESS_NONCE_MAX:
+            _STATELESS_NONCES.clear()
+        _STATELESS_NONCES.add(nonce)
+    return True, ""
+
+
 def issue_challenge(host: str, *, now: int | None = None) -> dict[str, Any]:
-    """Single-use registration challenge; returned only from private no-store endpoint."""
-    ensure_schema()
+    """Single-use registration challenge; returned only from private no-store endpoint.
+
+    Uses the durable DB challenge table when available; falls back to a
+    Grant-root-keyed HMAC stateless single-use challenge in stateless-degraded
+    mode (e.g. Neon quota/circuit open). Voucher flows remain strictly DB-backed
+    and fail closed.
+    """
     t = _now() if now is None else int(now)
-    nonce = _b64u(secrets.token_bytes(16))
-    with db.transaction() as conn:
-        conn.execute(
-            "INSERT INTO grant_v6_challenges (nonce, host, issued_at, expires_at, consumed_at) VALUES (?, ?, ?, ?, NULL)",
-            (nonce, str(host), t, t + CHALLENGE_TTL_SECONDS),
-        )
-    return {"nonce": nonce, "timestamp": t, "host": str(host), "expires_at": t + CHALLENGE_TTL_SECONDS}
+    try:
+        ensure_schema()
+        nonce = _b64u(secrets.token_bytes(16))
+        with db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO grant_v6_challenges (nonce, host, issued_at, expires_at, consumed_at) VALUES (?, ?, ?, ?, NULL)",
+                (nonce, str(host), t, t + CHALLENGE_TTL_SECONDS),
+            )
+        return {"nonce": nonce, "timestamp": t, "host": str(host), "expires_at": t + CHALLENGE_TTL_SECONDS}
+    except Exception:
+        return _issue_stateless_challenge(str(host), t)
 
 
 def consume_challenge(nonce: str, host: str, *, now: int | None = None) -> tuple[bool, str]:
     """Atomically consume a single-use PoP challenge."""
-    ensure_schema()
     t = _now() if now is None else int(now)
-    with db.transaction() as conn:
-        row = conn.execute(
-            "UPDATE grant_v6_challenges SET consumed_at=? WHERE nonce=? AND host=? AND consumed_at IS NULL AND expires_at>? RETURNING *",
-            (t, nonce, host, t),
-        ).fetchone()
-    if row is None:
-        return False, "invalid_or_replayed_challenge"
-    return True, ""
+    if str(nonce or "").startswith(_STATELESS_CHALLENGE_PREFIX):
+        return _consume_stateless_challenge(nonce, host, t)
+    try:
+        ensure_schema()
+        with db.transaction() as conn:
+            row = conn.execute(
+                "UPDATE grant_v6_challenges SET consumed_at=? WHERE nonce=? AND host=? AND consumed_at IS NULL AND expires_at>? RETURNING *",
+                (t, nonce, host, t),
+            ).fetchone()
+        if row is None:
+            return False, "invalid_or_replayed_challenge"
+        return True, ""
+    except Exception:
+        return False, "db_unavailable"
 
 
 def register_agent(

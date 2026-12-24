@@ -178,3 +178,27 @@ def test_voucher_atomic_cas_and_caps(monkeypatch, tmp_path):
     for t in threads: t.join()
     assert sum(1 for ok, _ in results if ok) == 1
     assert sum(1 for ok, _ in results if not ok) == 19
+
+
+def test_stateless_degraded_challenge_and_pop_when_db_unavailable(monkeypatch):
+    """DB outage must not break challenge/PoP registration; vouchers stay fail-closed."""
+    def down(*args, **kwargs):
+        raise db.DBUnavailable("simulated outage")
+
+    monkeypatch.setattr(protocol_v6.db, "transaction", down)
+    monkeypatch.setattr(protocol_v6, "ensure_schema", lambda *a, **k: None)
+    ch = protocol_v6.issue_challenge("testserver")
+    assert ch["nonce"].startswith(protocol_v6._STATELESS_CHALLENGE_PREFIX)
+    priv = _seed_key(os.urandom(32))
+    jwk = _pub_jwk(priv)
+    proof = _canon({"nonce": ch["nonce"], "timestamp": ch["timestamp"], "host": ch["host"]})
+    sig = _b64u(priv.sign(proof))
+    token, payload, err = protocol_v6.register_agent(jwk, ch["nonce"], ch["timestamp"], ch["host"], sig)
+    assert err == "" and token and payload["cnf"]["jkt"] == _jkt(jwk)
+    # Replay rejected
+    _, _, err2 = protocol_v6.register_agent(jwk, ch["nonce"], ch["timestamp"], ch["host"], sig)
+    assert err2 == "invalid_or_replayed_challenge"
+    # Vouchers fail closed on DB outage
+    monkeypatch.setenv("VOUCHERS_ENABLED", "true")
+    with pytest.raises(db.DBUnavailable):
+        protocol_v6.issue_escrow_voucher("jkt", "grant://agent/x", client_ip_hash="ip", client_subnet_hash="sub")
