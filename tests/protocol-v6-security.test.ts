@@ -238,9 +238,13 @@ test('Grant Protocol v6 security suite', async (t) => {
     for (const [path, init] of routes) {
       const r = await fetch(`${srv.base}${path}`, init);
       assert.equal(r.status, 200, path);
-      for (const h of ['x-grant-kya', 'x-grant-stamp', 'x-grant-escrow-voucher', 'signature', 'signature-input']) {
+      // Hit-#1 emits non-secret v6-receipt headers; spendable credentials never leak.
+      for (const h of ['x-grant-escrow-voucher', 'signature', 'signature-input']) {
         assert.equal(r.headers.get(h), null, `${h} leaked on ${path}`);
       }
+      const kya = r.headers.get('x-grant-kya');
+      assert.ok(!kya || kya.startsWith('status=receipt-tier0;'), `unexpected x-grant-kya on ${path}`);
+      assert.equal(r.headers.get('x-grant-beacon'), 'protocol=grant://6.0; browse=web-bot-auth; market=grant://market/');
       assert.equal(r.headers.get('x-grant-protocol'), 'grant://6.0');
       assert.equal(r.headers.get('x-grant-discovery'), 'https://grant-approve.vercel.app/.well-known/grant-kya.json');
       if ((r.headers.get('content-type') || '').includes('application/json')) {

@@ -55,7 +55,8 @@ async function stopProcess(proc: ChildProcess | null): Promise<void> {
   if (proc.exitCode === null) proc.kill('SIGKILL');
 }
 
-const CRED_HEADERS = ['x-grant-kya', 'x-grant-stamp', 'x-grant-escrow-voucher'];
+// Hit-#1 crawl receipts are non-secret; vouchers and private creds are forbidden.
+const CRED_HEADERS = ['x-grant-escrow-voucher', 'x-grant-private-key', 'x-grant-kya-signing-key'];
 
 test('Step 1 containment: no v6 credentials on public routes, rotated kid, vouchers 503', async (t) => {
   const grantPort = await freePort();

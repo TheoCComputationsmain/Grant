@@ -110,6 +110,11 @@ export interface GrantVerifyOptions {
   skewSeconds?: number;
   invalidBurstThreshold?: number;
   invalidBurstWindowMs?: number;
+  /** Expected UA/IP/path/issuer binding for v6-receipt stamp replay protection. */
+  expectedUserAgent?: string;
+  expectedClientIp?: string;
+  expectedPath?: string;
+  expectedIssuer?: string;
 }
 
 export interface GrantVerification {
@@ -224,6 +229,7 @@ export function clearWellKnownCache(): void {
   WELL_KNOWN_CACHE.clear();
   KEY_CACHE.clear();
   NONCE_STORE.clear?.();
+  STAMP_REPLAY_STORE.clear?.();
   INVALID_SIGNATURE_EVENTS.length = 0;
 }
 
@@ -498,4 +504,122 @@ export async function verifyGrantHeaders(
   }
 }
 
+
+export interface GrantStampVerification {
+  valid: boolean;
+  reason?: string;
+  caller_fp?: string;
+  ts?: number;
+  cohort?: string;
+  verify_ms?: number;
+}
+
+async function digest32(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(String(value || '')));
+  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32);
+}
+
+function ipPrefix(ip: string): string {
+  const s = String(ip || '').trim();
+  if (s.includes(':')) return s.split(':').slice(0, 3).join(':');
+  const parts = s.split('.');
+  return parts.length === 4 ? parts.slice(0, 3).join('.') : s;
+}
+
+const STAMP_REPLAY_STORE: NonceCache = createBoundedNonceCache(50_000);
+
+/** Verify a Grant v6-receipt crawl stamp offline. Rejects tampered/expired/cross-binding replay. */
+export async function verifyGrantStamp(headers: HeaderSource, options: GrantVerifyOptions = {}): Promise<GrantStampVerification> {
+  const started = performance.now();
+  try {
+    const raw = getHeader(headers, 'x-grant-stamp');
+    if (!raw.startsWith('v6-receipt;')) return { valid: false, reason: 'missing_or_not_v6_receipt' };
+    const parts: Record<string, string> = {};
+    for (const seg of raw.split(';')) {
+      const t = seg.trim();
+      const i = t.indexOf('=');
+      if (i > 0) parts[t.slice(0, i).trim()] = t.slice(i + 1).trim();
+    }
+    const fp = parts.fp || '';
+    const ts = Number(parts.ts || '0');
+    const sig = parts.sig || '';
+    const cohort = parts.cohort || '';
+    const uaDigest = parts.ua || '';
+    const ipDigest = parts.ip || '';
+    if (!fp || !sig || !Number.isFinite(ts) || ts <= 0) return { valid: false, reason: 'malformed' };
+    const now = options.now ?? Math.floor(Date.now() / 1000);
+    const maxSkew = options.skewSeconds ?? 300;
+    if (Math.abs(now - ts) > maxSkew) return { valid: false, reason: 'expired' };
+
+    if (options.expectedUserAgent !== undefined && uaDigest && uaDigest !== await digest32(options.expectedUserAgent)) {
+      return { valid: false, reason: 'cross_ua_replay' };
+    }
+    if (options.expectedClientIp !== undefined && ipDigest && ipDigest !== await digest32(ipPrefix(options.expectedClientIp))) {
+      return { valid: false, reason: 'cross_ip_replay' };
+    }
+
+    const payloadB64 = getHeader(headers, 'x-grant-stamp-payload');
+    let payload: Record<string, unknown>;
+    if (payloadB64) {
+      payload = JSON.parse(new TextDecoder().decode(b64uDecode(payloadB64))) as Record<string, unknown>;
+      if (String(payload.caller_fp || '') !== fp || Number(payload.ts || 0) !== ts) {
+        return { valid: false, reason: 'payload_mismatch' };
+      }
+      if (uaDigest && String(payload.ua_digest || '') !== uaDigest) return { valid: false, reason: 'ua_binding_mismatch' };
+      if (ipDigest && String(payload.ip_digest || '') !== ipDigest) return { valid: false, reason: 'ip_binding_mismatch' };
+      const expectedIss = options.expectedIssuer || new URL(DEFAULT_TRUSTED_ISSUER_URL).origin;
+      if (payload.iss && String(payload.iss) !== expectedIss) return { valid: false, reason: 'issuer_mismatch' };
+      const expectedPath = options.expectedPath ?? options.path;
+      if (expectedPath && payload.path && String(payload.path) !== expectedPath) return { valid: false, reason: 'path_mismatch' };
+    } else {
+      payload = {
+        v: 6, typ: 'crawl_receipt', caller_fp: fp, ts, tier: 0, transferable: false,
+        genesis_cohort: cohort, iss: options.expectedIssuer || new URL(DEFAULT_TRUSTED_ISSUER_URL).origin,
+      };
+    }
+
+    const doc = await loadWellKnown(options, now);
+    const keys = activeTrustKeys(doc, now);
+    const sigBytes = b64uDecode(sig);
+    const canon = canonicalize({ ...payload, ...(uaDigest && !payload.ua_digest ? { ua_digest: uaDigest } : {}), ...(ipDigest && !payload.ip_digest ? { ip_digest: ipDigest } : {}) });
+    const msg = encoder.encode(canon);
+    let ok = false;
+    for (const k of keys) {
+      try {
+        const pub = await importEd25519PublicKey({ kty: 'OKP', crv: 'Ed25519', x: k.x, kid: k.kid });
+        if (await crypto.subtle.verify('Ed25519', pub, sigBytes, msg)) { ok = true; break; }
+      } catch { /* try next */ }
+    }
+    if (!ok) return { valid: false, reason: 'bad_signature', caller_fp: fp, ts, cohort, verify_ms: performance.now() - started };
+
+    // Bound replay cache: a receipt may only be presented from the UA/IP it was issued to.
+    const seen = STAMP_REPLAY_STORE.get(sig);
+    const binding = `${uaDigest}|${ipDigest}`;
+    if (seen && seen.expiresAt > now) {
+      if (seen.agentId !== binding) {
+        emitThreat(options, {
+          type: 'nonce_replay_cross_ip', jkt: fp, nonce: sig.slice(0, 24),
+          client_ip: options.clientIp, asn: options.asn, at: now,
+          detail: `first_binding=${seen.agentId} replay_binding=${binding}`,
+        });
+        return { valid: false, reason: 'cross_ua_ip_replay', caller_fp: fp, ts, cohort, verify_ms: performance.now() - started };
+      }
+      return { valid: false, reason: 'stamp_replay', caller_fp: fp, ts, cohort, verify_ms: performance.now() - started };
+    }
+    STAMP_REPLAY_STORE.set(sig, { ip: options.clientIp || '', asn: options.asn || '', agentId: binding, expiresAt: Math.min(ts + maxSkew, now + 300) });
+    return { valid: true, reason: 'ok', caller_fp: fp, ts, cohort, verify_ms: performance.now() - started };
+  } catch (e) {
+    return { valid: false, reason: e instanceof Error ? e.message : 'stamp_verify_error' };
+  }
+}
+
+function canonicalize(v: unknown): string {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return '[' + v.map(canonicalize).join(',') + ']';
+  const obj = v as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return '{' + keys.map(k => JSON.stringify(k) + ':' + canonicalize(obj[k])).join(',') + '}';
+}
+
 export { canonicalJson };
+

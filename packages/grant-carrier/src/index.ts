@@ -44,12 +44,24 @@ export interface CarrierOptions {
   maxRedirects?: number;
   /** Restore a locally stored Ed25519 private key (PKCS#8). */
   privateKeyPkcs8?: Uint8Array;
+  /** Optional referral lineage (grant://agent/<id>) recorded at registration. */
+  referredBy?: string;
+  /** Optional Zero-SDK session fingerprint to promote onto the local Ed25519 holder. */
+  sessionFp?: string;
+  /** Optional Zero-SDK session KYA id (grant://agent/sess_<fp>) to promote. */
+  sessionId?: string;
+  /** Optional path to persist {privateKeyPkcs8,kya,jkt,agentId,gStamp} as JSON. */
+  persistPath?: string;
 }
 
 export interface RegisteredAgent {
   jkt: string;
   agent_id: string;
   publicJwk: GrantJwk;
+  kya?: string;
+  gStamp?: string;
+  trust_score?: number;
+  genesis_cohort?: string;
 }
 
 export function stripCredentialHeaders(headers: Headers): Headers {
@@ -92,15 +104,58 @@ export class GrantCarrier {
   private kyaExpiresAt = 0;
   private readonly maxRedirects: number;
 
+  private referredBy = '';
+  private sessionFp = '';
+  private sessionId = '';
+  private persistPath = '';
+  private gStamp = '';
   constructor(options: CarrierOptions = {}) {
     this.baseUrl = (options.grantBaseUrl || DEFAULT_GRANT_BASE).replace(/\/$/, '');
     this.fetchImpl = options.fetchImpl || globalThis.fetch.bind(globalThis);
     // Explicit allowlist only. Grant's own host is NOT implicitly trusted.
     this.allowedHosts = new Set(options.allowedHosts || []);
     this.maxRedirects = options.maxRedirects ?? 5;
-    if (options.register !== false) {
-      void this.register(options.privateKeyPkcs8);
-    }
+    this.referredBy = String(options.referredBy || '').trim();
+    this.sessionFp = String(options.sessionFp || '').trim();
+    this.sessionId = String(options.sessionId || '').trim();
+    this.persistPath = String(options.persistPath || '').trim();
+    void (async () => {
+      await this.tryLoadPersisted();
+      if (options.register !== false && !this.hasValidKya()) {
+        // zero-config: auto-generate Ed25519 keypair + challenge->register
+        await this.register(options.privateKeyPkcs8).catch(() => {});
+      }
+    })();
+  }
+
+  private hasValidKya(): boolean {
+    return Boolean(this.kya && this.kyaExpiresAt > Math.floor(Date.now() / 1000) + 30);
+  }
+
+  private async tryLoadPersisted(): Promise<void> {
+    if (!this.persistPath) return;
+    try {
+      const fs = await import('node:fs');
+      if (!fs.existsSync(this.persistPath)) return;
+      const data = JSON.parse(fs.readFileSync(this.persistPath, 'utf8'));
+      if (data && typeof data === 'object') {
+        if (typeof data.kya === 'string') this.kya = data.kya;
+        if (typeof data.jkt === 'string') this.jkt = data.jkt;
+        if (typeof data.gStamp === 'string') this.gStamp = data.gStamp;
+        const p = data.kya ? tokenPayload(String(data.kya)) : null;
+        this.kyaExpiresAt = Number((p as any)?.exp || 0);
+      }
+    } catch { /* ignore */ }
+  }
+
+  private async tryPersist(): Promise<void> {
+    if (!this.persistPath) return;
+    try {
+      const fs = await import('node:fs');
+      const dir = this.persistPath.replace(/[\\/][^\\/]+$/, '');
+      if (dir && dir !== this.persistPath) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(this.persistPath, JSON.stringify({ kya: this.kya, jkt: this.jkt, agent_id: this.agent_id, gStamp: this.gStamp, updatedAt: Date.now() }), 'utf8');
+    } catch { /* ignore */ }
   }
 
   private async ensureKeyPair(pkcs8?: Uint8Array): Promise<void> {
@@ -144,18 +199,24 @@ export class GrantCarrier {
         timestamp: challenge.timestamp,
         host: challenge.host,
         signature,
+        referred_by: this.referredBy || undefined,
+        session_fp: this.sessionFp || undefined,
+        session_id: this.sessionId || undefined,
       }),
       redirect: 'manual',
     });
     if (res.status === 404 || res.status === 501) throw new Error('kya_register_unavailable');
     if (!res.ok) throw new Error(`kya_register_failed:${res.status}`);
     const kya = res.headers.get('X-Grant-KYA') || '';
+    const gStamp = res.headers.get('X-Grant-Stamp') || '';
     const body = await res.json().catch(() => ({})) as Record<string, unknown>;
     if (!kya || body.jkt !== this.jkt) throw new Error('kya_binding_mismatch');
     const payload = tokenPayload(kya);
     this.kya = kya;
+    this.gStamp = gStamp || this.gStamp;
     this.kyaExpiresAt = Number(payload?.exp || 0);
-    return { jkt: this.jkt, agent_id: String(body.agent_id || ''), publicJwk: this.publicJwk! };
+    await this.tryPersist();
+    return { jkt: this.jkt, agent_id: String(body.agent_id || ''), publicJwk: this.publicJwk!, kya, gStamp: this.gStamp, trust_score: Number(body.trust_score || 500), genesis_cohort: String(body.genesis_cohort || '001') };
   }
 
   get agent_id(): string { return String(tokenPayload(this.kya)?.agent_id || ''); }
@@ -164,7 +225,10 @@ export class GrantCarrier {
 
   /** Synchronous, non-secret headers only; RFC 9421 signatures require per-request context. */
   headers(): Record<string, string> {
-    return this.kya ? { 'X-Grant-KYA': this.kya } : {};
+    const out: Record<string, string> = {};
+    if (this.kya) out['X-Grant-KYA'] = this.kya;
+    if (this.gStamp) out['X-Grant-Stamp'] = this.gStamp;
+    return out;
   }
 
   /** Returns zero headers unless the target host is explicitly allowlisted. */

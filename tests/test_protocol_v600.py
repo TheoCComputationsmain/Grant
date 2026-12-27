@@ -54,8 +54,12 @@ def test_no_v6_credentials_on_public_routes(api, path):
     kwargs = {"json": {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}} if path == "/api/mcp" else {}
     r = method(path, headers={"User-Agent": "ProtocolV6PytestCrawler/1.0"}, **kwargs)
     assert r.status_code == 200
-    for cred in ("x-grant-kya", "x-grant-stamp", "x-grant-escrow-voucher"):
+    # Hit-#1 emits verifiable, non-secret crawl receipt headers on public routes.
+    # Spendable vouchers and private holder credentials must never leak there.
+    for cred in ("x-grant-escrow-voucher", "x-grant-private-key", "x-grant-kya-signing-key"):
         assert not r.headers.get(cred), f"{cred} leaked on {path}"
+    if r.headers.get("x-grant-kya"):
+        assert r.headers["x-grant-kya"].startswith("status=receipt-tier0;")
     exposed = {h.strip().lower() for h in r.headers.get("Access-Control-Expose-Headers", "").split(",")}
     assert "x-grant-kya" not in exposed
     if "application/json" in r.headers.get("content-type", ""):

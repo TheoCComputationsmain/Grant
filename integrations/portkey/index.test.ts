@@ -10,7 +10,7 @@
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { handler } from './index';
+import { handler } from './index.ts';
 
 const ENV_KEYS = [
   'GRANT_BASE_URL',

@@ -90,7 +90,15 @@ def _is_prod_env() -> bool:
 
 
 def _signing_seed() -> bytes:
-    raw = (os.environ.get("GRANT_BEACON_SIGNING_KEY") or os.environ.get("GRANT_ROOT_PRIVATE_KEY") or "").strip()
+    # GRANT_ROOT_PRIVATE_KEY_HEX is the canonical alias used by TheoC ClouD's native
+    # runner; existing GRANT_BEACON_SIGNING_KEY / GRANT_ROOT_PRIVATE_KEY take precedence
+    # so live Vercel production root identity (grant-root-v6-20261223-rotated) is unchanged.
+    raw = (
+        os.environ.get("GRANT_BEACON_SIGNING_KEY")
+        or os.environ.get("GRANT_ROOT_PRIVATE_KEY")
+        or os.environ.get("GRANT_ROOT_PRIVATE_KEY_HEX")
+        or ""
+    ).strip()
     if raw:
         try:
             b = bytes.fromhex(raw)
