@@ -160,7 +160,9 @@ def test_edge_and_cache_config_present():
     root = Path(__file__).resolve().parents[1]
     vercel = json.loads((root / "vercel.json").read_text(encoding="utf-8"))
     rewrites = {r["source"]: r["destination"] for r in vercel.get("rewrites", [])}
-    assert rewrites["/api/mcp"] == "/api/edge"
+    # v6.2.0: /api/mcp is served directly by FastAPI main.py so Zero-SDK
+    # onboarding, Hit-#1 crawl receipts, quotas, and tier locks apply in prod.
+    assert "/api/mcp" not in rewrites
     assert rewrites["/.well-known/agent.json"] == "/api/edge"
     assert rewrites["/health/ready"] == "/api/edge"
 
