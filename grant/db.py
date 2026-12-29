@@ -316,6 +316,15 @@ def connection():
     sqlite_timeout = max(0.05, min(30.0, float(os.environ.get("GRANT_SQLITE_TIMEOUT_SECONDS", "10") or "10")))
     conn = sqlite3.connect(str(SQLITE_PATH), timeout=sqlite_timeout)
     conn.row_factory = sqlite3.Row
+    # Enable WAL outside any transaction (SQLite journal_mode cannot change inside BEGIN)
+    # and set a bounded busy_timeout on every local connection for concurrent origin workers.
+    try:
+        conn.execute(f"PRAGMA busy_timeout={max(200, int(sqlite_timeout * 1000))}")
+        if os.environ.get("GRANT_DISABLE_SQLITE_WAL", "").strip() != "1":
+            conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        pass
     return conn
 
 

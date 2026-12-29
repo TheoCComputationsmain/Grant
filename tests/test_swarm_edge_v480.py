@@ -160,11 +160,13 @@ def test_edge_and_cache_config_present():
     root = Path(__file__).resolve().parents[1]
     vercel = json.loads((root / "vercel.json").read_text(encoding="utf-8"))
     rewrites = {r["source"]: r["destination"] for r in vercel.get("rewrites", [])}
-    # v6.2.0: /api/mcp is served directly by FastAPI main.py so Zero-SDK
-    # onboarding, Hit-#1 crawl receipts, quotas, and tier locks apply in prod.
+    # Migration bridge: all traffic on grant-approve.vercel.app is transparently
+    # proxied at Vercel's edge to the Grant native runner on TheoC ClouD. There is
+    # no internal Vercel function rewrite for /api/mcp (no /api/mcp-backend bypass).
     assert "/api/mcp" not in rewrites
-    assert rewrites["/.well-known/agent.json"] == "/api/edge"
-    assert rewrites["/health/ready"] == "/api/edge"
+    bridge_dest = rewrites["/:path*"]
+    assert bridge_dest == "https://grant.theoc-computations-main.workers.dev/:path*"
+    assert "/api/edge" not in bridge_dest
 
     edge = (root / "api" / "edge.js").read_text(encoding="utf-8")
     assert "export const config = { runtime: 'edge' }" in edge
