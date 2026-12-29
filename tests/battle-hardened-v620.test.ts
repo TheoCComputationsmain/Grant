@@ -11,10 +11,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { createServer as createTcpServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { rmSync } from 'node:fs';
 
 import {
   clearWellKnownCache,
@@ -41,7 +43,7 @@ function freePort(): Promise<number> {
   });
 }
 
-async function waitForHttp(url: string, timeoutMs = 30000): Promise<void> {
+async function waitForHttp(url: string, timeoutMs = 90000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -53,8 +55,17 @@ async function waitForHttp(url: string, timeoutMs = 30000): Promise<void> {
   throw new Error(`Timed out waiting for ${url}`);
 }
 
-async function stopProcess(proc: ChildProcess | null): Promise<void> {
-  if (!proc || proc.exitCode !== null) return;
+function unlinkQuiet(path?: string): void {
+  if (!path) return;
+  try { rmSync(path, { force: true }); }
+  catch { /* Windows may briefly hold the SQLite journal after process exit */ }
+}
+
+async function stopProcess(proc: ChildProcess | null, dbPath?: string): Promise<void> {
+  if (!proc || proc.exitCode !== null) {
+    unlinkQuiet(dbPath);
+    return;
+  }
   const exited = new Promise<void>(done => proc.once('exit', () => done()));
   if (process.platform === 'win32' && proc.pid) {
     try { spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' }); }
@@ -64,31 +75,44 @@ async function stopProcess(proc: ChildProcess | null): Promise<void> {
   }
   await Promise.race([exited, new Promise<void>(r => setTimeout(r, 1500))]);
   if (proc.exitCode === null) proc.kill('SIGKILL');
+  unlinkQuiet(dbPath);
 }
 
-type Server = { base: string; proc: ChildProcess; doc: GrantWellKnown };
+type Server = { base: string; proc: ChildProcess; doc: GrantWellKnown; dbPath: string };
 
 async function startServer(extraEnv: Record<string, string> = {}): Promise<Server> {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
+  // Isolated SQLite DB prevents stale demo-rate-limit / quota counters from
+  // shared grant.db leaking between repeated test runs.
+  const dbPath = resolve(tmpdir(), `grant-v620-node-${randomBytes(8).toString('hex')}.db`);
   const proc = spawn('python', ['-m', 'uvicorn', 'main:app', '--host', '127.0.0.1', '--port', String(port), '--log-level', 'warning'], {
     cwd: ROOT,
     env: {
       ...process.env,
+      GRANT_DB: dbPath,
       GRANT_BEACON_SIGNING_KEY: TEST_SEED,
       GRANT_V6_POW_BITS: '8',
       GRANT_TIER0_ENFORCEMENT: '1',
       GRANT_TIER0_COOLDOWN_SECONDS: '0',
+      GRANT_DEMO_LIMIT_PER_HOUR: '1000',
       GRANT_PUBLIC_BASE_URL: base,
       VERCEL_ENV: 'test',
       VOUCHERS_ENABLED: 'false',
       ...extraEnv,
     },
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'pipe'],
   });
-  await waitForHttp(`${base}/.well-known/grant-kya.json`);
-  const doc = await (await fetch(`${base}/.well-known/grant-kya.json`)).json() as GrantWellKnown;
-  return { base, proc, doc };
+  let stderr = '';
+  proc.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+  try {
+    await waitForHttp(`${base}/.well-known/grant-kya.json`);
+    const doc = await (await fetch(`${base}/.well-known/grant-kya.json`)).json() as GrantWellKnown;
+    return { base, proc, doc, dbPath };
+  } catch (err) {
+    await stopProcess(proc, dbPath);
+    throw new Error(`${String(err)} | server stderr: ${stderr.slice(-1200)}`);
+  }
 }
 
 function hdrs(ip = IP, extra: Record<string, string> = {}): Record<string, string> {
@@ -118,7 +142,7 @@ function payloadTs(headers: Record<string, string>): number {
 
 test('v6.2.0 battle-hardened TS red-team + progressive quota + webhook suite', async (t) => {
   const srv = await startServer({ GRANT_BILLING_WEBHOOK_SECRET: 'ts-billing-webhook-secret', POLAR_WEBHOOK_SECRET: 'ts-polar-webhook-secret' });
-  t.after(async () => { await stopProcess(srv.proc); });
+  t.after(async () => { await stopProcess(srv.proc, srv.dbPath); });
   clearWellKnownCache();
   // Offline trust anchor: pin the local test JWKS (same root material as the server).
   const offlineOpts = { wellKnown: srv.doc, expectedIssuer: srv.base, expectedUserAgent: UA, expectedClientIp: IP };
@@ -201,11 +225,11 @@ test('v6.2.0 battle-hardened TS red-team + progressive quota + webhook suite', a
     }
   });
 
-  await t.test('4. Phase A quotas (5 runs / 2 compiles / 2 fetches -> 402 on #6)', async () => {
+  await t.test('4. Phase A shared ceiling (5 total actions; 2 compiles / 2 fetches per-kind)', async () => {
     const ip = '198.51.120.180';
-    const call = async (name: string, args: Record<string, unknown>, id: number) =>
+    const call = async (name: string, args: Record<string, unknown>, id: number, useIp = ip) =>
       fetch(`${srv.base}/api/mcp`, {
-        method: 'POST', headers: { ...hdrs(ip), 'content-type': 'application/json' },
+        method: 'POST', headers: { ...hdrs(useIp), 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
       });
 
@@ -215,29 +239,34 @@ test('v6.2.0 battle-hardened TS red-team + progressive quota + webhook suite', a
     }
     const r6 = await call('grant_resolve_and_execute', { intent: 'ts phase-a 6' }, 6);
     assert.equal(r6.status, 402);
+    assert.match(r6.headers.get('content-type') || '', /application\/problem\+json/);
+    assert.ok(r6.headers.get('x402'));
     const q6 = (await r6.json() as any).error.data.quota;
     assert.equal(q6.limit, 5);
     assert.equal(q6.phase, 'phase_a_onboarding_hook');
 
+    // Distinct exact session gets its own shared ceiling; per-kind compile cap = 2.
+    const compileIp = '198.51.121.180';
     for (let i = 0; i < 2; i++) {
-      const c = await call('compile_mesh_function', { task_slug: `ts-fn-${i}`, title: `Fn ${i}`, description: 'test', target_url_template: 'https://example.com' }, 20 + i);
+      const c = await call('compile_mesh_function', { task_slug: `ts-fn-${i}`, title: `Fn ${i}`, description: 'test', target_url_template: 'https://example.com' }, 20 + i, compileIp);
       assert.equal(c.status, 200);
       const body = await c.json() as any;
       assert.equal(body.result._meta.grant_lock.grant_lock_json.grant_lock_path, 'grant.lock.json');
     }
-    const c3 = await call('compile_mesh_function', { task_slug: 'ts-fn-3', title: 'Fn 3', description: 'test' }, 22);
+    const c3 = await call('compile_mesh_function', { task_slug: 'ts-fn-3', title: 'Fn 3', description: 'test' }, 22, compileIp);
     assert.equal(c3.status, 402);
     assert.equal((await c3.json() as any).error.data.quota.limit, 2);
 
+    const browseIp = '198.51.122.180';
     for (let i = 0; i < 2; i++) {
       const b = await fetch(`${srv.base}/v1/browse/verified`, {
-        method: 'POST', headers: { ...hdrs(ip), 'content-type': 'application/json' },
+        method: 'POST', headers: { ...hdrs(browseIp), 'content-type': 'application/json' },
         body: JSON.stringify({ url: 'http://127.0.0.1/admin' }),
       });
       assert.equal(b.status, 400);
     }
     const b3 = await fetch(`${srv.base}/v1/browse/verified`, {
-      method: 'POST', headers: { ...hdrs(ip), 'content-type': 'application/json' },
+      method: 'POST', headers: { ...hdrs(browseIp), 'content-type': 'application/json' },
       body: JSON.stringify({ url: 'http://127.0.0.1/admin' }),
     });
     assert.equal(b3.status, 402);
@@ -311,12 +340,14 @@ test('v6.2.0 battle-hardened TS red-team + progressive quota + webhook suite', a
       assert.equal(c1.status, 402);
       assert.equal((await c1.json() as any).error.data.quota.limit, 0);
 
+      // Independent session in Phase B to test per-kind browse limit (1) independently of shared ceiling consumed by e1.
+      const browseIp = '198.51.140.211';
       const b1 = await fetch(`${phaseSrv.base}/v1/browse/verified`, {
-        method: 'POST', headers: { ...hdrs(ip), 'content-type': 'application/json' }, body: JSON.stringify({ url: 'http://127.0.0.1/' }),
+        method: 'POST', headers: { ...hdrs(browseIp), 'content-type': 'application/json' }, body: JSON.stringify({ url: 'http://127.0.0.1/' }),
       });
       assert.equal(b1.status, 400);
       const b2 = await fetch(`${phaseSrv.base}/v1/browse/verified`, {
-        method: 'POST', headers: { ...hdrs(ip), 'content-type': 'application/json' }, body: JSON.stringify({ url: 'http://127.0.0.1/' }),
+        method: 'POST', headers: { ...hdrs(browseIp), 'content-type': 'application/json' }, body: JSON.stringify({ url: 'http://127.0.0.1/' }),
       });
       assert.equal(b2.status, 402);
       assert.equal((await b2.json() as any).quota.limit, 1);

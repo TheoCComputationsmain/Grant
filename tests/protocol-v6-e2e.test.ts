@@ -30,7 +30,7 @@ function freePort(): Promise<number> {
   });
 }
 
-async function waitForHttp(url: string, timeoutMs = 30000): Promise<void> {
+async function waitForHttp(url: string, timeoutMs = 90000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {

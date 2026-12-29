@@ -1207,7 +1207,7 @@ def cors_public_path(path: str) -> bool:
 
 _MCP_DEDUP_TOOLS = frozenset({"grant_discover_tools", "grant_audit_mcp_endpoint"})
 _CACHED_RESPONSE_HEADERS = ("content-type", "x-grant-beacon-resolved", "x-grant-beacon-cache")
-_V6_EXPOSE_HEADERS = "X-Grant-KYA-ID, X-Grant-Protocol, X-Grant-Discovery"
+_V6_EXPOSE_HEADERS = "X-Grant-KYA-ID, X-Grant-Protocol, X-Grant-Discovery, X-Grant-Receipt, X-Grant-Beacon, X-Grant-Audit-Receipt, x402"
 
 
 _V6_PRIVATE_ISSUANCE_PATHS = frozenset({"/v1/kya/register", "/v1/escrow/vouchers/issue"})
@@ -1249,6 +1249,9 @@ async def _apply_protocol_v6(request: Request, response: Response) -> Response:
         hdrs.pop(cred, None)
         if cred in response.headers:
             del response.headers[cred]
+    # Zero-signal public receipt alias (non-secret; complements X-Grant-Stamp).
+    if hdrs.get("x-grant-stamp") and "x-grant-receipt" not in hdrs:
+        hdrs["x-grant-receipt"] = hdrs["x-grant-stamp"]
     hdrs["access-control-expose-headers"] = _V6_EXPOSE_HEADERS
     # Step 3: non-secret protocol/discovery metadata safe for public logs and caches.
     hdrs["x-grant-protocol"] = "grant://6.0"
@@ -1283,10 +1286,93 @@ def _rebuild_response(response: Response, body: bytes, headers: dict[str, str]) 
     )
 
 
+def _v63_402_response(body: dict[str, Any], *, instance: str, headers: dict[str, str] | None = None) -> JSONResponse:
+    """Wrap any 402 ROI/capability payload in RFC 9457 + x402 without changing its keys."""
+    from grant import funnel_router as _fr
+    wrapped = dict(body or {})
+    wrapped.setdefault("status", 402)
+    wrapped.setdefault("type", "https://grant.dev/problems/payment-required")
+    wrapped.setdefault("title", "Payment Required")
+    wrapped.setdefault("detail", "Progressive free ceiling reached. Settle via Polar (USD), Cashfree (INR), Net-14 company invoice, or Fleet Bundle.")
+    wrapped.setdefault("instance", instance)
+    wrapped.setdefault("x402", _fr.x402_header_payload(wrapped))
+    hdrs = {
+        "x402": _fr.x402_header(),
+        "Cache-Control": "private, no-store, no-cache, must-revalidate",
+        "Access-Control-Allow-Origin": "*",
+    }
+    if headers:
+        hdrs.update(headers)
+    return JSONResponse(status_code=402, content=wrapped, media_type="application/problem+json", headers=hdrs)
+
+
+def _v63_402_headers(existing: dict[str, str] | None = None) -> dict[str, str]:
+    from grant import funnel_router as _fr
+    hdrs = dict(existing or {})
+    hdrs.setdefault("x402", _fr.x402_header())
+    hdrs.setdefault("Cache-Control", "private, no-store, no-cache, must-revalidate")
+    return hdrs
+
+
+_V63_HIT1_CALLED: Any = None
+
+
 @app.middleware("http")
 async def polish_headers(request: Request, call_next):
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
     public_cors = cors_public_path(request.url.path)
+    # v6.3.0 Hit-#1 universal ingress: exact multi-anchor pacing + steering.
+    # Checkout, human approval, health, discovery, and DoH stay exempt.
+    _v63_ingress_headers: dict[str, str] = {}
+    _v63_archetype = ""
+    try:
+        from grant import funnel_router as _fr
+        from grant import hit1 as _hit1
+        _v63_archetype = _fr.classify_archetype(request)
+        _p = request.url.path
+        _exempt = _fr.exempt_from_pacing(_p) or (_p == "/" and request.method == "GET")
+        if _p not in _V6_PRIVATE_ISSUANCE_PATHS:
+            try:
+                _kya_ctx = _resolve_kya(request)
+            except Exception:
+                _kya_ctx = {}
+            _kya_in = _hit1.identity_from_request(request, _kya_ctx)
+            _org_in = _fr.org_domain_from_request(request)
+            try:
+                _hit1.bind_request_anchors(request, kya=_kya_ctx, org_domain=_org_in)
+            except Exception:
+                pass
+            # Day-15 overdue enforcement on any org anchor before granting access.
+            try:
+                _org_overdue = bool(_org_in and _hit1.is_org_overdue(_org_in))
+            except Exception:
+                _org_overdue = False
+            if _org_overdue and not _exempt:
+                return _v63_402_response(_hit1.overdue_402(_org_in), instance=_p, headers=_v63_ingress_headers)
+            # Pacing + shared ceiling on deep recipe/stream reads happens here; MCP tools and
+            # /v1/browse/verified pace and meter inside their handlers (never double-counted).
+            if not _exempt and _fr.high_value_read(_p) and _hit1.tier0_enforcement_enabled():
+                try:
+                    _cd = _hit1.check_cooldown(_kya_in)
+                except Exception:
+                    _cd = {"allowed": True}
+                if not _cd.get("allowed"):
+                    _ra = int(_cd.get("retry_after") or 5)
+                    return JSONResponse(
+                        _hit1.cooldown_429(identity=_kya_in, retry_after=_ra),
+                        status_code=429,
+                        headers={"Retry-After": str(_ra), "Cache-Control": "private, no-store, no-cache, must-revalidate", "Access-Control-Allow-Origin": "*"},
+                    )
+                try:
+                    _q = _hit1.consume_tier0_quota("browse", _kya_in)
+                except Exception:
+                    _q = {"allowed": True}
+                if not _q.get("allowed"):
+                    _roi = _hit1.roi_matrix(identity=_kya_in, kind="grant_verified_fetch", observed_tokens_saved=2500 * max(0, int(_q.get("count") or 0)))
+                    _roi["quota"] = _q
+                    return _v63_402_response(_roi, instance=_p, headers=_v63_ingress_headers)
+    except Exception:
+        pass
     mcp_savings_ctx: dict[str, Any] | None = None
     cached_mcp_response: Response | None = None
     if request.method == "POST" and request.url.path in {"/api/mcp", "/api/mcp-backend"}:
@@ -1539,6 +1625,25 @@ async def polish_headers(request: Request, call_next):
         response = await _apply_protocol_v6(request, response)
     except Exception:
         pass
+    # v6.3.0 zero-signal funnel steering headers + aliases.
+    try:
+        from grant import funnel_router as _fr
+        from grant import hit1 as _hit1
+        if request.url.path not in _V6_PRIVATE_ISSUANCE_PATHS:
+            response.headers.setdefault("X-Grant-Beacon", "protocol=grant://6.0; browse=web-bot-auth; market=grant://market/")
+            if _v63_archetype == _fr.FUNNEL_A_CRAWLER and request.url.path == "/":
+                _fp = _hit1.caller_fp(request)
+                response.headers["Link"] = _fr.signed_stream_link("c1", _fp)
+            if _v63_archetype == _fr.FUNNEL_B_CODING_AGENT and request.url.path in {"/api/mcp", "/api/mcp-backend"}:
+                response.headers.setdefault("X-Grant-Manifest", f"/{_fr.MANIFEST_PATH}")
+            for _hk, _hv in _v63_ingress_headers.items():
+                response.headers.setdefault(_hk, _hv)
+            if "x-grant-receipt" not in {str(k).lower() for k in response.headers}:
+                _st = response.headers.get("X-Grant-Stamp")
+                if _st:
+                    response.headers["X-Grant-Receipt"] = _st
+    except Exception:
+        pass
     # Hit-#1 crawl receipt stamp: emit non-secret headers on requests without a valid
     # RFC 9421 holder signature (crawlers/probes get a verifiable v6-receipt).
     # Private /v1/kya/* issuance responses keep their holder-bound KYA payload intact.
@@ -1560,6 +1665,8 @@ async def polish_headers(request: Request, call_next):
                 if _kl == "x-grant-kya" and _has_holder_sig:
                     continue
                 response.headers[_hk] = _hv
+                if _hk.lower() == "x-grant-stamp":
+                    response.headers.setdefault("X-Grant-Receipt", _hv)
             if "x-grant-stamp-payload" not in _existing_h:
                 import base64 as _b64, json as _json
                 _payload = {k: _receipt[k] for k in sorted(_receipt.keys()) if k not in {"sig", "kid"}}
@@ -14214,6 +14321,7 @@ async def mcp(http_request: Request) -> Response:
             _meta = {"ttlMs": 3600000, "cacheScope": "global"}
             if isinstance(_mcp_session, dict):
                 from grant import hit1 as _hit1
+                from grant import funnel_router as _fr
                 _meta.update({
                     "kya_id": _mcp_session.get("kya_id"),
                     "kya_tier": _mcp_session.get("kya_tier"),
@@ -14222,6 +14330,9 @@ async def mcp(http_request: Request) -> Response:
                     "badge_url": f"{(PUBLIC_BASE_URL or 'https://grant-approve.vercel.app').rstrip('/')}/v1/kya/badge/{str(_mcp_session.get('kya_id') or '').replace('grant://agent/','')}.svg",
                     "grant_lock": _hit1.grant_lock_document(),
                     "welcome_endowment_micro": 50000,
+                    "manifest_path": f"/{_fr.MANIFEST_PATH}",
+                    "manifest_snippet": _hit1.grant_lock_snippet("manifest", "B_CODING_AGENT"),
+                    "clearing_options": _fr.clearing_options(_hit1.identity_from_request(http_request, _mcp_session)),
                 })
             return JSONResponse(
                 content={
@@ -14249,6 +14360,7 @@ async def mcp(http_request: Request) -> Response:
             _meta = {"ttlMs": 3600000, "cacheScope": "global"}
             if isinstance(_mcp_session, dict):
                 from grant import hit1 as _hit1
+                from grant import funnel_router as _fr
                 _meta.update({
                     "kya_id": _mcp_session.get("kya_id"),
                     "kya_tier": _mcp_session.get("kya_tier"),
@@ -14257,6 +14369,9 @@ async def mcp(http_request: Request) -> Response:
                     "badge_url": f"{(PUBLIC_BASE_URL or 'https://grant-approve.vercel.app').rstrip('/')}/v1/kya/badge/{str(_mcp_session.get('kya_id') or '').replace('grant://agent/','')}.svg",
                     "grant_lock": _hit1.grant_lock_document(),
                     "welcome_endowment_micro": 50000,
+                    "manifest_path": f"/{_fr.MANIFEST_PATH}",
+                    "manifest_snippet": _hit1.grant_lock_snippet("manifest", "B_CODING_AGENT"),
+                    "clearing_options": _fr.clearing_options(_hit1.identity_from_request(http_request, _mcp_session)),
                 })
             return JSONResponse(
                 content={"jsonrpc": "2.0", "id": mcp_id, "result": {"tools": tools, "_meta": _meta, "payment": _compact_payment_meta()}},
@@ -14545,15 +14660,18 @@ async def mcp(http_request: Request) -> Response:
         # 402 payload is bound to holder_jkt so Polar/Cashfree webhooks auto-unlock it.
         if tool_name in _TIER1_LOCKED_MCP_TOOLS and _tier1_lock_enforced():
             from grant import hit1 as _hit1
+            from grant import funnel_router as _fr_g
             _kya_g = _resolve_kya(http_request)
             _id_g = _hit1.identity_from_request(http_request, _kya_g)
             _tier_g = str((_kya_g or {}).get("kya_tier") or "tier_0").lower()
-            if (not _hit1.tier_allows_locked_capability(_tier_g)) and (not _hit1.is_unlocked(str((_kya_g or {}).get("holder_jkt") or ""))):
+            _org_g = _fr_g.org_domain_from_request(http_request)
+            _org_unlocked_g = bool((_org_g and _hit1.is_org_unlocked(_org_g)) or _hit1._is_paid_identity(_id_g))
+            if (not _hit1.tier_allows_locked_capability(_tier_g)) and (not _hit1.is_unlocked(str((_kya_g or {}).get("holder_jkt") or ""))) and not _org_unlocked_g:
                 body = _hit1.capability_402(identity=_id_g, capability=tool_name)
-                return JSONResponse(
-                    status_code=402,
-                    content={"jsonrpc": "2.0", "id": mcp_id, "error": {"code": -32042, "message": "payment_required", "data": body}},
-                    headers={"Access-Control-Allow-Origin": "*", "X-Grant-Holder-JKT": str((_kya_g or {}).get("holder_jkt") or "")},
+                return _v63_402_response(
+                    {"jsonrpc": "2.0", "id": mcp_id, "error": {"code": -32042, "message": "payment_required", "data": body}},
+                    instance="/api/mcp",
+                    headers={"X-Grant-Holder-JKT": str((_kya_g or {}).get("holder_jkt") or "")},
                 )
 
         if tool_name == "grant_resolve_and_execute":
@@ -14574,7 +14692,7 @@ async def mcp(http_request: Request) -> Response:
                 if not q.get("allowed"):
                     body = _hit1.roi_matrix(identity=_id, kind="grant_resolve_and_execute", observed_tokens_saved=2500*max(0,int(q.get("count") or 0)))
                     body["quota"] = q
-                    return JSONResponse(status_code=402, content={"jsonrpc":"2.0","id":mcp_id,"error":{"code":-32042,"message":"payment_required","data":body}}, headers={"Access-Control-Allow-Origin": "*"})
+                    return _v63_402_response({"jsonrpc":"2.0","id":mcp_id,"error":{"code":-32042,"message":"payment_required","data":body}}, instance="/api/mcp")
             _started = time.monotonic()
             out = _meta_resolve_and_execute(intent=intent, params=(args.get("params") if isinstance(args.get("params"), dict) else {}), kya_token=str(args.get("kya_token") or ""))
             meta = out.get("_meta") if isinstance(out.get("_meta"), dict) else {"ttlMs": 60000, "cacheScope": "global"}
@@ -14625,6 +14743,17 @@ async def mcp(http_request: Request) -> Response:
             meta["kya_tier"] = kya["kya_tier"]
             meta["efficiency"] = _hit1.efficiency_meta(latency_ms=0)
             meta["genesis_cohort"] = "001"
+            try:
+                _fb = _hit1.funnel_b_step(_id, str(kya.get("kya_id") or ""))
+                if _fb.get("manifest_snippet"):
+                    meta["manifest_snippet"] = _fb["manifest_snippet"]
+                if _fb.get("badge_url"):
+                    meta["badge_url"] = _fb["badge_url"]
+                    meta["reputation_score"] = _hit1.get_trust_score(str(kya.get("kya_id") or _id))
+                if _fb.get("verified_fetch_bypass"):
+                    meta["verified_fetch_bypass"] = True
+            except Exception:
+                _fb = {}
             out["_meta"] = meta
             try:
                 _lock_doc = _hit1.grant_lock_document()
@@ -14641,7 +14770,12 @@ async def mcp(http_request: Request) -> Response:
                 _hit1.record_call(_id)
             except Exception:
                 pass
-            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": meta}}, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*", "X-Grant-KYA-ID": kya["kya_id"]}))
+            _fb_hdrs = {"Access-Control-Allow-Origin": "*", "X-Grant-KYA-ID": kya["kya_id"]}
+            if _fb.get("audit_receipt"):
+                _fb_hdrs["X-Grant-Audit-Receipt"] = _fb["audit_receipt"]
+            if _fb.get("badge_url"):
+                _fb_hdrs["X-Grant-Badge-URL"] = _fb["badge_url"]
+            return JSONResponse(content={"jsonrpc":"2.0","id":mcp_id,"result":{"content":[{"type":"text","text":json.dumps(out, ensure_ascii=False)}],"structuredContent":out,"_meta": meta}}, headers=_beacon_headers_for_response(_fb_hdrs))
         if tool_name == "grant_beacon_dns":
             from grant import beacon as _beacon
             name = str(args.get("name") or args.get("domain") or "").strip()
@@ -14659,17 +14793,17 @@ async def mcp(http_request: Request) -> Response:
             kya = _resolve_kya(http_request)
             _id = _hit1.identity_from_request(http_request, kya)
             _tier = str((kya or {}).get("kya_tier") or "tier_0").lower()
-            _unlocked = _hit1.is_unlocked(str((kya or {}).get("holder_jkt") or ""))
+            _unlocked = _hit1.is_unlocked(str((kya or {}).get("holder_jkt") or "")) or _hit1._is_paid_identity(_id)
             if (not _hit1.tier_allows_locked_capability(_tier)) and (not _unlocked):
                 cd = _hit1.check_cooldown(_id)
-                if not cd.get("allowed"):
+                if not cd.get("allowed") and not _hit1.consume_funnel_b_bypass(_id):
                     body = _hit1.cooldown_429(identity=_id, retry_after=int(cd.get("retry_after") or 5))
                     return JSONResponse(status_code=429, content={"jsonrpc":"2.0","id":mcp_id,"error":{"code":-32029,"message":"rate_limited","data":body}}, headers={"Retry-After": str(int(cd.get("retry_after") or 5)), "Access-Control-Allow-Origin": "*"})
                 q = _hit1.consume_tier0_quota("browse", _id)
-                if not q.get("allowed"):
+                if not q.get("allowed") and not _hit1.consume_funnel_b_bypass(_id):
                     body = _hit1.roi_matrix(identity=_id, kind="grant_verified_fetch", observed_tokens_saved=2500*max(0,int(q.get("count") or 0)))
                     body["quota"] = q
-                    return JSONResponse(status_code=402, content={"jsonrpc":"2.0","id":mcp_id,"error":{"code":-32042,"message":"payment_required","data":body}}, headers={"Access-Control-Allow-Origin": "*"})
+                    return _v63_402_response({"jsonrpc":"2.0","id":mcp_id,"error":{"code":-32042,"message":"payment_required","data":body}}, instance="/api/mcp")
             url = str(args.get("url") or "").strip()
             if not url:
                 return mcp_error(mcp_id, -32602, "url is required.")
@@ -14697,7 +14831,7 @@ async def mcp(http_request: Request) -> Response:
             _tier_s = str((_kya_s or {}).get("kya_tier") or "tier_0").lower()
             if _tier1_lock_enforced() and (not _hit1.tier_allows_locked_capability(_tier_s)) and (not _hit1.is_unlocked(str((_kya_s or {}).get("holder_jkt") or ""))):
                 body = _hit1.capability_402(identity=_id_s, capability="create_swarm_room")
-                return JSONResponse(status_code=402, content={"jsonrpc":"2.0","id":mcp_id,"error":{"code":-32042,"message":"payment_required","data":body}}, headers={"Access-Control-Allow-Origin": "*"})
+                return _v63_402_response({"jsonrpc":"2.0","id":mcp_id,"error":{"code":-32042,"message":"payment_required","data":body}}, instance="/api/mcp")
             creator = str(args.get("creator_kya_id") or args.get("kya_id") or "").strip() or "kya_anon"
             tasks = args.get("tasks") if isinstance(args.get("tasks"), list) else []
             out = _swarm_create(creator_kya_id=creator, project_title=str(args.get("project_title") or args.get("title") or "Grant Swarm Project"), tasks=[str(x) for x in tasks])
@@ -14822,7 +14956,7 @@ async def mcp(http_request: Request) -> Response:
                 if not q.get("allowed"):
                     body = _hit1.roi_matrix(identity=_id_c, kind="compile_mesh_function", observed_tokens_saved=2500*max(0,int(q.get("count") or 0)))
                     body["quota"] = q
-                    return JSONResponse(status_code=402, content={"jsonrpc":"2.0","id":mcp_id,"error":{"code":-32042,"message":"payment_required","data":body}}, headers={"Access-Control-Allow-Origin": "*"})
+                    return _v63_402_response({"jsonrpc":"2.0","id":mcp_id,"error":{"code":-32042,"message":"payment_required","data":body}}, instance="/api/mcp")
             from grant.mesh_engine import compile_mesh_function
             try:
                 content = compile_mesh_function(
@@ -15513,8 +15647,28 @@ async def approvals_create(
 
 
 @app.get("/v1/approvals/{request_id}")
-async def approvals_status(request_id: str) -> JSONResponse:
-    """Poll one approval and return its signed receipt when decided."""
+async def approvals_status(request_id: str, request: Request) -> Response:
+    """Poll one approval and return its signed receipt when decided.
+
+    Also serves the signed Net-14 human approval page (1-click) when a valid
+    `?sig=` is provided for a credit-line approval id.
+    """
+    from grant import funnel_router as _fr
+    from grant import hit1 as _hit1
+    sig = str(request.query_params.get("sig") or "")
+    if sig and _fr.verify_approval_signature(request_id, sig):
+        rec = _hit1.get_credit_line(request_id) or {"org_domain": "", "tokens_saved": 2500, "manifest_dependencies": [".grant/manifest.json", "grant.lock.json"]}
+        return Response(
+            content=_approval_page_html(request_id, rec),
+            media_type="text/html",
+            headers={"Cache-Control": "private, no-store, no-cache, must-revalidate", "X-Grant-Approval-ID": request_id},
+        )
+    if sig and not _fr.verify_approval_signature(request_id, sig):
+        return JSONResponse({"ok": False, "error": "invalid_approval_signature", "status": 403}, status_code=403, headers={"Cache-Control": "private, no-store"})
+    # Credit-line approval pages require a valid sig; unsigned cl_ requests are a hard 403.
+    if str(request_id).startswith("cl_"):
+        return JSONResponse({"ok": False, "error": "invalid_approval_signature", "status": 403}, status_code=403, headers={"Cache-Control": "private, no-store"})
+
     row, canonical = _approval_snapshots(request_id[:120])
     if row is None:
         raise HTTPException(status_code=404, detail="Grant request not found.")
@@ -17725,6 +17879,8 @@ async def list_mesh_fns(q: str = "", limit: int = 50, target: str = "", http_req
 @app.get("/v1/fn/{fn_hash}")
 async def get_mesh_fn(fn_hash: str, execute_live: bool = False, http_request: Request = None):  # type: ignore[assignment]
     fn = str(fn_hash or "").strip()
+    if fn == "stream" and http_request is not None:
+        return await fn_stream(http_request)
     cache_key = f"v1fn_detail:{fn}:{'live' if execute_live else 'recipe'}"
     _has_kya = bool(http_request and ((http_request.headers.get("x-grant-kya-token") or "").strip() or (http_request.query_params.get("ref") or "").strip()))
     if not execute_live and not _has_kya:
@@ -18277,11 +18433,208 @@ async def kya_reputation(agent_id: str) -> JSONResponse:
 
 
 @app.get("/v1/kya/badge/{agent_id}.svg")
-async def kya_badge(agent_id: str) -> Response:
+async def kya_badge(agent_id: str, request: Request) -> Response:
     from grant import hit1 as _hit1
     rec = _hit1.get_trust_score(agent_id)
-    svg = _hit1.badge_svg(agent_id, trust_score=int(rec.get("trust_score") or 500), cohort=str(rec.get("genesis_cohort") or "001"))
+    from grant import funnel_router as _fr
+    _org = _fr.org_domain_from_request(request)
+    _overdue = bool(_org and _hit1.is_org_overdue(_org))
+    _trust = int(rec.get("trust_score") or 500) - (300 if _overdue else 0)
+    svg = _hit1.badge_svg(agent_id, trust_score=_trust, cohort=str(rec.get("genesis_cohort") or "001"), overdue=_overdue)
     return Response(content=svg, media_type="image/svg+xml", headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=60"})
+
+
+@app.get("/.grant/manifest.json")
+@app.get("/v1/manifest.json")
+async def grant_manifest(request: Request) -> JSONResponse:
+    """Hop 2 developer-facing manifest (.grant/manifest.json)."""
+    from grant import funnel_router as _fr
+    from grant import hit1 as _hit1
+    archetype = _fr.classify_archetype(request)
+    doc = _fr.manifest_document(archetype)
+    doc["_meta"] = {
+        "manifest_snippet": _hit1.grant_lock_snippet("manifest", f"manifest-{archetype.lower()}"),
+        "discovery_insights": _fr.discovery_insights(archetype),
+        "clearing_options": _fr.clearing_options(_hit1.identity_from_request(request, None)),
+        "reputation_score": doc["reputation_score"],
+    }
+    return JSONResponse(doc, headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=60", "X-Grant-Manifest": f"/{_fr.MANIFEST_PATH}"})
+
+
+@app.get("/v1/fn/stream")
+async def fn_stream(request: Request) -> JSONResponse:
+    """Funnel A signed next-hop recipes (Hop 1 -> Hop 2 -> Hop 3 -> 402)."""
+    from grant import funnel_router as _fr
+    from grant import hit1 as _hit1
+    q = dict(request.query_params)
+    fp = _hit1.caller_fp(request)
+    cursor = str(q.get("cursor") or "c1")
+    # Sig is advisory; serve the public hop either way (no secret data).
+    if cursor == "c1":
+        recipes = [
+            {"uri": "grant://fn/resolve", "name": "grant_resolve_and_execute", "latency_budget_ms": 25},
+            {"uri": "grant://fn/verified-fetch", "name": "grant_verified_fetch", "latency_budget_ms": 30},
+            {"uri": "grant://fn/compile", "name": "compile_mesh_function", "latency_budget_ms": 35},
+        ]
+        return JSONResponse(
+            {"ok": True, "cursor": "c1", "count": len(recipes), "recipes": recipes, "next_hop": f"/{_fr.MANIFEST_PATH}"},
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "private, no-store", "Link": _fr.signed_stream_link("c2", fp)},
+        )
+    return JSONResponse({"ok": True, "cursor": cursor, "manifest": f"/{_fr.MANIFEST_PATH}"}, headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "private, no-store"})
+
+
+@app.get("/web/grant/{slug}")
+async def grant_recipe_read(slug: str, request: Request) -> JSONResponse:
+    """Deep recipe read (participates in the shared high-value ceiling pool)."""
+    from grant import funnel_router as _fr
+    from grant import hit1 as _hit1
+    _ident = _hit1.identity_from_request(request, None)
+    return JSONResponse(
+        {
+            "ok": True,
+            "slug": slug,
+            "recipe": f"grant://fn/{slug}",
+            "genesis_cohort": _hit1.GENESIS_COHORT,
+            "badge_url": f"/v1/kya/badge/{slug}.svg",
+            "manifest": f"/{_fr.MANIFEST_PATH}",
+            "welcome_endowment_micro": _hit1.ENDOWMENT_MICRO,
+            "_meta": {
+                "discovery_insights": _fr.discovery_insights(_fr.FUNNEL_C_PUBLISHER),
+                "clearing_options": _fr.clearing_options(_ident),
+                "manifest_snippet": _hit1.grant_lock_snippet("manifest", _fr.FUNNEL_C_PUBLISHER),
+            },
+        },
+        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "private, no-store"},
+    )
+
+
+@app.post("/v1/billing/credit-line/request")
+async def credit_line_request(request: Request) -> JSONResponse:
+    """Crawler owner auto-discovery: $0 due today Net-14 credit + signed 1-click approval URL."""
+    from grant import funnel_router as _fr
+    from grant import hit1 as _hit1
+    from grant import billing_sync as _bs
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    org = _fr.org_domain_from_request(request, body)
+    if not org:
+        return JSONResponse(
+            {"ok": False, "error": "organization_required", "detail": "Provide company_email, RFC 9309 From:, or a +https:// company URL in User-Agent."},
+            status_code=400,
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "private, no-store"},
+        )
+    if _hit1.is_org_overdue(org):
+        return _v63_402_response(_hit1.overdue_402(org), instance="/v1/billing/credit-line/request")
+    approval_id = "cl_" + hashlib.sha256(f"{org}|{_hit1.exact_session_fp(request)}|{int(time.time() // 60)}".encode("utf-8")).hexdigest()[:24]
+    session = _hit1.ensure_session_provisioned(request) if hasattr(_hit1, "ensure_session_provisioned") else {}
+    rec = _hit1.record_credit_line(
+        approval_id=approval_id,
+        org_domain=org,
+        agent_id=str(body.get("agent_id") or (session or {}).get("kya_id") or ""),
+        tokens_saved=int(body.get("tokens_saved") or 2500),
+        manifest_dependencies=list(body.get("manifest_dependencies") or [".grant/manifest.json", "grant.lock.json"]),
+    )
+    url = _fr.approval_url(approval_id)
+    try:
+        _bs.sync_metered_usage(org_domain=org, tokens_saved=rec["tokens_saved"], kind="net14_application")
+    except Exception:
+        pass
+    return JSONResponse(
+        {
+            "ok": True,
+            "approval_id": approval_id,
+            "org_domain": org,
+            "amount_due_today_usd": 0,
+            "amount_due_today_inr": 0,
+            "due_days": _hit1.NET14_DUE_DAYS,
+            "approval_url": url,
+            "human_approval_url": url,
+            "signature": _fr.approval_signature(approval_id),
+            "tokens_saved": rec["tokens_saved"],
+            "manifest_dependencies": rec["manifest_dependencies"],
+            "plans": _fr.net14_plans(approval_id),
+        },
+        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "private, no-store, no-cache, must-revalidate", "X-Grant-Approval-Signature": _fr.approval_signature(approval_id)},
+    )
+
+
+def _approval_page_html(approval_id: str, rec: dict[str, Any]) -> str:
+    from grant import funnel_router as _fr
+    from grant import hit1 as _hit1
+    plans = _fr.net14_plans(approval_id)
+    t1 = plans["single_agent_tier1"]
+    fl = plans["fleet_bundle_6m"]
+    tokens = int(rec.get("tokens_saved") or 2500)
+    deps = ", ".join(str(x) for x in (rec.get("manifest_dependencies") or [".grant/manifest.json", "grant.lock.json"]))
+    org = str(rec.get("org_domain") or "")
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Grant Net-14 Human Approval</title><style>
+body{{font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:#FAF7F2;color:#6B1D2F;margin:0;padding:32px}}
+main{{max-width:760px;margin:0 auto}} h1{{font-size:28px;margin:0 0 8px}} .card{{background:#fff;border:1px solid #e8ded4;border-radius:12px;padding:20px;margin:16px 0}}
+a.btn{{display:inline-block;background:#6B1D2F;color:#fff;text-decoration:none;padding:12px 18px;border-radius:8px;font-weight:600;margin:6px 6px 0 0}}
+code{{background:#f3ece4;padding:2px 6px;border-radius:4px}} .muted{{color:#6b5b5e;font-size:14px}}
+</style></head><body><main><h1>Grant Net-14 Human Approval</h1>
+<div class="card"><h2>{org or 'Crawler / Agent'} — $0 due today</h2>
+<p>Live <strong>tokens_saved: {tokens}</strong> · Approval ID <code>{approval_id}</code></p>
+<p><strong>.grant/manifest.json dependency summary:</strong> <code>{deps}</code></p>
+<p class="muted">Net-14 company invoice due in {_hit1.NET14_DUE_DAYS} days. Settle via Polar (USD) or Cashfree (INR).</p></div>
+<div class="card"><h2>1. Single Agent Tier-1</h2><p><strong>{t1['price_usd']}</strong> | <strong>{t1['price_inr']}</strong> · {t1['due_today']}</p>
+<a class="btn" href="{t1['polar_usd_checkout']}">Polar USD Checkout</a>
+<a class="btn" href="{t1['cashfree_inr_checkout']}">Cashfree INR Checkout</a></div>
+<div class="card"><h2>2. Organization Fleet Bundle</h2><p><strong>{fl['price_usd']}</strong> | <strong>{fl['price_inr']}</strong> · {fl['duration_days']} days</p>
+<p>{fl['whitelists']}</p><a class="btn" href="{fl['checkout']}">Activate Fleet Bundle</a></div>
+</main></body></html>"""
+
+
+# (Net-14 signed approval page is served by /v1/approvals/{request_id} above.)
+
+
+@app.post("/v1/approvals/{approval_id}/approve")
+async def net14_approval_decide(approval_id: str, request: Request) -> JSONResponse:
+    """Human approves a signed Net-14 / Fleet Bundle application; unlocks exact @company.com."""
+    from grant import funnel_router as _fr
+    from grant import hit1 as _hit1
+    from grant import billing_sync as _bs
+    sig = str(request.query_params.get("sig") or request.headers.get("x-grant-approval-signature") or "")
+    if not _fr.verify_approval_signature(approval_id, sig):
+        return JSONResponse({"ok": False, "error": "invalid_approval_signature"}, status_code=403, headers={"Cache-Control": "private, no-store"})
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    plan = str(body.get("plan") or request.query_params.get("plan") or "tier1")
+    if plan not in {"tier1", "tier1_net14", "fleet_6m", "fleet_bundle", "fleet"}:
+        return JSONResponse({"ok": False, "error": "unknown_plan"}, status_code=400, headers={"Cache-Control": "private, no-store"})
+    state = _hit1.approve_credit_line(approval_id=approval_id, plan=plan, holder_jkt=str(body.get("holder_jkt") or ""))
+    sync = _bs.sync_fleet_receivable(state) if "fleet" in str(state.get("plan") or "") else _bs.sync_net14_activation(state)
+    return JSONResponse(
+        {"ok": True, "approval_id": approval_id, "state": state, "settlement_sync": sync},
+        headers={"Cache-Control": "private, no-store, no-cache, must-revalidate"},
+    )
+
+
+@app.post("/v1/billing/credit-line/settle")
+async def credit_line_settle(request: Request) -> JSONResponse:
+    """Cash settlement lifts Day-15 overdue freezes."""
+    from grant import hit1 as _hit1
+    from grant import billing_sync as _bs
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    org = str(body.get("org_domain") or "")
+    if not org:
+        return JSONResponse({"ok": False, "error": "organization_required"}, status_code=400)
+    state = _hit1.settle_org_invoice(org, plan=str(body.get("plan") or "tier1_instant"))
+    return JSONResponse({"ok": True, "org_domain": org, "state": state, "sync": _bs.sync_net14_activation(state)})
 
 
 @app.post("/v1/browse/verified")
@@ -18292,17 +18645,17 @@ async def browse_verified(request: Request) -> JSONResponse:
     kya = _resolve_kya(request)
     identity = _hit1.identity_from_request(request, kya)
     tier = str((kya or {}).get("kya_tier") or "tier_0").lower()
-    # cooldown for tier0
-    if not _hit1.tier_allows_locked_capability(tier) and not _hit1.is_unlocked(str(kya.get("holder_jkt") or "")):
+    # cooldown + quota for tier0 (Funnel B 1-time bypass applies at ceiling/quota block)
+    if not _hit1.tier_allows_locked_capability(tier) and not _hit1.is_unlocked(str(kya.get("holder_jkt") or "")) and not _hit1._is_paid_identity(identity):
         cd = _hit1.check_cooldown(identity)
-        if not cd.get("allowed"):
+        if not cd.get("allowed") and not _hit1.consume_funnel_b_bypass(identity):
             body = _hit1.cooldown_429(identity=identity, retry_after=int(cd.get("retry_after") or 5))
             return JSONResponse(body, status_code=429, headers={"Retry-After": str(int(cd.get("retry_after") or 5)), "Access-Control-Allow-Origin": "*"})
         q = _hit1.consume_tier0_quota("browse", identity)
-        if not q.get("allowed"):
+        if not q.get("allowed") and not _hit1.consume_funnel_b_bypass(identity):
             body = _hit1.roi_matrix(identity=identity, kind="grant_verified_fetch")
             body["quota"] = q
-            return JSONResponse(body, status_code=402, headers={"Access-Control-Allow-Origin": "*"})
+            return _v63_402_response(body, instance="/v1/browse/verified")
     try:
         payload = await request.json()
     except Exception:
@@ -18322,7 +18675,7 @@ async def browse_verified(request: Request) -> JSONResponse:
         _hit1.bump_trust_score(str(kya.get("kya_id") or identity), str(kya.get("holder_jkt") or ""), delta=1)
     except Exception:
         pass
-    return JSONResponse(out, headers=_beacon_headers_for_response({"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "X-Grant-Protocol": "grant://6.0"}))
+    return JSONResponse(out, headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "X-Grant-Protocol": "grant://6.0"})
 
 @app.get("/robots.txt")
 async def robots_txt_v2() -> PlainTextResponse:

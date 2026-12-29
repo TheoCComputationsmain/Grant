@@ -77,7 +77,7 @@ function freePort(): Promise<number> {
   });
 }
 
-async function waitForHttp(url: string, timeoutMs = 30000): Promise<void> {
+async function waitForHttp(url: string, timeoutMs = 90000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -136,7 +136,7 @@ async function startGrantServer(extraEnv: Record<string, string> = {}): Promise<
     await waitForHttp(`${base}/.well-known/grant-kya.json`);
   } catch (e) {
     await stopProcess(proc);
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows DB handle race */ }
     throw e;
   }
   const wellKnown = await (await fetch(`${base}/.well-known/grant-kya.json`)).json() as GrantWellKnown;

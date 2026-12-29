@@ -274,6 +274,9 @@ def test_phase_a_generous_first_24h_hook(api):
     assert q["limit"] == 5 and q["count"] == 6
     assert q["phase"] == "phase_a_onboarding_hook"
 
+    # v6.3.0: shared ceiling pool (5 total actions) spans exec/compile/browse.
+    # Reset only the shared pool here to test each per-kind cap independently.
+    hit1._QUOTAS.pop(f"ceiling:{hit1.canonical_identity(ident)}", None)
     for i in range(2):
         c = _tool(api, "compile_mesh_function", {"task_slug": f"phase-a-fn-{i}", "title": f"Fn {i}", "description": "test", "target_url_template": "https://example.com"}, headers=h, mid=20 + i)
         assert c.status_code == 200, (i, c.text[:250])
@@ -282,6 +285,7 @@ def test_phase_a_generous_first_24h_hook(api):
     assert c3.status_code == 402
     assert c3.json()["error"]["data"]["quota"]["limit"] == 2
 
+    hit1._QUOTAS.pop(f"ceiling:{hit1.canonical_identity(ident)}", None)
     for i in range(2):
         b = api.post("/v1/browse/verified", json={"url": "http://127.0.0.1/admin"}, headers=h)
         assert b.status_code == 400  # quota allowed, SSRF blocked
@@ -315,6 +319,7 @@ def test_phase_b_post_reset_trickle(api, monkeypatch):
     assert c1.status_code == 402
     assert c1.json()["error"]["data"]["quota"]["limit"] == 0
 
+    hit1._QUOTAS.pop(f"ceiling:{hit1.canonical_identity(ident)}", None)
     b1 = api.post("/v1/browse/verified", json={"url": "http://127.0.0.1/admin"}, headers=h)
     assert b1.status_code == 400
     b2 = api.post("/v1/browse/verified", json={"url": "http://127.0.0.1/admin"}, headers=h)
