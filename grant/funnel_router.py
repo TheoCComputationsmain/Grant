@@ -330,13 +330,17 @@ def x402_header_payload(body: Mapping[str, Any]) -> dict[str, Any]:
 
 def net14_plans(approval_id: str) -> dict[str, Any]:
     sig_url = approval_url(approval_id)
+    approve_base = f"{BASE}/v1/approvals/{str(approval_id or '').strip()}/approve"
+    sig_q = sig_url.split("?", 1)[1] if "?" in sig_url else ""
+    approve_url = f"{approve_base}?{sig_q}" if sig_q else approve_base
     return {
         "single_agent_tier1": {
             "name": "Single Agent Tier-1",
             "price_usd": "$20/month",
             "price_inr": "₹1,699/month",
             "due_today": "$0 (Net-14 company invoice)",
-            "net14_checkout": f"{sig_url}&plan=tier1",
+            "approve_url": approve_url,
+            "net14_checkout": f"{approve_url}&plan=tier1" if "?" in approve_url else f"{approve_url}?plan=tier1",
             "polar_usd_checkout": f"{sig_url}&plan=tier1&rail=polar_usd",
             "cashfree_inr_checkout": f"{sig_url}&plan=tier1&rail=cashfree_inr",
         },
@@ -345,7 +349,8 @@ def net14_plans(approval_id: str) -> dict[str, Any]:
             "price_usd": "$200 / 6 months",
             "price_inr": "₹16,999 / 6 months",
             "duration_days": 180,
+            "approve_url": approve_url,
             "whitelists": "Every crawler and agent across the entire @company.com domain for 180 days with zero per-bot quota interruptions",
-            "checkout": f"{sig_url}&plan=fleet_6m",
+            "checkout": f"{approve_url}&plan=fleet_6m" if "?" in approve_url else f"{approve_url}?plan=fleet_6m",
         },
     }

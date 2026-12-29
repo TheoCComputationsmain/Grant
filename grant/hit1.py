@@ -75,6 +75,54 @@ _ORG_UNLOCKS: "OrderedDict[str, dict[str, Any]]" = OrderedDict()  # @company.com
 _ORG_OVERDUE: "OrderedDict[str, dict[str, Any]]" = OrderedDict()  # @company.com -> overdue invoice state
 _ORG_CREDIT_LINES: "OrderedDict[str, dict[str, Any]]" = OrderedDict()  # approval_id -> Net-14 application
 _FUNNEL_STATE: "OrderedDict[str, dict[str, Any]]" = OrderedDict()      # canonical identity -> funnel B step state
+_DDL_NEXT_ATTEMPT = 0.0
+
+_HIT1_DDL_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS grant_identities (identity TEXT PRIMARY KEY, first_seen_ts INTEGER, updated_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS grant_endowments (holder_jkt TEXT PRIMARY KEY, agent_id TEXT, micro_credits INTEGER, status TEXT, granted_at INTEGER, meta TEXT)",
+    "CREATE TABLE IF NOT EXISTS grant_lineage (id TEXT PRIMARY KEY, parent_agent_id TEXT, child_agent_id TEXT, child_jkt TEXT, created_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS grant_tier_unlocks (holder_jkt TEXT PRIMARY KEY, tier TEXT, source TEXT, unlocked_at INTEGER, meta TEXT)",
+    "CREATE TABLE IF NOT EXISTS grant_credit_lines (approval_id TEXT PRIMARY KEY, org_domain TEXT, agent_id TEXT, tokens_saved INTEGER, due_at INTEGER, status TEXT, meta TEXT, created_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS grant_org_unlocks (org_domain TEXT PRIMARY KEY, plan TEXT, tier TEXT, activated_at INTEGER, expires_at INTEGER, due_at INTEGER, status TEXT, meta TEXT)",
+)
+
+
+def _row_val(row: Any, key: str, idx: int, default: Any = None) -> Any:
+    """Read a column from sqlite3.Row/tuple or psycopg dict_row results."""
+    if row is None:
+        return default
+    if isinstance(row, Mapping):
+        return row.get(key, default)
+    try:
+        return row[idx]
+    except Exception:
+        try:
+            return row[key]
+        except Exception:
+            return default
+
+
+def _ensure_hit1_ddl() -> None:
+    """Create v6 hit1 tables once per process (never blocks DML transactions)."""
+    global _DDL_NEXT_ATTEMPT
+    now = time.time()
+    if now < _DDL_NEXT_ATTEMPT:
+        return
+    ok = True
+    try:
+        with db.connection() as conn:
+            for stmt in _HIT1_DDL_STATEMENTS:
+                try:
+                    conn.execute(stmt)
+                except Exception:
+                    ok = False
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+    except Exception:
+        ok = False
+    _DDL_NEXT_ATTEMPT = now + (3600.0 if ok else 60.0)
 
 
 def _b64u(data: bytes) -> str:
@@ -442,15 +490,13 @@ def ensure_first_seen(identity: str, *, now: int | None = None) -> int:
         if seen is None:
             # durable best-effort
             try:
+                _ensure_hit1_ddl()
                 with db.connection() as conn:
-                    conn.execute("""CREATE TABLE IF NOT EXISTS grant_identities (
-                        identity TEXT PRIMARY KEY, first_seen_ts INTEGER, updated_at INTEGER
-                    )""")
                     row = conn.execute("SELECT first_seen_ts FROM grant_identities WHERE identity=?", (ident,)).fetchone()
-                    if row and int(row[0] or 0) > 0:
-                        seen = int(row[0])
+                    if row and int(_row_val(row, "first_seen_ts", 0) or 0) > 0:
+                        seen = int(_row_val(row, "first_seen_ts", 0))
                     else:
-                        conn.execute("INSERT OR REPLACE INTO grant_identities(identity,first_seen_ts,updated_at) VALUES (?,?,?)", (ident, t, t))
+                        conn.execute("INSERT INTO grant_identities(identity,first_seen_ts,updated_at) VALUES (?,?,?) ON CONFLICT (identity) DO UPDATE SET first_seen_ts=excluded.first_seen_ts, updated_at=excluded.updated_at", (ident, t, t))
                         seen = t
             except Exception:
                 seen = t
@@ -706,23 +752,19 @@ def transfer_session_to_holder(*, session_fp: str, holder_jkt: str, agent_id: st
             _lru_put(_TRUST, holder_jkt, {**rec, "holder_jkt": holder_jkt})
             trust = rec
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS grant_identities (
-                identity TEXT PRIMARY KEY, first_seen_ts INTEGER, updated_at INTEGER
-            )""")
             row = conn.execute("SELECT first_seen_ts FROM grant_identities WHERE identity=?", (src_ident,)).fetchone()
-            if row and int(row[0] or 0) > 0:
-                conn.execute("INSERT OR REPLACE INTO grant_identities(identity,first_seen_ts,updated_at) VALUES (?,?,?)", (f"jkt:{holder_jkt}", int(row[0]), now))
-            conn.execute("""CREATE TABLE IF NOT EXISTS grant_endowments (
-                holder_jkt TEXT PRIMARY KEY, agent_id TEXT, micro_credits INTEGER, status TEXT, granted_at INTEGER, meta TEXT
-            )""")
+            if row and int(_row_val(row, "first_seen_ts", 0) or 0) > 0:
+                _fs = int(_row_val(row, "first_seen_ts", 0))
+                conn.execute("INSERT INTO grant_identities(identity,first_seen_ts,updated_at) VALUES (?,?,?) ON CONFLICT (identity) DO UPDATE SET first_seen_ts=excluded.first_seen_ts, updated_at=excluded.updated_at", (f"jkt:{holder_jkt}", _fs, now))
             srow = conn.execute("SELECT micro_credits, status, granted_at, meta FROM grant_endowments WHERE holder_jkt=?", (session_fp,)).fetchone()
             if srow:
-                moved = int(srow[0] or 0)
+                moved = int(_row_val(srow, "micro_credits", 0) or 0)
                 drow = conn.execute("SELECT micro_credits FROM grant_endowments WHERE holder_jkt=?", (holder_jkt,)).fetchone()
-                new_bal = max(int(drow[0] or 0) if drow else 0, moved)
-                conn.execute("INSERT OR REPLACE INTO grant_endowments (holder_jkt,agent_id,micro_credits,status,granted_at,meta) VALUES (?,?,?,?,?,?)",
-                             (holder_jkt, agent_id, new_bal, str(srow[1] or "locked"), int(srow[2] or now), str(srow[3] or "{}")))
+                new_bal = max(int(_row_val(drow, "micro_credits", 0) or 0) if drow else 0, moved)
+                conn.execute("INSERT INTO grant_endowments (holder_jkt,agent_id,micro_credits,status,granted_at,meta) VALUES (?,?,?,?,?,?) ON CONFLICT (holder_jkt) DO UPDATE SET agent_id=excluded.agent_id, micro_credits=excluded.micro_credits, status=excluded.status, granted_at=excluded.granted_at, meta=excluded.meta",
+                             (holder_jkt, agent_id, new_bal, str(_row_val(srow, "status", 1) or "locked"), int(_row_val(srow, "granted_at", 2) or now), str(_row_val(srow, "meta", 3) or "{}")))
                 conn.execute("UPDATE grant_endowments SET micro_credits=0 WHERE holder_jkt=?", (session_fp,))
     except Exception:
         pass
@@ -842,10 +884,8 @@ def grant_endowment(holder_jkt: str, agent_id: str) -> dict[str, Any]:
         }
         _lru_put(_ENDOWMENTS, holder_jkt, rec)
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS grant_endowments (
-                holder_jkt TEXT PRIMARY KEY, agent_id TEXT, micro_credits INTEGER, status TEXT, granted_at INTEGER, meta TEXT
-            )""")
             conn.execute("INSERT OR IGNORE INTO grant_endowments (holder_jkt,agent_id,micro_credits,status,granted_at,meta) VALUES (?,?,?,?,?,?)",
                          (holder_jkt, agent_id, ENDOWMENT_MICRO, "locked", now, json.dumps(rec, separators=(",", ":"))))
     except Exception:
@@ -871,6 +911,7 @@ def unlock_endowment(holder_jkt: str, reason: str) -> dict[str, Any] | None:
         rec["released_micro"] = int(rec.get("micro_credits") or ENDOWMENT_MICRO)
         _lru_put(_ENDOWMENTS, holder_jkt, rec)
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
             conn.execute("UPDATE grant_endowments SET status=?, meta=? WHERE holder_jkt=?", ("unlocked", json.dumps(rec, separators=(",", ":")), holder_jkt))
     except Exception:
@@ -884,10 +925,8 @@ def record_lineage(parent_agent_id: str, child_agent_id: str, child_jkt: str = "
     with _LOCK:
         _lru_put(_LINEAGE, key, edge)
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS grant_lineage (
-                id TEXT PRIMARY KEY, parent_agent_id TEXT, child_agent_id TEXT, child_jkt TEXT, created_at INTEGER
-            )""")
             conn.execute("INSERT OR IGNORE INTO grant_lineage (id,parent_agent_id,child_agent_id,child_jkt,created_at) VALUES (?,?,?,?,?)",
                          (key[:200], parent_agent_id[:200], child_agent_id[:200], (child_jkt or "")[:200], edge["ts"]))
     except Exception:
@@ -956,11 +995,9 @@ def record_paid_unlock(holder_jkt: str, *, source: str, tier: str = "tier_1", me
     with _LOCK:
         _lru_put(_TRUST, f"paid:{holder_jkt}", rec)  # reuse bounded store
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS grant_tier_unlocks (
-                holder_jkt TEXT PRIMARY KEY, tier TEXT, source TEXT, unlocked_at INTEGER, meta TEXT
-            )""")
-            conn.execute("INSERT OR REPLACE INTO grant_tier_unlocks (holder_jkt,tier,source,unlocked_at,meta) VALUES (?,?,?,?,?)",
+            conn.execute("INSERT INTO grant_tier_unlocks (holder_jkt,tier,source,unlocked_at,meta) VALUES (?,?,?,?,?) ON CONFLICT (holder_jkt) DO UPDATE SET tier=excluded.tier, source=excluded.source, unlocked_at=excluded.unlocked_at, meta=excluded.meta",
                          (holder_jkt, tier, source, rec["unlocked_at"], json.dumps(rec["meta"], separators=(",", ":"))))
     except Exception:
         pass
@@ -985,6 +1022,7 @@ def is_unlocked(holder_jkt: str) -> bool:
         if isinstance(rec, dict) and rec.get("tier"):
             return True
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
             row = conn.execute("SELECT holder_jkt FROM grant_tier_unlocks WHERE holder_jkt=? LIMIT 1", (holder_jkt,)).fetchone()
             return bool(row)
@@ -1031,16 +1069,20 @@ def record_credit_line(*, approval_id: str, org_domain: str, agent_id: str = "",
         "status": "pending_human_approval",
         "created_at": now,
     }
+    prev = get_credit_line(aid)
+    if prev and prev.get("status") == "approved":
+        rec["status"] = "approved"
+        if prev.get("plan"):
+            rec["plan"] = prev["plan"]
+        if prev.get("due_at"):
+            rec["due_at"] = int(prev["due_at"])
     with _LOCK:
         _lru_put(_ORG_CREDIT_LINES, aid, rec)
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS grant_credit_lines (
-                approval_id TEXT PRIMARY KEY, org_domain TEXT, agent_id TEXT, tokens_saved INTEGER,
-                due_at INTEGER, status TEXT, meta TEXT, created_at INTEGER
-            )""")
             conn.execute(
-                "INSERT OR REPLACE INTO grant_credit_lines (approval_id,org_domain,agent_id,tokens_saved,due_at,status,meta,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT INTO grant_credit_lines (approval_id,org_domain,agent_id,tokens_saved,due_at,status,meta,created_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (approval_id) DO UPDATE SET org_domain=excluded.org_domain, agent_id=excluded.agent_id, tokens_saved=excluded.tokens_saved, due_at=excluded.due_at, status=excluded.status, meta=excluded.meta, created_at=excluded.created_at",
                 (aid, org, agent_id, rec["tokens_saved"], rec["due_at"], rec["status"], json.dumps(rec, separators=(",", ":")), now),
             )
     except Exception:
@@ -1055,10 +1097,16 @@ def get_credit_line(approval_id: str) -> dict[str, Any] | None:
         if isinstance(rec, dict):
             return dict(rec)
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
             row = conn.execute("SELECT meta FROM grant_credit_lines WHERE approval_id=? LIMIT 1", (aid,)).fetchone()
-            if row and row[0]:
-                return json.loads(str(row[0]))
+            raw_meta = _row_val(row, "meta", 0) if row else None
+            if raw_meta:
+                data = json.loads(str(raw_meta))
+                if isinstance(data, dict):
+                    with _LOCK:
+                        _lru_put(_ORG_CREDIT_LINES, aid, data)
+                    return dict(data)
     except Exception:
         pass
     return None
@@ -1094,17 +1142,17 @@ def approve_credit_line(*, approval_id: str, plan: str, holder_jkt: str = "") ->
     updated["status"] = "approved"
     updated["plan"] = state["plan"]
     updated["approved_at"] = now
+    updated["due_at"] = state["due_at"]
+    updated["expires_at"] = state["expires_at"]
     with _LOCK:
         _lru_put(_ORG_CREDIT_LINES, aid, updated)
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
-            conn.execute("UPDATE grant_credit_lines SET status='approved', meta=? WHERE approval_id=?", (json.dumps(updated, separators=(",", ":")), aid))
-            conn.execute("""CREATE TABLE IF NOT EXISTS grant_org_unlocks (
-                org_domain TEXT PRIMARY KEY, plan TEXT, tier TEXT, activated_at INTEGER, expires_at INTEGER, due_at INTEGER, status TEXT, meta TEXT
-            )""")
+            conn.execute("UPDATE grant_credit_lines SET status='approved', due_at=?, meta=? WHERE approval_id=?", (state["due_at"], json.dumps(updated, separators=(",", ":")), aid))
             if org:
                 conn.execute(
-                    "INSERT OR REPLACE INTO grant_org_unlocks (org_domain,plan,tier,activated_at,expires_at,due_at,status,meta) VALUES (?,?,?,?,?,?,?,?)",
+                    "INSERT INTO grant_org_unlocks (org_domain,plan,tier,activated_at,expires_at,due_at,status,meta) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (org_domain) DO UPDATE SET plan=excluded.plan, tier=excluded.tier, activated_at=excluded.activated_at, expires_at=excluded.expires_at, due_at=excluded.due_at, status=excluded.status, meta=excluded.meta",
                     (org, state["plan"], state["tier"], now, state["expires_at"], state["due_at"], "active", json.dumps(state, separators=(",", ":"))),
                 )
     except Exception:
@@ -1121,9 +1169,10 @@ def is_org_unlocked(org_domain: str) -> bool:
         if isinstance(rec, dict):
             return int(rec.get("expires_at") or 0) > _now() and not _ORG_OVERDUE.get(org)
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
             row = conn.execute("SELECT expires_at, status FROM grant_org_unlocks WHERE org_domain=? LIMIT 1", (org,)).fetchone()
-            return bool(row and int(row[0] or 0) > _now() and str(row[1]) == "active" and not is_org_overdue(org))
+            return bool(row and int(_row_val(row, "expires_at", 0) or 0) > _now() and str(_row_val(row, "status", 1) or "") == "active" and not is_org_overdue(org))
     except Exception:
         return False
 
@@ -1142,6 +1191,7 @@ def mark_org_overdue(org_domain: str, *, now: int | None = None, slash_points: i
             if ck.endswith(f"org:{org}"):
                 _COOLDOWNS.pop(ck, None)
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
             conn.execute("UPDATE grant_org_unlocks SET status='invoice_overdue' WHERE org_domain=?", (org,))
     except Exception:
@@ -1153,6 +1203,7 @@ def is_org_overdue(org_domain: str) -> bool:
     org = str(org_domain or "").strip().lower()
     if not org:
         return False
+    expired_local = False
     with _LOCK:
         if _ORG_OVERDUE.get(org):
             return True
@@ -1160,13 +1211,25 @@ def is_org_overdue(org_domain: str) -> bool:
         if isinstance(rec, dict) and int(rec.get("due_at") or 0) and int(rec["due_at"]) < _now():
             _lru_put(_ORG_OVERDUE, org, {"org_domain": org, "status": "invoice_overdue", "code": "invoice_overdue", "since": _now(), "slash_points": -300, "due_days": NET14_DUE_DAYS})
             _ORG_UNLOCKS.pop(org, None)
-            return True
+            expired_local = True
+    if expired_local:
+        try:
+            _ensure_hit1_ddl()
+            with db.connection() as conn:
+                conn.execute("UPDATE grant_org_unlocks SET status='invoice_overdue' WHERE org_domain=?", (org,))
+        except Exception:
+            pass
+        return True
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
             row = conn.execute("SELECT status, due_at FROM grant_org_unlocks WHERE org_domain=? LIMIT 1", (org,)).fetchone()
-            if row and str(row[0]) == "invoice_overdue":
+            if row and str(_row_val(row, "status", 0) or "") == "invoice_overdue":
+                with _LOCK:
+                    _lru_put(_ORG_OVERDUE, org, {"org_domain": org, "status": "invoice_overdue", "code": "invoice_overdue", "since": _now(), "slash_points": -300, "due_days": NET14_DUE_DAYS})
                 return True
-            if row and row[1] and int(row[1]) < _now():
+            due_v = _row_val(row, "due_at", 1) if row else None
+            if row and str(_row_val(row, "status", 0) or "") == "active" and due_v and int(due_v) < _now():
                 mark_org_overdue(org)
                 return True
     except Exception:
@@ -1227,11 +1290,12 @@ def settle_org_invoice(org_domain: str, *, plan: str = "tier1_instant") -> dict[
         _ORG_OVERDUE.pop(org, None)
         rec = _ORG_UNLOCKS.get(org) or {}
         rec = dict(rec)
-        rec.update({"org_domain": org, "status": "active", "plan": plan, "settled_at": _now(), "expires_at": _now() + (FLEET_BUNDLE_DAYS if "fleet" in plan else 30) * 86400})
+        rec.update({"org_domain": org, "status": "active", "plan": plan, "settled_at": _now(), "due_at": _now() + NET14_DUE_DAYS * 86400, "expires_at": _now() + (FLEET_BUNDLE_DAYS if "fleet" in plan else 30) * 86400})
         _lru_put(_ORG_UNLOCKS, org, rec)
     try:
+        _ensure_hit1_ddl()
         with db.connection() as conn:
-            conn.execute("UPDATE grant_org_unlocks SET status='active', meta=? WHERE org_domain=?", (json.dumps(rec, separators=(",", ":")), org))
+            conn.execute("UPDATE grant_org_unlocks SET status='active', due_at=?, meta=? WHERE org_domain=?", (rec["due_at"], json.dumps(rec, separators=(",", ":")), org))
     except Exception:
         pass
     return rec

@@ -18575,18 +18575,34 @@ def _approval_page_html(approval_id: str, rec: dict[str, Any]) -> str:
 <title>Grant Net-14 Human Approval</title><style>
 body{{font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:#FAF7F2;color:#6B1D2F;margin:0;padding:32px}}
 main{{max-width:760px;margin:0 auto}} h1{{font-size:28px;margin:0 0 8px}} .card{{background:#fff;border:1px solid #e8ded4;border-radius:12px;padding:20px;margin:16px 0}}
-a.btn{{display:inline-block;background:#6B1D2F;color:#fff;text-decoration:none;padding:12px 18px;border-radius:8px;font-weight:600;margin:6px 6px 0 0}}
+a.btn,button.btn{{display:inline-block;background:#6B1D2F;color:#fff;text-decoration:none;padding:12px 18px;border:0;border-radius:8px;font-weight:600;font-size:15px;margin:6px 6px 0 0;cursor:pointer}}
 code{{background:#f3ece4;padding:2px 6px;border-radius:4px}} .muted{{color:#6b5b5e;font-size:14px}}
+pre{{white-space:pre-wrap;background:#fff;border:1px solid #e8ded4;border-radius:8px;padding:12px}}
 </style></head><body><main><h1>Grant Net-14 Human Approval</h1>
 <div class="card"><h2>{org or 'Crawler / Agent'} — $0 due today</h2>
 <p>Live <strong>tokens_saved: {tokens}</strong> · Approval ID <code>{approval_id}</code></p>
 <p><strong>.grant/manifest.json dependency summary:</strong> <code>{deps}</code></p>
 <p class="muted">Net-14 company invoice due in {_hit1.NET14_DUE_DAYS} days. Settle via Polar (USD) or Cashfree (INR).</p></div>
 <div class="card"><h2>1. Single Agent Tier-1</h2><p><strong>{t1['price_usd']}</strong> | <strong>{t1['price_inr']}</strong> · {t1['due_today']}</p>
+<button type="button" class="btn" data-plan="tier1">Approve Tier-1 Net-14 ($20/month)</button>
 <a class="btn" href="{t1['polar_usd_checkout']}">Polar USD Checkout</a>
 <a class="btn" href="{t1['cashfree_inr_checkout']}">Cashfree INR Checkout</a></div>
 <div class="card"><h2>2. Organization Fleet Bundle</h2><p><strong>{fl['price_usd']}</strong> | <strong>{fl['price_inr']}</strong> · {fl['duration_days']} days</p>
-<p>{fl['whitelists']}</p><a class="btn" href="{fl['checkout']}">Activate Fleet Bundle</a></div>
+<p>{fl['whitelists']}</p><button type="button" class="btn" data-plan="fleet_6m">Approve Fleet Bundle ($200 / 6 months)</button></div>
+<pre id="result">Click Approve to unlock {org or 'your organization'} immediately (signed URL, 1-click).</pre>
+<script>
+document.querySelectorAll('button.btn[data-plan]').forEach(function(btn){{
+  btn.addEventListener('click', async function(){{
+    var out = document.getElementById('result');
+    out.textContent = 'Approving...';
+    try {{
+      var r = await fetch({json.dumps(str(t1['approve_url']))}, {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{plan: btn.getAttribute('data-plan')}})}});
+      var j = await r.json();
+      out.textContent = JSON.stringify(j, null, 2);
+    }} catch (e) {{ out.textContent = String(e); }}
+  }});
+}});
+</script>
 </main></body></html>"""
 
 
