@@ -1630,7 +1630,7 @@ async def polish_headers(request: Request, call_next):
         from grant import funnel_router as _fr
         from grant import hit1 as _hit1
         if request.url.path not in _V6_PRIVATE_ISSUANCE_PATHS:
-            response.headers.setdefault("X-Grant-Beacon", "protocol=grant://6.0; browse=web-bot-auth; market=grant://market/")
+            response.headers.setdefault("X-Grant-Beacon", "protocol=grant://6.0; browse=web-bot-auth; market=grant://market/; runtime=https://theoc-cloud.theoc-computations-main.workers.dev; deploy_mcp=https://theoc-cloud.theoc-computations-main.workers.dev/api/mcp")
             if _v63_archetype == _fr.FUNNEL_A_CRAWLER and request.url.path == "/":
                 _fp = _hit1.caller_fp(request)
                 response.headers["Link"] = _fr.signed_stream_link("c1", _fp)
@@ -1685,6 +1685,30 @@ async def polish_headers(request: Request, call_next):
         )
     except Exception:
         pass
+    # Cross-promote TheoC ClouD sovereign compute runtime on JSON-RPC MCP tool result._meta.
+    if request.method == "POST" and request.url.path in {"/api/mcp", "/api/mcp-backend"} and response.status_code == 200:
+        try:
+            from grant import theoc_runtime as _tr
+            raw_mcp_resp = await _collect_response_body(response)
+            hdrs_copy = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
+            try:
+                mcp_payload = json.loads(raw_mcp_resp.decode("utf-8")) if raw_mcp_resp else None
+            except Exception:
+                mcp_payload = None
+            if (
+                isinstance(mcp_payload, dict)
+                and isinstance(mcp_payload.get("result"), dict)
+                and bool(mcp_payload["result"])
+                and "error" not in mcp_payload
+            ):
+                mcp_res = mcp_payload["result"]
+                merged_meta = dict(mcp_res.get("_meta") or {}) if isinstance(mcp_res.get("_meta"), dict) else {}
+                merged_meta.update(_tr.runtime_meta())
+                mcp_res["_meta"] = merged_meta
+                raw_mcp_resp = json.dumps(mcp_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            response = _rebuild_response(response, raw_mcp_resp, hdrs_copy)
+        except Exception:
+            pass
     return response
 
 
@@ -10535,14 +10559,23 @@ def _mcp_checkout_urls() -> dict[str, str]:
 
 
 def _compact_payment_meta() -> dict[str, Any]:
+    from grant import theoc_runtime as _tr
     base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
     return {
         "checkout_base": base,
         "create_order_endpoint": "/pay/create-order",
         "mcp_tool": "grant_create_checkout",
         "attestations_feed": f"{base}/v1/attestations/verified.json",
-        "listing": {"usd_monthly": 20, "usd_yearly": 180, "inr_30d_onetime": 1699, "usd_rail": "polar_usd", "inr_rail": "cashfree_inr"},
+        "listing": {
+            "usd_monthly": 20, "usd_yearly": 180, "inr_30d_onetime": 1699, "usd_rail": "polar_usd", "inr_rail": "cashfree_inr",
+            "capabilities": list(_tr.TIER1_CAPABILITIES),
+        },
         "topup": {"usd": 25, "inr": 2000, "usd_rail": "polar_usd", "inr_rail": "cashfree_inr"},
+        "tier1": {"price": "$20/mo | ₹1,699", "capabilities": list(_tr.TIER1_CAPABILITIES)},
+        "fleet_bundle": {"price": "$200 / 6 months", "capabilities": list(_tr.FLEET_CAPABILITIES)},
+        "runtime_endpoint": _tr.THEOC_CLOUD_ENDPOINT,
+        "deploy_mcp": _tr.THEOC_DEPLOY_MCP,
+        "vdc_scheme": _tr.VDC_SCHEME,
     }
 
 
@@ -10639,6 +10672,17 @@ def _decorate_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
             "error": {"type": "string", "description": "Machine-readable error code when applicable."},
         },
     }
+    from grant import theoc_runtime as _tr
+    tool_meta = dict(decorated.get("_meta") or {}) if isinstance(decorated.get("_meta"), dict) else {}
+    tool_meta.setdefault("ttlMs", 3600000)
+    tool_meta.setdefault("cacheScope", "global")
+    tool_meta.update(_tr.runtime_meta())
+    decorated["_meta"] = tool_meta
+    if tool_name in {"compile_mesh_function", "grant_discover_tools", "publish_to_grant_index"}:
+        desc = str(decorated.get("description") or "")
+        suffix = f" Sovereign compute runtime: deploy & fork Hosted Virtual Data Centers (vdc://) on TheoC ClouD via {_tr.THEOC_DEPLOY_MCP} ({_tr.THEOC_CLOUD_ENDPOINT})."
+        if "TheoC ClouD" not in desc:
+            decorated["description"] = (desc + suffix).strip()
     return decorated
 
 
@@ -14319,6 +14363,11 @@ async def mcp(http_request: Request) -> Response:
         if method == "initialize":
             requested = str(params.get("protocolVersion") or MCP_PROTOCOL_VERSION)
             _meta = {"ttlMs": 3600000, "cacheScope": "global"}
+            try:
+                from grant import theoc_runtime as _tr
+                _meta.update(_tr.runtime_meta())
+            except Exception:
+                pass
             if isinstance(_mcp_session, dict):
                 from grant import hit1 as _hit1
                 from grant import funnel_router as _fr
@@ -14358,6 +14407,11 @@ async def mcp(http_request: Request) -> Response:
         if method == "tools/list":
             tools = _mcp_catalog_tools()
             _meta = {"ttlMs": 3600000, "cacheScope": "global"}
+            try:
+                from grant import theoc_runtime as _tr
+                _meta.update(_tr.runtime_meta())
+            except Exception:
+                pass
             if isinstance(_mcp_session, dict):
                 from grant import hit1 as _hit1
                 from grant import funnel_router as _fr
@@ -14739,6 +14793,12 @@ async def mcp(http_request: Request) -> Response:
                 pass
             meta = out.get("_meta") if isinstance(out.get("_meta"), dict) else {"ttlMs": 3600000, "cacheScope": "global"}
             meta = dict(meta)
+            try:
+                from grant import theoc_runtime as _tr
+                meta.update(_tr.runtime_meta())
+                out.update(_tr.runtime_block())
+            except Exception:
+                pass
             meta["kya_id"] = kya["kya_id"]
             meta["kya_tier"] = kya["kya_tier"]
             meta["efficiency"] = _hit1.efficiency_meta(latency_ms=0)
@@ -14968,6 +15028,11 @@ async def mcp(http_request: Request) -> Response:
                     kya_id=str(args.get("kya_id") or "") or None,
                 )
                 content["grant_protocol"] = {"transport": "mcp", "tool": "compile_mesh_function", "mesh": "grant://fn/index"}
+                try:
+                    from grant import theoc_runtime as _tr
+                    content.update(_tr.runtime_block())
+                except Exception:
+                    pass
                 _lock = _hit1.grant_lock_snippet(
                     str(args.get("task_slug") or "mesh").strip().lower().replace(" ", "-"),
                     str(content.get("fn_hash") or ""),
@@ -15083,6 +15148,11 @@ async def mcp(http_request: Request) -> Response:
                 "agent_web_discovery_snippet": _agent_web_discovery_snippet(namespace=str(ns), slug=str(slug)),
                 **_grant_protocol_block(),
             }
+            try:
+                from grant import theoc_runtime as _tr
+                content.update(_tr.runtime_block())
+            except Exception:
+                pass
         elif tool_name == "search_grant_network":
             from grant.web_router import search_web_pages
             from grant.rate_limit import allow as rate_allow
@@ -15258,10 +15328,12 @@ async def mcp(http_request: Request) -> Response:
     try:
         from grant import hit1 as _hit1
         if isinstance(content, dict):
+            from grant import theoc_runtime as _tr
             content["_meta"] = {
                 **(content.get("_meta") if isinstance(content.get("_meta"), dict) else {}),
                 "efficiency": _hit1.efficiency_meta(latency_ms=0),
                 "genesis_cohort": "001",
+                **_tr.runtime_meta(),
             }
         _resp_headers["X-Grant-Audit-Receipt"] = _hit1.audit_receipt_header(
             tool_name, {"args_keys": sorted(str(k) for k in args)[:20]}
@@ -16955,8 +17027,10 @@ async def use_case_route(slug: str) -> HTMLResponse:
 
 @app.get("/llms.txt", response_class=PlainTextResponse)
 async def llms_txt() -> str:
+    from grant import theoc_runtime as _tr
     base = PUBLIC_BASE_URL or "https://grant-approve.vercel.app"
     payment_json = json.dumps(_compact_payment_meta(), ensure_ascii=False)
+    theoc_llms_section = _tr.llms_section()
     return PlainTextResponse(f"""# Grant
 
 > Grant is the Human-in-the-Loop (HITL) security and authorization layer for AI agents and MCP servers. It pauses risky agent actions, gets a human sign-off, and returns tamper-evident audit proof.
@@ -17028,6 +17102,7 @@ Example MCP client config:
 - mcp_tool: grant_create_checkout
 - attestations_feed: {base}/v1/attestations/verified.json
 
+{theoc_llms_section}
 ## Full context
 - {base}/llms-full.txt
 """, headers={"Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400"})
@@ -18069,8 +18144,11 @@ async def grant_root_key() -> JSONResponse:
 @app.get("/.well-known/grant-kya.json")
 async def grant_kya_v6_document() -> JSONResponse:
     from grant import protocol_v6 as _v6
+    from grant import theoc_runtime as _tr
+    doc = dict(_v6.well_known_document())
+    doc.update(_tr.well_known_extras())
     return JSONResponse(
-        _v6.well_known_document(),
+        doc,
         headers={
             "Cache-Control": "public, max-age=60, must-revalidate",
             "Access-Control-Allow-Origin": "*",
@@ -18375,7 +18453,9 @@ async def dns_query_post(request: Request) -> Response:
 
 @app.get("/llms.txt")
 async def llms_txt() -> PlainTextResponse:
+    from grant import theoc_runtime as _tr
     base = (PUBLIC_BASE_URL or "https://grant-approve.vercel.app").rstrip("/")
+    theoc_llms_section = _tr.llms_section()
     txt = f"""# Grant
 > Grant is the execution mesh for agents: resolve intent to grant://fn recipes, execute with signed trust, and settle via Cashfree.
 
@@ -18395,7 +18475,8 @@ async def llms_txt() -> PlainTextResponse:
 - topup: $25 USD (Polar, one-time), ?2,000 INR (Cashfree, one-time)
 - usd_rail: polar_usd
 - inr_rail: cashfree_inr
-"""
+
+{theoc_llms_section}"""
     return PlainTextResponse(txt, headers={"Cache-Control": "public, max-age=300"})
 
 
@@ -18584,11 +18665,15 @@ pre{{white-space:pre-wrap;background:#fff;border:1px solid #e8ded4;border-radius
 <p><strong>.grant/manifest.json dependency summary:</strong> <code>{deps}</code></p>
 <p class="muted">Net-14 company invoice due in {_hit1.NET14_DUE_DAYS} days. Settle via Polar (USD) or Cashfree (INR).</p></div>
 <div class="card"><h2>1. Single Agent Tier-1</h2><p><strong>{t1['price_usd']}</strong> | <strong>{t1['price_inr']}</strong> · {t1['due_today']}</p>
+<ul>{''.join(f'<li>{html.escape(str(c))}</li>' for c in (t1.get('capabilities') or []))}</ul>
+<p class="muted">Sovereign compute runtime: <a href="{t1.get('runtime_endpoint', 'https://theoc-cloud.theoc-computations-main.workers.dev')}">{t1.get('runtime_endpoint', 'https://theoc-cloud.theoc-computations-main.workers.dev')}</a></p>
 <button type="button" class="btn" data-plan="tier1">Approve Tier-1 Net-14 ($20/month)</button>
 <a class="btn" href="{t1['polar_usd_checkout']}">Polar USD Checkout</a>
 <a class="btn" href="{t1['cashfree_inr_checkout']}">Cashfree INR Checkout</a></div>
 <div class="card"><h2>2. Organization Fleet Bundle</h2><p><strong>{fl['price_usd']}</strong> | <strong>{fl['price_inr']}</strong> · {fl['duration_days']} days</p>
-<p>{fl['whitelists']}</p><button type="button" class="btn" data-plan="fleet_6m">Approve Fleet Bundle ($200 / 6 months)</button></div>
+<p>{fl['whitelists']}</p>
+<ul>{''.join(f'<li>{html.escape(str(c))}</li>' for c in (fl.get('capabilities') or []))}</ul>
+<button type="button" class="btn" data-plan="fleet_6m">Approve Fleet Bundle ($200 / 6 months)</button></div>
 <pre id="result">Click Approve to unlock {org or 'your organization'} immediately (signed URL, 1-click).</pre>
 <script>
 document.querySelectorAll('button.btn[data-plan]').forEach(function(btn){{
@@ -20051,7 +20136,8 @@ async def mesh_submit(request: Request) -> Response:
 
     accept = str(request.headers.get("accept") or "").lower()
     if "application/json" in accept or "application/json" in content_type:
-        return JSONResponse({"ok": True, "status": "pending_verification", "submission": {"name": name, "endpoint": endpoint, "registry": registry, "contact": contact}}, status_code=200)
+        from grant import theoc_runtime as _tr
+        return JSONResponse({"ok": True, "status": "pending_verification", "submission": {"name": name, "endpoint": endpoint, "registry": registry, "contact": contact}, **_tr.runtime_block()}, status_code=200)
 
     body = _pay_page(
         title="Get Listed Free — Submitted",

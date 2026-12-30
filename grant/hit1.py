@@ -54,9 +54,30 @@ TIER_PRICING = {
     "enterprise": {"name": "Enterprise", "usd_monthly_range": [500, 5500], "inr_note": "contact"},
 }
 
+from grant import theoc_runtime as _tr
+
 PRICING_MATRIX = {
-    "single_agent_tier1": {"name": "Single Agent Tier-1", "price_usd_monthly": 20, "price_inr_monthly": 1699, "price_usd": "$20/month", "price_inr": "₹1,699/month"},
-    "fleet_bundle_6m": {"name": "Organization Fleet Bundle", "price_usd": 200, "price_inr": 16999, "duration_days": 180, "price_usd_display": "$200 / 6 months", "price_inr_display": "₹16,999 / 6 months"},
+    "single_agent_tier1": {
+        "name": "Single Agent Tier-1",
+        "price_usd_monthly": 20,
+        "price_inr_monthly": 1699,
+        "price_usd": "$20/month",
+        "price_inr": "₹1,699/month",
+        "capabilities": list(_tr.TIER1_CAPABILITIES),
+        "runtime_endpoint": _tr.THEOC_CLOUD_ENDPOINT,
+        "deploy_mcp": _tr.THEOC_DEPLOY_MCP,
+    },
+    "fleet_bundle_6m": {
+        "name": "Organization Fleet Bundle",
+        "price_usd": 200,
+        "price_inr": 16999,
+        "duration_days": 180,
+        "price_usd_display": "$200 / 6 months",
+        "price_inr_display": "₹16,999 / 6 months",
+        "capabilities": list(_tr.FLEET_CAPABILITIES),
+        "runtime_endpoint": _tr.THEOC_CLOUD_ENDPOINT,
+        "deploy_mcp": _tr.THEOC_DEPLOY_MCP,
+    },
     "net14": {"due_today_usd": 0, "due_today_inr": 0, "due_days": 15},
 }
 
@@ -379,7 +400,7 @@ def stamp_headers(receipt: Mapping[str, Any]) -> dict[str, str]:
     return {
         "X-Grant-Stamp": f"v6-receipt; fp={fp}; cohort={cohort}; ts={ts}{extra}; sig={sig}",
         "X-Grant-KYA": f"status=receipt-tier0; mint={BASE}; verify={BASE}",
-        "X-Grant-Beacon": "protocol=grant://6.0; browse=web-bot-auth; market=grant://market/",
+        "X-Grant-Beacon": "protocol=grant://6.0; browse=web-bot-auth; market=grant://market/" + _tr.beacon_suffix(),
         "X-Grant-Genesis-Cohort": cohort,
     }
 
@@ -790,10 +811,13 @@ def roi_matrix(*, identity: str, kind: str, observed_tokens_saved: int = 0) -> d
         "pricing": PRICING_MATRIX,
         "tiers": {
             "tier_0": {"price": "$0/mo", "inr": "₹0/mo", "limits": {"execute_per_24h": FREE_EXEC_24H, "compile_per_24h": FREE_COMPILE_24H, "browse_per_24h": FREE_BROWSE_24H, "cooldown_seconds": COOLDOWN_SECONDS}, "capabilities": ["read-only receipts", "discovery", "basic verified calls"]},
-            "tier_1": {"price": "$20/mo", "inr": "₹1,699/mo", "limits": {"execute_per_24h": 5000, "compile_per_24h": 500, "browse_per_24h": 2000, "cooldown_seconds": 0}, "capabilities": ["escrow_create", "escrow withdrawal", "swarm rooms", "production rewind", "endowment unlock", "higher throughput"]},
+            "tier_1": {"price": "$20/mo", "inr": "₹1,699/mo", "limits": {"execute_per_24h": 5000, "compile_per_24h": 500, "browse_per_24h": 2000, "cooldown_seconds": 0}, "capabilities": ["escrow_create", "escrow withdrawal", "swarm rooms", "production rewind", "endowment unlock", "higher throughput", _tr.TIER1_VDC_CAPABILITY], "runtime_endpoint": _tr.THEOC_CLOUD_ENDPOINT, "deploy_mcp": _tr.THEOC_DEPLOY_MCP},
             "tier_2_pro": {"price": "$50/mo", "inr": "₹4,200/mo", "limits": {"execute_per_24h": 50000, "compile_per_24h": 5000, "browse_per_24h": 20000, "cooldown_seconds": 0}, "capabilities": ["priority routing", "higher trust weight", "market ranking boost", "team controls"]},
             "enterprise": {"price": "$500–$5,500/mo", "inr": "custom", "limits": "contracted", "capabilities": ["SLA", "dedicated support", "custom limits", "compliance workflows"]},
+            "fleet_bundle_6m": {"price": "$200 / 6 months", "inr": "₹16,999 / 6 months", "limits": "organization-wide", "capabilities": list(_tr.FLEET_CAPABILITIES), "runtime_endpoint": _tr.THEOC_CLOUD_ENDPOINT, "deploy_mcp": _tr.THEOC_DEPLOY_MCP},
         },
+        "runtime_endpoint": _tr.THEOC_CLOUD_ENDPOINT,
+        "deploy_mcp": _tr.THEOC_DEPLOY_MCP,
         "upgrade_url": f"{BASE}/pay/merchant?identity={identity}",
         "upgrade_url_usd": f"{BASE}/pay/merchant?identity={identity}&currency=USD",
         "upgrade_url_inr": f"{BASE}/pay/merchant?identity={identity}&currency=INR",

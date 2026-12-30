@@ -333,6 +333,7 @@ def net14_plans(approval_id: str) -> dict[str, Any]:
     approve_base = f"{BASE}/v1/approvals/{str(approval_id or '').strip()}/approve"
     sig_q = sig_url.split("?", 1)[1] if "?" in sig_url else ""
     approve_url = f"{approve_base}?{sig_q}" if sig_q else approve_base
+    from grant import theoc_runtime as _tr
     return {
         "single_agent_tier1": {
             "name": "Single Agent Tier-1",
@@ -343,6 +344,10 @@ def net14_plans(approval_id: str) -> dict[str, Any]:
             "net14_checkout": f"{approve_url}&plan=tier1" if "?" in approve_url else f"{approve_url}?plan=tier1",
             "polar_usd_checkout": f"{sig_url}&plan=tier1&rail=polar_usd",
             "cashfree_inr_checkout": f"{sig_url}&plan=tier1&rail=cashfree_inr",
+            "capabilities": list(_tr.TIER1_CAPABILITIES),
+            "runtime_endpoint": _tr.THEOC_CLOUD_ENDPOINT,
+            "deploy_mcp": _tr.THEOC_DEPLOY_MCP,
+            "vdc_scheme": _tr.VDC_SCHEME,
         },
         "fleet_bundle_6m": {
             "name": "Organization Fleet Bundle",
@@ -352,5 +357,9 @@ def net14_plans(approval_id: str) -> dict[str, Any]:
             "approve_url": approve_url,
             "whitelists": "Every crawler and agent across the entire @company.com domain for 180 days with zero per-bot quota interruptions",
             "checkout": f"{approve_url}&plan=fleet_6m" if "?" in approve_url else f"{approve_url}?plan=fleet_6m",
+            "capabilities": list(_tr.FLEET_CAPABILITIES),
+            "runtime_endpoint": _tr.THEOC_CLOUD_ENDPOINT,
+            "deploy_mcp": _tr.THEOC_DEPLOY_MCP,
+            "vdc_scheme": _tr.VDC_SCHEME,
         },
     }
