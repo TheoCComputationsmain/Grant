@@ -1054,16 +1054,39 @@ def is_unlocked(holder_jkt: str) -> bool:
         return False
 
 
-def badge_svg(agent_id: str, trust_score: int = 500, cohort: str = GENESIS_COHORT, *, overdue: bool = False) -> str:
+def badge_svg(
+    agent_id: str,
+    trust_score: int = 500,
+    cohort: str = GENESIS_COHORT,
+    *,
+    overdue: bool = False,
+    state: str = "",
+) -> str:
+    """3-state Grant ecosystem badge.
+
+    Green    'Grant Verified'  — active paid plan / funded units + clean receipt streak
+    Gray     'Grant Unclaimed' — free sandbox or unpaid 72h commit_id hold (never premature red)
+    Red      'Grant Revoked'   — strictly confirmed abuse, rate-limit violations, or compromised keys
+    """
     score = max(0, min(1000, int(trust_score)))
-    color = "#D93025" if overdue else "#1a7f37" if score >= 700 else "#b08800" if score >= 400 else "#cf222e"
-    label = (
-        f"Grant Invoice Overdue | {cohort} | Trust: {score}/1000"
-        if overdue else f"Grant RFC 9421 Verified | Cohort #{cohort} | Trust: {score}/1000"
-    )
+    badge_state = str(state or "").strip().lower()
+    if badge_state not in {"verified", "unclaimed", "revoked"}:
+        try:
+            from grant import front_door_tunnel as _fdt
+            revoked, _reason = _fdt.is_revoked(agent_id)
+            badge_state = "revoked" if revoked else _fdt.badge_state_for(agent_id)
+        except Exception:
+            badge_state = "unclaimed"
+    styles = {
+        "verified": ("#1a7f37", "Grant Verified"),
+        "unclaimed": ("#6b7280", "Grant Unclaimed"),
+        "revoked": ("#D93025", "Grant Revoked"),
+    }
+    color, label_state = styles[badge_state]
+    label = f"{label_state} | {cohort} | Trust: {score}/1000"
     safe = label.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     w = max(360, 7 * len(label) + 40)
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="40" role="img" aria-label="{safe}">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="40" role="img" aria-label="{safe}" data-grant-badge-state="{badge_state}">
   <linearGradient id="g" x2="0" y2="100%"><stop offset="0" stop-color="#fff" stop-opacity=".1"/><stop offset="1" stop-opacity=".1"/></linearGradient>
   <rect rx="6" width="{w}" height="40" fill="#24292f"/>
   <rect rx="6" x="{w-90}" width="90" height="40" fill="{color}"/>

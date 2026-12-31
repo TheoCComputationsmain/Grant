@@ -37,39 +37,12 @@ def polar_access_token() -> str:
 
 
 def polar_product_id(plan: str) -> str:
-    key = str(plan or "").strip().lower()
-    mapping = {
-        "plus": "POLAR_PRODUCT_ID_PLUS",
-        "pro": "POLAR_PRODUCT_ID_PRO",
-        "enterprise": "POLAR_PRODUCT_ID_ENTERPRISE",
-        "meter_settlement": "POLAR_PRODUCT_ID_METER",
-        "meter": "POLAR_PRODUCT_ID_METER",
-        "listing": "POLAR_PRODUCT_ID_LISTING",
-        "featured_listing": "POLAR_PRODUCT_ID_LISTING",
-        "tier1": "POLAR_PRODUCT_ID_LISTING",
-        "tier_1": "POLAR_PRODUCT_ID_LISTING",
-        "listing_yearly": "POLAR_PRODUCT_ID_LISTING_YEARLY",
-        "attestation_yearly": "POLAR_PRODUCT_ID_LISTING_YEARLY",
-        "topup": "POLAR_PRODUCT_ID_TOPUP",
-        "burst_topup": "POLAR_PRODUCT_ID_TOPUP",
-        "fleet_6m": "POLAR_PRODUCT_ID_FLEET_6M",
-        "fleet_bundle_6m": "POLAR_PRODUCT_ID_FLEET_6M",
-        "fleet_bundle": "POLAR_PRODUCT_ID_FLEET_6M",
-    }
-    env_name = mapping.get(key)
-    if not env_name:
-        return ""
-    pid = _env(env_name)
-    # Yearly listing falls back to the monthly listing product if a dedicated
-    # yearly product ID is not configured (metadata carries the interval).
-    if not pid and key in {"listing_yearly", "attestation_yearly"}:
-        pid = _env("POLAR_PRODUCT_ID_LISTING")
-    # Accept operator-friendly alias keys pasted from Polar dashboard.
-    if not pid and env_name == "POLAR_PRODUCT_ID_LISTING":
-        pid = _env("POLAR_PRODUCT_TIER1_ID")
-    if not pid and env_name == "POLAR_PRODUCT_ID_FLEET_6M":
-        pid = _env("POLAR_PRODUCT_FLEET_6M_ID")
-    return pid
+    """Resolve an active 6-product Polar catalog SKU (legacy keys alias forward)."""
+    from grant import commercial_catalog as cc
+    resolved = cc.resolve_plan(plan)
+    if resolved:
+        return cc.polar_product_id(resolved, env_getter=_env)
+    return ""
 
 
 def polar_ready_for_plan(plan: str) -> bool:

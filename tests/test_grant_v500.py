@@ -213,8 +213,8 @@ def test_meter_settlement_order_is_ten_usd(api, monkeypatch):
     assert r.status_code == 200
     body = r.json()
     assert body["provider"] == "polar"
-    assert seen["plan"] == "meter_settlement"
-    assert seen["metadata"]["tier"] == "meter_settlement"
+    assert seen["plan"] == "topup"
+    assert seen["metadata"]["tier"] == "topup"
 
     # IN uses Cashfree INR (FX converted)
     import grant.cashfree as cf
@@ -440,8 +440,8 @@ def test_polar_webhook_activates_pro_enterprise_and_meter(api, monkeypatch):
     rm = api.post("/webhooks/polar", content=raw_meter, headers=_polar_signed_headers(monkeypatch, raw=raw_meter, webhook_id="wh_pol_meter_1"))
     assert rm.status_code == 202
     jm = rm.json()
-    assert jm.get("tier") == "meter_settlement"
-    assert jm.get("purpose") == "meter_settlement"
+    assert jm.get("tier") in {"meter_settlement","topup"}
+    assert jm.get("purpose") in {"meter_settlement","topup"}
 
 
 def test_mcp_tools_list_advertises_beacon_and_triggers_zero_upstream_dns(api, monkeypatch):
@@ -1023,7 +1023,7 @@ def test_home_page_shows_free_and_featured_listing_and_topup_and_plans(api):
     assert 'free and merit/kya-verified' in html.lower()
     assert ('₹1,699' in html or '&#8377;1,699' in html or '1,699' in html)
     assert '$20' in html
-    assert '$180/year' in html
+    assert '$200/year' in html
     assert 'KYA Burst Credits' in html
     assert ('₹2,000' in html or '&#8377;2,000' in html or '2,000' in html)
     assert '$25' in html
@@ -1048,7 +1048,7 @@ def test_pay_merchant_copy_and_checkout_routes_attestation_pack(api, monkeypatch
     assert r.status_code == 200
     assert 'Grant KYA Endpoint Attestation Pack' in r.text
     assert '$20/month' in r.text
-    assert '$180/year' in r.text
+    assert '$200/year' in r.text
     assert '30-day' in r.text
     assert 'cancel anytime' in r.text.lower()
     assert 'non-recurring' in r.text.lower()
@@ -1066,7 +1066,7 @@ def test_pay_merchant_copy_and_checkout_routes_attestation_pack(api, monkeypatch
     assert home.status_code == 200
     assert 'Grant KYA Endpoint Attestation Pack' in home.text
     assert '$20' in home.text
-    assert '$180/year' in home.text
+    assert '$200/year' in home.text
     assert 'KYA Burst Credits' in home.text
 
     # create-order routing

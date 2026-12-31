@@ -11,5 +11,6 @@ Disallow: /console
 Disallow: /ops
 Disallow: /login-history
 Disallow: /protected/
+Disallow: /pay/
 
 Sitemap: https://grant-approve.vercel.app/sitemap.xml

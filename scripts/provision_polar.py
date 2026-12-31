@@ -17,6 +17,9 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,52 +31,11 @@ SANDBOX_API_BASE = "https://sandbox-api.polar.sh/v1"
 WEBHOOK_URL = "https://grant-approve.vercel.app/webhooks/polar"
 WEBHOOK_EVENTS = ["order.paid", "subscription.active", "subscription.updated"]
 
-PRODUCTS: tuple[dict[str, Any], ...] = (
-    {
-        "name": "Grant Plus",
-        "env": "POLAR_PRODUCT_ID_PLUS",
-        "recurring_interval": "month",
-        "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 5000}],
-    },
-    {
-        "name": "Grant Pro",
-        "env": "POLAR_PRODUCT_ID_PRO",
-        "recurring_interval": "month",
-        "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 50000}],
-    },
-    {
-        "name": "Grant Enterprise",
-        "env": "POLAR_PRODUCT_ID_ENTERPRISE",
-        "recurring_interval": "month",
-        "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 550000}],
-    },
-    {
-        "name": "Grant Meter Settlement",
-        "env": "POLAR_PRODUCT_ID_METER",
-        "recurring_interval": None,
-        "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 1000}],
-    },
-    {
-        "name": "Grant KYA Endpoint Attestation Pack",
-        "env": "POLAR_PRODUCT_ID_LISTING",
-        "recurring_interval": "month",
-        "description": "Recurring endpoint attestation pack: automated Ed25519 endpoint attestation, signed agent-card cryptographic validation, continuous weekly agent-card.json re-verification, drift/expiry alerts, and a live Green Gate gPass credential for developer APIs and remote MCP servers. Cancel anytime. Directory inclusion on Grant remains free and merit-based.",
-        "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 2000}],
-    },
-    {
-        "name": "Grant KYA Endpoint Attestation Pack (Yearly)",
-        "env": "POLAR_PRODUCT_ID_LISTING_YEARLY",
-        "recurring_interval": "year",
-        "description": "Yearly endpoint attestation pack: automated Ed25519 endpoint attestation, signed agent-card cryptographic validation, continuous weekly agent-card.json re-verification, drift/expiry alerts, and a live Green Gate gPass credential for developer APIs and remote MCP servers. Cancel anytime. Directory inclusion on Grant remains free and merit-based.",
-        "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 18000}],
-    },
-    {
-        "name": "Grant KYA Burst Top-Up",
-        "env": "POLAR_PRODUCT_ID_TOPUP",
-        "recurring_interval": None,
-        "prices": [{"amount_type": "fixed", "price_currency": "usd", "price_amount": 2500}],
-    },
-)
+# Exact 6 active Polar products (Dec 30 2026 master strategy).
+# Legacy $60, $50/mo, $500/mo, $5,500/mo, $180/yr and $10 Meter Settlement are archived.
+from grant import commercial_catalog as _cc  # noqa: E402
+
+PRODUCTS: tuple[dict[str, Any], ...] = _cc.polar_provisioning_products()
 
 SECRET_ENV_NAMES = {"POLAR_ACCESS_TOKEN", "POLAR_WEBHOOK_SECRET"}
 
